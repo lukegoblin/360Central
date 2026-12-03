@@ -36,30 +36,41 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 IS_FROZEN = bool(getattr(sys, 'frozen', False))
-IS_MACOS_APP = IS_FROZEN or os.environ.get('C360_MACOS_APP') == '1'
+IS_MACOS_APP = (sys.platform == 'darwin') and (IS_FROZEN or os.environ.get('C360_MACOS_APP') == '1')
+IS_WINDOWS_APP = (sys.platform == 'win32') and (IS_FROZEN or os.environ.get('C360_WINDOWS_APP') == '1')
+IS_DESKTOP_APP = IS_FROZEN or IS_MACOS_APP or IS_WINDOWS_APP
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 RESOURCE_DIR = getattr(sys, '_MEIPASS', BASE_DIR)
+
+
+def _default_user_data_dir():
+    if sys.platform == 'darwin':
+        return os.path.expanduser('~/Library/Application Support/360Central')
+    if sys.platform == 'win32':
+        local_app_data = os.environ.get('LOCALAPPDATA', '').strip()
+        if local_app_data:
+            return os.path.join(local_app_data, '360Central')
+        return os.path.join(os.path.expanduser('~'), 'AppData', 'Local', '360Central')
+    return os.path.expanduser('~/.360central')
 
 
 def _resolve_data_dir():
     env_dir = os.environ.get('C360_DATA_DIR', '').strip()
     if env_dir:
         return os.path.abspath(os.path.expanduser(env_dir))
-    if IS_MACOS_APP and sys.platform == 'darwin':
-        return os.path.expanduser('~/Library/Application Support/360Central')
-    if IS_FROZEN:
-        return os.path.expanduser('~/.360central')
+    if IS_DESKTOP_APP:
+        return _default_user_data_dir()
     if os.access(BASE_DIR, os.W_OK):
         return BASE_DIR
-    return os.path.expanduser('~/Library/Application Support/360Central')
+    return _default_user_data_dir()
 
 
 def _resolve_download_dir(data_dir):
     env_dl = os.environ.get('C360_DOWNLOAD_DIR', '').strip()
     if env_dl:
         return os.path.abspath(os.path.expanduser(env_dl))
-    if IS_MACOS_APP and sys.platform == 'darwin':
-        return os.path.expanduser('~/Downloads/360Central')
+    if IS_MACOS_APP or IS_WINDOWS_APP:
+        return os.path.join(os.path.expanduser('~'), 'Downloads', '360Central')
     return os.path.join(data_dir, 'downloads')
 
 
@@ -2809,6 +2820,8 @@ def api_health():
         'ok': True,
         'app': '360Central',
         'macos_app': IS_MACOS_APP,
+        'windows_app': IS_WINDOWS_APP,
+        'desktop_app': IS_DESKTOP_APP,
         'data_dir': DATA_DIR,
         'download_dir': BASE_DOWNLOAD_DIR,
     })
@@ -2836,6 +2849,8 @@ def get_download_folders():
         'folders': get_all_download_folders(),
         'target': get_target_settings(),
         'macos_app': IS_MACOS_APP,
+        'windows_app': IS_WINDOWS_APP,
+        'desktop_app': IS_DESKTOP_APP,
         'default_download_dir': BASE_DOWNLOAD_DIR,
         'capabilities': {
             'iso2god_cli': bool(x360.find_iso2god_cli()),
