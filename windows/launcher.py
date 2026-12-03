@@ -762,7 +762,7 @@ class Win32TrayHost:
         user32.RegisterClassExW(ctypes.byref(wc))
 
         self.hwnd = user32.CreateWindowExW(
-            0, class_name, APP_NAME, 0,
+            0, class_name, f'{APP_NAME}TrayHost', 0,
             0, 0, 0, 0, None, None, hinstance, None
         )
         if not self.hwnd:
@@ -944,16 +944,33 @@ def main(argv=None):
             except Exception:
                 pass
         _remove_instance_file(instance_file)
+        tray = state['tray']
+        if tray is not None:
+            try:
+                tray._remove_tray_icon()
+                tray.request_quit()
+            except Exception:
+                pass
         srv = state['server']
         if srv is not None:
+            # Shut down Werkzeug non-blockingly so keep-alive / polling sockets never stall exit
+            def _stop_http():
+                try:
+                    srv.shutdown()
+                except Exception:
+                    pass
+                try:
+                    srv.server_close()
+                except Exception:
+                    pass
+
+            stopper = threading.Thread(target=_stop_http, daemon=True)
+            stopper.start()
+            stopper.join(timeout=0.35)
             try:
-                srv.shutdown()
                 srv.server_close()
             except Exception:
                 pass
-        tray = state['tray']
-        if tray is not None:
-            tray.request_quit()
         try:
             log_handle.flush()
         except Exception:
@@ -986,10 +1003,22 @@ def main(argv=None):
         win = state['window']
         if win is not None:
             try:
+                native = getattr(win, 'native', None)
+                if native is not None:
+                    from System import Action
+                    native.BeginInvoke(Action(lambda: native.Hide()))
+            except Exception:
+                pass
+            try:
                 win.destroy()
             except Exception:
                 pass
         do_shutdown()
+        # Ensure pythonnet / WebView2 finalizers can never stall process exit
+        def _force_exit():
+            time.sleep(0.5)
+            os._exit(0)
+        threading.Thread(target=_force_exit, daemon=True).start()
 
     def restart_as_admin():
         if _is_windows_admin():
@@ -1043,9 +1072,12 @@ def main(argv=None):
     if use_native_window:
         import webview
 
-        # Force dark title bar from frame 0 (even when Windows is in Light Mode)
+        # Configure dark title bar and Edge WebView2 settings cleanly on the WinForms STA thread
+        # (avoids off-thread COM access or extra .NET event subscriptions that can deadlock on close)
         try:
             from webview.platforms import winforms as _wf
+            from webview.platforms import edgechromium as _ec
+
             _orig_update_theme = _wf.BrowserView.BrowserForm.update_title_bar_theme
 
             def _always_dark_theme(form_self):
@@ -1057,6 +1089,37 @@ def main(argv=None):
 
             _wf.BrowserView.BrowserForm.is_dark_theme = lambda _self: True
             _wf.BrowserView.BrowserForm.update_title_bar_theme = _always_dark_theme
+
+            _orig_wv_ready = _ec.EdgeChrome.on_webview_ready
+
+            def _patched_wv_ready(ec_self, sender, ready_args):
+                _orig_wv_ready(ec_self, sender, ready_args)
+                try:
+                    if ready_args.IsSuccess and sender.CoreWebView2 is not None:
+                        s = sender.CoreWebView2.Settings
+                        s.AreBrowserAcceleratorKeysEnabled = True
+                        s.AreDefaultContextMenusEnabled = True
+                        s.IsStatusBarEnabled = False
+                except Exception:
+                    pass
+
+            _ec.EdgeChrome.on_webview_ready = _patched_wv_ready
+
+            _orig_nav_start = _ec.EdgeChrome.on_navigation_start
+
+            def _patched_nav_start(ec_self, sender, nav_args):
+                try:
+                    uri = str(getattr(nav_args, 'Uri', '') or '')
+                    parsed = urllib.parse.urlparse(uri)
+                    if parsed.scheme in ('http', 'https') and parsed.hostname not in ('127.0.0.1', 'localhost'):
+                        nav_args.Cancel = True
+                        threading.Thread(target=webbrowser.open, args=(uri,), daemon=True).start()
+                        return
+                except Exception:
+                    pass
+                _orig_nav_start(ec_self, sender, nav_args)
+
+            _ec.EdgeChrome.on_navigation_start = _patched_nav_start
         except Exception:
             pass
 
@@ -1081,19 +1144,40 @@ def main(argv=None):
         state['window'] = win
 
         def _on_window_closing():
-            if state['force_quit'] or shutdown_once.is_set():
-                return True
-            app_mod = state['app_mod']
-            if app_mod is not None and app_mod.has_active_background_work():
-                try:
-                    win.hide()
-                except Exception:
-                    pass
-                tray.show_notification(
-                    APP_NAME,
-                    '360Central is still running in the system tray while transfers finish. Click the tray icon to reopen.',
-                )
-                return False
+            native = getattr(win, 'native', None)
+            if not state['force_quit'] and not shutdown_once.is_set():
+                app_mod = state['app_mod']
+                if app_mod is not None and app_mod.has_active_background_work():
+                    # Already on WinForms STA thread: hide directly without re-entrant Invoke
+                    try:
+                        if native is not None:
+                            native.Hide()
+                    except Exception:
+                        pass
+                    threading.Thread(
+                        target=tray.show_notification,
+                        args=(
+                            APP_NAME,
+                            '360Central is still running in the system tray while transfers finish. Click the tray icon to reopen.',
+                        ),
+                        daemon=True,
+                    ).start()
+                    return False
+
+            # Hide window immediately so closing feels instantaneous, then tear down cleanly
+            try:
+                if native is not None:
+                    native.Hide()
+            except Exception:
+                pass
+
+            def _async_teardown():
+                do_shutdown()
+                # Failsafe: prevent pythonnet/WebView2 COM disposal from ever hanging process exit
+                time.sleep(0.6)
+                os._exit(0)
+
+            threading.Thread(target=_async_teardown, name='c360-exit', daemon=True).start()
             return True
 
         def _on_window_shown():
@@ -1102,69 +1186,16 @@ def main(argv=None):
                 if native is not None:
                     hwnd = int(native.Handle.ToInt64())
                     _apply_dark_window_chrome(hwnd, icon_path)
-                    # Override pywebview's light-mode title bar update so 360Central always stays dark
-                    native.update_title_bar_theme = lambda: _apply_dark_window_chrome(hwnd, icon_path)
             except Exception:
                 logger.debug('Could not customize native WinForms chrome', exc_info=True)
 
         win.events.closing += _on_window_closing
         win.events.shown += _on_window_shown
 
-        def _configure_webview2_and_navigate(window):
-            # Re-apply dark title bar & crisp icon as soon as native Form exists
-            for _ in range(50):
-                native = getattr(window, 'native', None)
-                if native is not None:
-                    try:
-                        hwnd = int(native.Handle.ToInt64())
-                        _apply_dark_window_chrome(hwnd, icon_path)
-                        native.update_title_bar_theme = lambda h=hwnd: _apply_dark_window_chrome(h, icon_path)
-                    except Exception:
-                        pass
-                    break
-                time.sleep(0.05)
-
-            # Configure WebView2 settings (enable Ctrl+R/F5/zoom/context menu & intercept external links)
-            def _wire_core_webview2():
-                for _ in range(80):
-                    try:
-                        native = getattr(window, 'native', None)
-                        browser = getattr(native, 'browser', None) if native else None
-                        wv = getattr(browser, 'webview', None) if browser else None
-                        core = getattr(wv, 'CoreWebView2', None) if wv else None
-                        if core is not None:
-                            def _apply_core():
-                                try:
-                                    s = core.Settings
-                                    s.AreBrowserAcceleratorKeysEnabled = True
-                                    s.AreDefaultContextMenusEnabled = True
-                                    s.IsStatusBarEnabled = False
-
-                                    def _on_nav_starting(_sender, nav_args):
-                                        try:
-                                            uri = str(nav_args.Uri or '')
-                                            parsed = urllib.parse.urlparse(uri)
-                                            if parsed.scheme in ('http', 'https') and parsed.hostname not in ('127.0.0.1', 'localhost'):
-                                                nav_args.Cancel = True
-                                                webbrowser.open(uri)
-                                        except Exception:
-                                            pass
-
-                                    core.NavigationStarting += _on_nav_starting
-                                except Exception:
-                                    pass
-
-                            from System import Action
-                            native.BeginInvoke(Action(_apply_core))
-                            return
-                    except Exception:
-                        pass
-                    time.sleep(0.1)
-
-            threading.Thread(target=_wire_core_webview2, daemon=True).start()
-
-            # Wait for Flask backend readiness, then load the app UI (or error page)
+        def _wait_backend_and_navigate(window):
             backend_ready_ev.wait(timeout=20.0)
+            if shutdown_once.is_set():
+                return
             if state['backend_error'] or not _probe_health(port, timeout=1.0):
                 err_msg = state['backend_error'] or 'Local Flask server did not respond in time.'
                 window.load_html(_build_error_html('360Central Failed to Start', err_msg, log_path))
@@ -1175,7 +1206,7 @@ def main(argv=None):
         os.makedirs(webview_storage, exist_ok=True)
         try:
             webview.start(
-                func=_configure_webview2_and_navigate,
+                func=_wait_backend_and_navigate,
                 args=(win,),
                 gui='edgechromium',
                 private_mode=False,
@@ -1184,7 +1215,7 @@ def main(argv=None):
             )
         finally:
             do_shutdown()
-        return 0
+        os._exit(0)
 
     # ============ Mode 2: Browser / Headless Tray Mode (--browser, --no-browser, or WebView2 fallback) ============
     backend_ready_ev.wait(timeout=20.0)
