@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>360Central</string>
+    <key>CFBundleExecutable</key>
+    <string>360Central</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.360central.app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>360Central</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.0</string>
+    <key>LSMultipleInstancesProhibited</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>360Central needs access to removable USB drives and external HDDs to format drives, install Aurora/Salvia, and manage Xbox 360 and retro game libraries.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>360Central saves downloaded ROMs and game archives to your Downloads folder unless another target drive is selected.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>360Central accesses files you select for local game import.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>360Central accesses files you select for local game import.</string>
+</dict>
+</plist>

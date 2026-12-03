@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>360Central — Sign In</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="login-page">
+    <div class="login-container">
+        <div class="login-card">
+            <div class="logo">
+                <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="12" cy="12" r="10"/>
+                    <path d="M7 7l10 10M17 7L7 17"/>
+                </svg>
+                <h1>360Central</h1>
+                <p>Xbox 360, Original Xbox &amp; Salvia Hub</p>
+            </div>
+
+            {% if error %}
+            <div class="login-error">{{ error }}</div>
+            {% endif %}
+
+            <!-- Internet Archive Credentials Form -->
+            <form action="/auth" method="POST" class="login-form">
+                <div class="form-group">
+                    <label for="username">Internet Archive Email</label>
+                    <input type="email" id="username" name="username" required
+                           placeholder="you@example.com" autocomplete="email">
+                </div>
+
+                <div class="form-group">
+                    <label for="password">Password</label>
+                    <input type="password" id="password" name="password" required
+                           placeholder="Internet Archive password" autocomplete="current-password">
+                </div>
+
+                <button type="submit" class="btn btn-primary btn-full">Sign In</button>
+            </form>
+
+            <div class="login-divider"><span>or</span></div>
+
+            <form action="/auth/guest" method="POST">
+                <button type="submit" class="btn btn-outline btn-full">Continue as Guest</button>
+            </form>
+
+            <div class="login-info">
+                <p>Sign in for login-restricted archive.org ROMs, or use Guest mode for public items &amp; drive tools.</p>
+                <p><a href="https://archive.org/account/signup" target="_blank" rel="noopener">Create an Internet Archive account</a></p>
+            </div>
+
+        </div>
+    </div>
+</body>
+</html>

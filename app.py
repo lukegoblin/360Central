@@ -1,0 +1,5060 @@
+"""
+360Central — Flask Backend & REST API (`app.py`)
+Coordinates Internet Archive discovery, host-staged FAT32-safe downloading, deep auto-sorting,
+GOD/Xbox OG/Salvia processing, unified library scanning, non-blocking cover prefetching,
+local import deployment, and BadBuilder + Apps/Aurora + Apps/Salvia drive building.
+"""
+
+from flask import (
+    Flask, render_template, request, jsonify,
+    session, redirect, url_for, send_file, Response
+)
+from internetarchive import get_session
+import requests
+import os
+import re
+import sys
+import html
+import time
+import uuid
+import json
+import socket
+import shutil
+import hashlib
+import tempfile
+import threading
+import subprocess
+import logging
+from datetime import datetime
+from urllib.parse import quote
+
+import zipfile
+import xbox360_manager as x360
+import ai_assistant as ai_mod
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+IS_FROZEN = bool(getattr(sys, 'frozen', False))
+IS_MACOS_APP = IS_FROZEN or os.environ.get('C360_MACOS_APP') == '1'
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+RESOURCE_DIR = getattr(sys, '_MEIPASS', BASE_DIR)
+
+
+def _resolve_data_dir():
+    env_dir = os.environ.get('C360_DATA_DIR', '').strip()
+    if env_dir:
+        return os.path.abspath(os.path.expanduser(env_dir))
+    if IS_MACOS_APP and sys.platform == 'darwin':
+        return os.path.expanduser('~/Library/Application Support/360Central')
+    if IS_FROZEN:
+        return os.path.expanduser('~/.360central')
+    if os.access(BASE_DIR, os.W_OK):
+        return BASE_DIR
+    return os.path.expanduser('~/Library/Application Support/360Central')
+
+
+def _resolve_download_dir(data_dir):
+    env_dl = os.environ.get('C360_DOWNLOAD_DIR', '').strip()
+    if env_dl:
+        return os.path.abspath(os.path.expanduser(env_dl))
+    if IS_MACOS_APP and sys.platform == 'darwin':
+        return os.path.expanduser('~/Downloads/360Central')
+    return os.path.join(data_dir, 'downloads')
+
+
+DATA_DIR = _resolve_data_dir()
+BASE_DOWNLOAD_DIR = _resolve_download_dir(DATA_DIR)
+CACHE_DIR = os.path.join(DATA_DIR, 'cache')
+ASSETS_CACHE_DIR = os.path.join(CACHE_DIR, 'assets')
+PKG_CACHE_DIR = os.path.join(CACHE_DIR, 'packages')
+CONFIG_FILE = os.path.join(DATA_DIR, 'config.json')
+HISTORY_FILE = os.path.join(DATA_DIR, 'download_history.json')
+SECRET_KEY_FILE = os.path.join(DATA_DIR, '.secret_key')
+
+for d in (DATA_DIR, BASE_DOWNLOAD_DIR, ASSETS_CACHE_DIR, PKG_CACHE_DIR):
+    os.makedirs(d, exist_ok=True)
+
+ASSET_PREFETCHER = x360.AssetPrefetcher(ASSETS_CACHE_DIR, num_workers=2)
+
+
+def get_or_create_secret_key():
+    env_key = os.environ.get('FLASK_SECRET_KEY')
+    if env_key:
+        return env_key
+    try:
+        if os.path.exists(SECRET_KEY_FILE):
+            with open(SECRET_KEY_FILE, 'r', encoding='utf-8') as f:
+                key = f.read().strip()
+                if key:
+                    return key
+        key = os.urandom(32).hex()
+        with open(SECRET_KEY_FILE, 'w', encoding='utf-8') as f:
+            f.write(key)
+        return key
+    except IOError:
+        return os.urandom(32).hex()
+
+
+app = Flask(
+    __name__,
+    template_folder=os.path.join(RESOURCE_DIR, 'templates'),
+    static_folder=os.path.join(RESOURCE_DIR, 'static'),
+)
+app.secret_key = get_or_create_secret_key()
+
+
+# ============ Console Configuration ============
+
+CONSOLE_CONFIG = {
+    'xbox360': {
+        'name': 'Xbox 360',
+        'readable_extensions': ['.iso.gz', '.iso', '.xex'],
+        'extensions': ['.iso.gz', '.iso', '.xex', '.bin', '.gz', '.zip', '.7z'],
+        'search_terms': ['xbox 360', 'xbox360', 'xbox_360'],
+        'folder': 'Games Xbox360',
+        'group': 'xbox',
+    },
+    'xbox_og': {
+        'name': 'Xbox Original',
+        'readable_extensions': ['.iso', '.xiso', '.xbe'],
+        'extensions': ['.iso', '.xiso', '.xbe', '.zip', '.7z', '.gz'],
+        'search_terms': ['original xbox', 'xbox original', 'xbox iso', 'xiso'],
+        'folder': 'Games Xbox',
+        'group': 'xbox',
+    },
+    '3do': {
+        'name': '3DO',
+        'readable_extensions': ['.iso', '.bin', '.cue', '.chd'],
+        'extensions': ['.iso', '.bin', '.cue', '.chd', '.zip', '.7z'],
+        'search_terms': ['3do'],
+        'folder': '3do',
+        'group': 'salvia',
+    },
+    'amiga500': {
+        'name': 'Amiga 500',
+        'readable_extensions': [
+            '.adf', '.adz', '.dms', '.fdi', '.raw', '.ipf', '.hdf', '.hdz',
+            '.lha', '.slave', '.info', '.cue', '.ccd', '.nrg', '.mds', '.iso',
+            '.chd', '.uae', '.m3u', '.zip', '.7z',
+        ],
+        'extensions': [
+            '.adf', '.adz', '.dms', '.fdi', '.raw', '.ipf', '.hdf', '.hdz',
+            '.lha', '.slave', '.info', '.cue', '.ccd', '.nrg', '.mds', '.iso',
+            '.chd', '.uae', '.m3u', '.zip', '.7z',
+        ],
+        'search_terms': ['amiga 500', 'amiga'],
+        'folder': 'amiga500',
+        'group': 'salvia',
+        'keep_multi_file_archive': True,
+    },
+    'amiga1200': {
+        'name': 'Amiga 1200',
+        'readable_extensions': [
+            '.adf', '.adz', '.dms', '.fdi', '.raw', '.ipf', '.hdf', '.hdz',
+            '.lha', '.slave', '.info', '.cue', '.ccd', '.nrg', '.mds', '.iso',
+            '.chd', '.uae', '.m3u', '.zip', '.7z',
+        ],
+        'extensions': [
+            '.adf', '.adz', '.dms', '.fdi', '.raw', '.ipf', '.hdf', '.hdz',
+            '.lha', '.slave', '.info', '.cue', '.ccd', '.nrg', '.mds', '.iso',
+            '.chd', '.uae', '.m3u', '.zip', '.7z',
+        ],
+        'search_terms': ['amiga 1200', 'amiga aga'],
+        'folder': 'amiga1200',
+        'group': 'salvia',
+        'keep_multi_file_archive': True,
+    },
+    'amigacd32': {
+        'name': 'Amiga CD32',
+        'readable_extensions': [
+            '.adf', '.adz', '.dms', '.fdi', '.raw', '.ipf', '.hdf', '.hdz',
+            '.lha', '.slave', '.info', '.cue', '.ccd', '.nrg', '.mds', '.iso',
+            '.chd', '.uae', '.m3u', '.zip', '.7z',
+        ],
+        'extensions': [
+            '.adf', '.adz', '.dms', '.fdi', '.raw', '.ipf', '.hdf', '.hdz',
+            '.lha', '.slave', '.info', '.cue', '.ccd', '.nrg', '.mds', '.iso',
+            '.chd', '.uae', '.m3u', '.zip', '.7z',
+        ],
+        'search_terms': ['amiga cd32', 'amigacd32'],
+        'folder': 'amigacd32',
+        'group': 'salvia',
+        'keep_multi_file_archive': True,
+    },
+    'atari800': {
+        'name': 'Atari 8-bit',
+        'readable_extensions': [
+            '.xfd', '.atr', '.dcm', '.cas', '.bin', '.a52', '.zip',
+            '.atx', '.car', '.rom', '.com', '.xex', '.m3u',
+        ],
+        'extensions': [
+            '.xfd', '.atr', '.dcm', '.cas', '.bin', '.a52', '.zip', '.7z',
+            '.atx', '.car', '.rom', '.com', '.xex', '.m3u',
+        ],
+        'search_terms': ['atari 800', 'atari 8-bit'],
+        'folder': 'atari800',
+        'group': 'salvia',
+    },
+    'atari2600': {
+        'name': 'Atari 2600',
+        'readable_extensions': ['.a26', '.bin', '.mvz', '.zip'],
+        'extensions': ['.a26', '.bin', '.mvz', '.zip', '.7z'],
+        'search_terms': ['atari 2600'],
+        'folder': 'atari2600',
+        'group': 'salvia',
+    },
+    'atari5200': {
+        'name': 'Atari 5200',
+        'readable_extensions': [
+            '.xfd', '.atr', '.dcm', '.cas', '.bin', '.a52', '.zip',
+            '.atx', '.car', '.rom', '.com', '.xex', '.m3u',
+        ],
+        'extensions': [
+            '.xfd', '.atr', '.dcm', '.cas', '.bin', '.a52', '.zip', '.7z',
+            '.atx', '.car', '.rom', '.com', '.xex', '.m3u',
+        ],
+        'search_terms': ['atari 5200'],
+        'folder': 'atari5200',
+        'group': 'salvia',
+    },
+    'atarilynx': {
+        'name': 'Atari Lynx',
+        'readable_extensions': ['.lnx', '.lyx', '.bll', '.o', '.zip'],
+        'extensions': ['.lnx', '.lyx', '.bll', '.o', '.zip', '.7z'],
+        'search_terms': ['atari lynx'],
+        'folder': 'atarilynx',
+        'group': 'salvia',
+    },
+    'c64': {
+        'name': 'Commodore 64',
+        'readable_extensions': ['.d64', '.t64', '.x64', '.p00', '.lnx', '.lyx', '.zip', '.prg', '.m3u'],
+        'extensions': ['.d64', '.t64', '.x64', '.p00', '.lnx', '.lyx', '.zip', '.7z', '.prg', '.m3u'],
+        'search_terms': ['commodore 64', 'c64'],
+        'folder': 'c64',
+        'group': 'salvia',
+    },
+    'cannonball': {
+        'name': 'Cannonball',
+        'readable_extensions': ['.game'],
+        'extensions': ['.game', '.zip', '.7z'],
+        'search_terms': ['outrun', 'cannonball'],
+        'folder': 'cannonball',
+        'group': 'salvia',
+    },
+    'dos': {
+        'name': 'MS-DOS',
+        'readable_extensions': [
+            '.zip', '.dosz', '.exe', '.com', '.bat', '.iso', '.chd', '.cue',
+            '.ins', '.img', '.ima', '.vhd', '.jrc', '.m3u', '.m3u8', '.conf',
+        ],
+        'extensions': [
+            '.zip', '.7z', '.dosz', '.exe', '.com', '.bat', '.iso', '.chd', '.cue',
+            '.ins', '.img', '.ima', '.vhd', '.jrc', '.m3u', '.m3u8', '.conf',
+        ],
+        'search_terms': ['ms-dos', 'dosbox', 'dos games'],
+        'folder': 'dos',
+        'group': 'salvia',
+        'keep_multi_file_archive': True,
+    },
+    'arcade': {
+        'name': 'Arcade (FBNeo)',
+        'readable_extensions': ['.zip', '.7z', '.cue', '.ccd', '.chd'],
+        'extensions': ['.zip', '.7z', '.cue', '.ccd', '.chd'],
+        'search_terms': ['arcade', 'fbneo', 'finalburn neo'],
+        'folder': 'fbneo',
+        'group': 'salvia',
+        'keep_zip_as_rom': True,
+    },
+    'neo_geo_cd': {
+        'name': 'NeoGeo CD (FBNeo)',
+        'readable_extensions': ['.cue', '.ccd', '.chd'],
+        'extensions': ['.cue', '.ccd', '.chd', '.zip', '.7z'],
+        'search_terms': ['neogeo cd', 'neo geo cd'],
+        'folder': 'fbneo/neocd',
+        'group': 'salvia',
+    },
+    'fbneo_megadrive': {
+        'name': 'Megadrive (FBNeo)',
+        'readable_extensions': ['.zip'],
+        'extensions': ['.zip', '.7z'],
+        'search_terms': ['paprium', 'fbneo megadrive'],
+        'folder': 'fbneo/megadrive',
+        'group': 'salvia',
+        'keep_zip_as_rom': True,
+    },
+    'gb': {
+        'name': 'Game Boy / Color',
+        'readable_extensions': ['.zip', '.gb', '.gbc', '.dmg'],
+        'extensions': ['.zip', '.7z', '.gb', '.gbc', '.dmg'],
+        'search_terms': ['game boy', 'gameboy', 'game boy color'],
+        'folder': 'gb',
+        'group': 'salvia',
+    },
+    'gba': {
+        'name': 'Game Boy Advance',
+        'readable_extensions': ['.gba', '.zip'],
+        'extensions': ['.gba', '.zip', '.7z'],
+        'search_terms': ['game boy advance', 'gba'],
+        'folder': 'gba',
+        'group': 'salvia',
+    },
+    'megadrive': {
+        'name': 'Megadrive / Genesis',
+        'readable_extensions': ['.m3u', '.mdx', '.md', '.smd', '.gen', '.sgd', '.68k', '.bin', '.zip'],
+        'extensions': ['.m3u', '.mdx', '.md', '.smd', '.gen', '.sgd', '.68k', '.bin', '.zip', '.7z'],
+        'search_terms': ['megadrive', 'sega genesis', 'sega megadrive'],
+        'folder': 'Genesis',
+        'group': 'salvia',
+    },
+    'gamegear': {
+        'name': 'Game Gear',
+        'readable_extensions': ['.gg', '.zip'],
+        'extensions': ['.gg', '.zip', '.7z'],
+        'search_terms': ['game gear'],
+        'folder': 'gg',
+        'group': 'salvia',
+    },
+    'mame2003': {
+        'name': 'M.A.M.E (2003)',
+        'readable_extensions': ['.zip'],
+        'extensions': ['.zip', '.7z'],
+        'search_terms': ['mame 2003', 'mame2003', 'mame'],
+        'folder': 'mame2003/roms',
+        'group': 'salvia',
+        'keep_zip_as_rom': True,
+    },
+    'sega_cd': {
+        'name': 'Sega CD',
+        'readable_extensions': ['.m3u', '.bin', '.cue', '.iso', '.chd', '.zip'],
+        'extensions': ['.m3u', '.bin', '.cue', '.iso', '.chd', '.zip', '.7z'],
+        'search_terms': ['sega cd', 'mega cd', 'megacd'],
+        'folder': 'megacd',
+        'group': 'salvia',
+    },
+    'msx': {
+        'name': 'MSX (FBNeo)',
+        'readable_extensions': ['.zip'],
+        'extensions': ['.zip', '.7z'],
+        'search_terms': ['fbneo msx', 'msx'],
+        'folder': 'msx',
+        'group': 'salvia',
+        'keep_zip_as_rom': True,
+    },
+    'msx2': {
+        'name': 'MSX / MSX2 / MSX2+ (BlueMSX)',
+        'readable_extensions': [
+            '.zip', '.rom', '.ri', '.mx1', '.mx2', '.dsk',
+            '.col', '.sg', '.sc', '.sf', '.cas', '.m3u',
+        ],
+        'extensions': [
+            '.zip', '.7z', '.rom', '.ri', '.mx1', '.mx2', '.dsk',
+            '.col', '.sg', '.sc', '.sf', '.cas', '.m3u',
+        ],
+        'search_terms': ['msx2', 'msx'],
+        'folder': 'msx2',
+        'group': 'salvia',
+    },
+    'n64': {
+        'name': 'Nintendo 64',
+        'readable_extensions': ['.zip', '.n64', '.z64'],
+        'extensions': ['.zip', '.7z', '.n64', '.z64'],
+        'search_terms': ['nintendo 64', 'n64'],
+        'folder': 'n64',
+        'group': 'salvia',
+    },
+    'nes': {
+        'name': 'Nintendo NES / Famicom',
+        'readable_extensions': ['.nes', '.fds', '.unf', '.unif', '.zip'],
+        'extensions': ['.nes', '.fds', '.unf', '.unif', '.zip', '.7z'],
+        'search_terms': ['nintendo entertainment system', 'nes', 'famicom'],
+        'folder': 'nes',
+        'group': 'salvia',
+    },
+    'ngp': {
+        'name': 'NeoGeo Pocket (FBNeo)',
+        'readable_extensions': ['.zip'],
+        'extensions': ['.zip', '.7z'],
+        'search_terms': ['neogeo pocket', 'neo geo pocket'],
+        'folder': 'ngp',
+        'group': 'salvia',
+        'keep_zip_as_rom': True,
+    },
+    'ngp_beetle': {
+        'name': 'NeoGeo Pocket (Beetle)',
+        'readable_extensions': ['.zip', '.ngp', '.ngc', '.ngpc', '.npc'],
+        'extensions': ['.zip', '.7z', '.ngp', '.ngc', '.ngpc', '.npc'],
+        'search_terms': ['neogeo pocket color', 'neo geo pocket'],
+        'folder': 'ngp-beetle',
+        'group': 'salvia',
+    },
+    'pce': {
+        'name': 'PC Engine / TurboGrafx-16',
+        'readable_extensions': ['.zip', '.pce'],
+        'extensions': ['.zip', '.7z', '.pce'],
+        'search_terms': ['pc engine', 'turbografx'],
+        'folder': 'pce',
+        'group': 'salvia',
+    },
+    'pce_cd': {
+        'name': 'PC Engine CD / TurboGrafx-CD',
+        'readable_extensions': ['.zip', '.pce', '.chd', '.cue', '.ccd', '.toc', '.m3u'],
+        'extensions': ['.zip', '.7z', '.pce', '.chd', '.cue', '.ccd', '.toc', '.m3u'],
+        'search_terms': ['pc engine cd', 'turbografx cd'],
+        'folder': 'pcecd',
+        'group': 'salvia',
+    },
+    'pcfx': {
+        'name': 'PC-FX / SuperGrafx',
+        'readable_extensions': ['.zip', '.pce', '.sgx'],
+        'extensions': ['.zip', '.7z', '.pce', '.sgx'],
+        'search_terms': ['pc-fx', 'pcfx', 'supergrafx'],
+        'folder': 'pcfx',
+        'group': 'salvia',
+    },
+    'prboom': {
+        'name': 'Doom Engine (PrBoom)',
+        'readable_extensions': ['.wad'],
+        'extensions': ['.wad', '.zip', '.7z'],
+        'search_terms': ['doom', 'prboom'],
+        'folder': 'prboom',
+        'group': 'salvia',
+    },
+    'ps1': {
+        'name': 'PlayStation 1',
+        'readable_extensions': ['.iso', '.chd', '.bin', '.cue', '.m3u', '.img', '.mdf', '.pbp', '.cbn'],
+        'extensions': ['.iso', '.chd', '.bin', '.cue', '.m3u', '.img', '.mdf', '.pbp', '.cbn', '.zip', '.7z'],
+        'search_terms': ['playstation 1', 'ps1', 'psx', 'playstation'],
+        'folder': 'psx',
+        'group': 'salvia',
+    },
+    'quake': {
+        'name': 'Quake 1 Engine',
+        'readable_extensions': ['.pak'],
+        'extensions': ['.pak', '.zip', '.7z'],
+        'search_terms': ['quake'],
+        'folder': 'quake',
+        'group': 'salvia',
+    },
+    'scummvm': {
+        'name': 'SCUMMVM',
+        'readable_extensions': ['.scummvm', '.svm'],
+        'extensions': ['.scummvm', '.svm', '.zip', '.7z'],
+        'search_terms': ['scummvm', 'scumm'],
+        'folder': 'scummvm',
+        'group': 'salvia',
+    },
+    'sega32x': {
+        'name': 'Sega 32X',
+        'readable_extensions': ['.32x', '.zip'],
+        'extensions': ['.32x', '.zip', '.7z'],
+        'search_terms': ['sega 32x', 'sega32x'],
+        'folder': 'sega32x',
+        'group': 'salvia',
+    },
+    'mastersystem': {
+        'name': 'Master System / SG-1000',
+        'readable_extensions': ['.sms', '.bms', '.sg', '.zip'],
+        'extensions': ['.sms', '.bms', '.sg', '.zip', '.7z'],
+        'search_terms': ['master system', 'sg-1000'],
+        'folder': 'sms',
+        'group': 'salvia',
+    },
+    'snes': {
+        'name': 'Super Nintendo / Super Famicom',
+        'readable_extensions': ['.zip', '.sfc', '.smc', '.fig', '.gd3', '.gd7', '.dx2', '.bsx', '.swc'],
+        'extensions': ['.zip', '.7z', '.sfc', '.smc', '.fig', '.gd3', '.gd7', '.dx2', '.bsx', '.swc'],
+        'search_terms': ['super nintendo', 'snes', 'super famicom'],
+        'folder': 'snes',
+        'group': 'salvia',
+    },
+    'spectrum': {
+        'name': 'ZX Spectrum (FBNeo)',
+        'readable_extensions': ['.zip'],
+        'extensions': ['.zip', '.7z'],
+        'search_terms': ['zx spectrum', 'spectrum'],
+        'folder': 'spectrum',
+        'group': 'salvia',
+        'keep_zip_as_rom': True,
+    },
+    'virtualboy': {
+        'name': 'Virtual Boy',
+        'readable_extensions': ['.zip', '.vb', '.vboy', '.bin'],
+        'extensions': ['.zip', '.7z', '.vb', '.vboy', '.bin'],
+        'search_terms': ['virtual boy'],
+        'folder': 'virtualboy',
+        'group': 'salvia',
+    },
+    'wonderswan': {
+        'name': 'WonderSwan / Color',
+        'readable_extensions': ['.zip', '.ws', '.wsc'],
+        'extensions': ['.zip', '.7z', '.ws', '.wsc'],
+        'search_terms': ['wonderswan', 'wonder swan'],
+        'folder': 'wonderswan',
+        'group': 'salvia',
+    },
+    'x68000': {
+        'name': 'Sharp X68000',
+        'readable_extensions': [
+            '.dim', '.img', '.d88', '.88d', '.hdm', '.dup',
+            '.2hd', '.xdf', '.hdf', '.cmd', '.m3u',
+        ],
+        'extensions': [
+            '.dim', '.img', '.d88', '.88d', '.hdm', '.dup',
+            '.2hd', '.xdf', '.hdf', '.cmd', '.m3u', '.zip', '.7z',
+        ],
+        'search_terms': ['x68000', 'sharp x68000'],
+        'folder': 'x68000',
+        'group': 'salvia',
+    },
+}
+
+# Ensures every parent and nested folder in Usb0:\Roms is created on build/map
+SALVIA_CONSOLE_FOLDERS = sorted({
+    *{cfg['folder'] for cfg in CONSOLE_CONFIG.values() if cfg.get('group') == 'salvia'},
+    'fbneo', 'mame2003',
+})
+
+SPECIAL_FOLDER_KEYS = {
+    'all', 'apps', 'aurora', 'salvia', 'badupdate',
+    'emulators', 'roms_root', 'homebrew', 'xbox360_content',
+}
+
+PACK_KEYWORDS = (
+    'megathread', 'game pack', 'rom collection', 'complete pack',
+    'romset', 'rom set', 'full collection', 'no-intro', 'redump',
+    'tosec', '1g1r', 'full set', 'complete library', 'all games',
+    'htgdb', 'champion collection'
+)
+
+METADATA_SUFFIXES = (
+    '_meta.xml', '_files.xml', '_meta.sqlite', '_reviews.xml',
+    '_archive.torrent', '.torrent', '.sqlite'
+)
+
+ALL_GAME_EXTENSIONS = sorted(
+    {ext.lower() for cfg in CONSOLE_CONFIG.values() for ext in cfg['extensions']},
+    key=len,
+    reverse=True
+)
+
+
+def _build_unique_extension_map():
+    """Build map of extensions that unambiguously belong to a single console (excludes archives & shared extensions)."""
+    counts = {}
+    owners = {}
+    ambiguous_archives = {'.zip', '.7z', '.rar', '.gz', '.tar.gz', '.tgz'}
+    for ckey, cfg in CONSOLE_CONFIG.items():
+        for ext in cfg.get('readable_extensions', []):
+            e = ext.lower()
+            if e in ambiguous_archives:
+                continue
+            counts[e] = counts.get(e, 0) + 1
+            owners[e] = ckey
+    unique = {e: owners[e] for e, cnt in counts.items() if cnt == 1}
+    unique['.iso.gz'] = 'xbox360'
+    return unique
+
+
+UNIQUE_CONSOLE_EXTENSIONS = _build_unique_extension_map()
+
+
+def detect_single_console_for_file(filename):
+    """Return a console key ONLY when the file extension maps unambiguously to a single console."""
+    lower = (filename or '').lower()
+    if lower.endswith('.iso.gz'):
+        return 'xbox360'
+    for ext in sorted(UNIQUE_CONSOLE_EXTENSIONS.keys(), key=len, reverse=True):
+        if lower.endswith(ext):
+            return UNIQUE_CONSOLE_EXTENSIONS[ext]
+    return None
+
+
+def infer_console_from_ext(console_key, ext_hint=''):
+    """Resolve generic 'all'/'other'/'unspecified' library keys to a concrete console when ext_hint is unique."""
+    if console_key in ('all', 'other', 'unspecified') and ext_hint:
+        clean_ext = str(ext_hint).strip().lstrip('.').lower()
+        inferred = detect_single_console_for_file(f'game.{clean_ext}') if clean_ext else None
+        if inferred:
+            return inferred
+    return console_key
+
+
+# ============ Configuration & History Persistence ============
+
+config_lock = threading.Lock()
+history_lock = threading.Lock()
+MAX_HISTORY_ENTRIES = 500
+MAX_TRACKED_TASKS = 50
+
+DEFAULT_TARGET_SETTINGS = {
+    'target_type': 'local',  # 'local' | 'ftp'
+    'local_path': '',
+    'ftp': {
+        'host': '192.168.1.100',
+        'port': 21,
+        'username': 'xboxftp',
+        'password': 'xboxftp',
+        'device': 'Hdd1',
+        'passive': True,
+    },
+    'txbm': dict(x360.DEFAULT_TXBM_CONFIG),
+    'cover_source': 'xboxunity',
+    'auto_extract_validate': True,
+    'auto_sort_all_consoles': True,
+}
+
+
+def safe_int(val, default=0):
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def clean_user_path(val):
+    cleaned = str(val or '').strip().strip('"').strip("'")
+    if not cleaned:
+        return ''
+    expanded = os.path.expandvars(os.path.expanduser(cleaned))
+    return os.path.abspath(expanded)
+
+
+def _atomic_write_json(filepath, data):
+    parent = os.path.dirname(os.path.abspath(filepath))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix='.tmp_', suffix='.json', dir=parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp_path, filepath)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _merge_target_defaults(raw):
+    merged = {
+        'target_type': DEFAULT_TARGET_SETTINGS['target_type'],
+        'local_path': DEFAULT_TARGET_SETTINGS['local_path'],
+        'ftp': dict(DEFAULT_TARGET_SETTINGS['ftp']),
+        'txbm': dict(DEFAULT_TARGET_SETTINGS['txbm']),
+        'cover_source': DEFAULT_TARGET_SETTINGS['cover_source'],
+        'auto_extract_validate': DEFAULT_TARGET_SETTINGS['auto_extract_validate'],
+        'auto_sort_all_consoles': DEFAULT_TARGET_SETTINGS['auto_sort_all_consoles'],
+    }
+    if isinstance(raw, dict):
+        if raw.get('target_type') in ('local', 'ftp'):
+            merged['target_type'] = raw['target_type']
+        if isinstance(raw.get('local_path'), str):
+            merged['local_path'] = raw['local_path']
+        if isinstance(raw.get('ftp'), dict):
+            merged['ftp'].update(raw['ftp'])
+        if isinstance(raw.get('txbm'), dict):
+            merged['txbm'].update(x360._migrate_txbm_config(raw['txbm']))
+        if raw.get('cover_source') in ('xboxunity', 'libretro'):
+            merged['cover_source'] = raw['cover_source']
+        if 'auto_extract_validate' in raw:
+            merged['auto_extract_validate'] = bool(raw['auto_extract_validate'])
+        if 'auto_sort_all_consoles' in raw:
+            merged['auto_sort_all_consoles'] = bool(raw['auto_sort_all_consoles'])
+    return merged
+
+
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    data.setdefault('download_folders', {})
+                    data['target'] = _merge_target_defaults(data.get('target') or data.get('xbox360_manager'))
+                    data['ai'] = ai_mod.merge_ai_settings(data.get('ai'))
+                    return data
+        except (json.JSONDecodeError, IOError) as e:
+            logger.warning(f"Failed to load config.json: {e}")
+    return {
+        'download_folders': {},
+        'target': _merge_target_defaults(None),
+        'ai': ai_mod.merge_ai_settings(None),
+    }
+
+
+def _save_config_unlocked(config):
+    try:
+        _atomic_write_json(CONFIG_FILE, config)
+    except (IOError, OSError) as e:
+        logger.error(f"Failed to save config: {e}")
+
+
+CONFIG = load_config()
+
+
+def get_download_folder(key):
+    with config_lock:
+        return CONFIG.get('download_folders', {}).get(key, '')
+
+
+def set_download_folder(key, folder_path):
+    cleaned = clean_user_path(folder_path)
+    if cleaned:
+        os.makedirs(cleaned, exist_ok=True)
+    with config_lock:
+        folders = CONFIG.setdefault('download_folders', {})
+        if cleaned:
+            folders[key] = cleaned
+        else:
+            folders.pop(key, None)
+        _save_config_unlocked(CONFIG)
+    return cleaned
+
+
+def get_all_download_folders():
+    with config_lock:
+        return dict(CONFIG.get('download_folders', {}))
+
+
+def get_target_settings():
+    with config_lock:
+        return _merge_target_defaults(CONFIG.get('target'))
+
+
+def update_target_settings(patch):
+    with config_lock:
+        current = _merge_target_defaults(CONFIG.get('target'))
+        if isinstance(patch, dict):
+            if patch.get('target_type') in ('local', 'ftp'):
+                current['target_type'] = patch['target_type']
+            if 'local_path' in patch and isinstance(patch['local_path'], str):
+                current['local_path'] = clean_user_path(patch['local_path'])
+            if isinstance(patch.get('ftp'), dict):
+                current['ftp'].update(patch['ftp'])
+                current['ftp']['port'] = safe_int(current['ftp'].get('port', 21), 21)
+                current['ftp']['passive'] = bool(current['ftp'].get('passive', True))
+            if isinstance(patch.get('txbm'), dict):
+                current['txbm'].update(patch['txbm'])
+            if patch.get('cover_source') in ('xboxunity', 'libretro'):
+                current['cover_source'] = patch['cover_source']
+            if 'auto_extract_validate' in patch:
+                current['auto_extract_validate'] = bool(patch['auto_extract_validate'])
+            if 'auto_sort_all_consoles' in patch:
+                current['auto_sort_all_consoles'] = bool(patch['auto_sort_all_consoles'])
+        CONFIG['target'] = current
+        _save_config_unlocked(CONFIG)
+        return current
+
+
+def get_ai_settings():
+    """Return current AI Assistant configuration (toggled OFF by default)."""
+    with config_lock:
+        return ai_mod.merge_ai_settings(CONFIG.get('ai'))
+
+
+def update_ai_settings(patch):
+    """Persist AI Assistant configuration updates into config.json."""
+    with config_lock:
+        current = ai_mod.merge_ai_settings(CONFIG.get('ai'))
+        if isinstance(patch, dict):
+            current = ai_mod.merge_ai_settings({**current, **patch})
+        CONFIG['ai'] = current
+        _save_config_unlocked(CONFIG)
+        return current
+
+
+def get_large_files_dir():
+    """Return host directory where oversized (>=4 GB) raw files are saved when FAT32 cannot hold them."""
+    return os.path.join(BASE_DOWNLOAD_DIR, 'LargeFiles')
+
+
+def map_all_paths_to_drive(drive_root):
+    """Create the full drive layout and map Apps/Aurora, Apps/Salvia, Apps/Salvia/roms/<consoleid>,
+    BadUpdatePayload, Emulators, Games Xbox, Games Xbox360, Homebrew, Downloads, and Content onto a USB/HDD."""
+    drive_abs = clean_user_path(drive_root)
+    if not drive_abs:
+        raise ValueError('Drive root path is required.')
+
+    strip_su = get_target_settings().get('txbm', {}).get('strip_system_update', True)
+    v4_txbm = {**x360.DEFAULT_TXBM_CONFIG, 'strip_system_update': bool(strip_su)}
+    target = x360.LocalTarget(drive_abs, txbm_config=v4_txbm)
+    target.init_structure(salvia_console_folders=SALVIA_CONSOLE_FOLDERS)
+
+    roms_rel = target.config['roms_path']  # Apps/Salvia/roms
+    new_folders = {
+        'all': target.resolve(target.config['downloads_path']),            # <DRIVE>/Downloads
+        'apps': target.resolve(target.config['apps_path']),                # <DRIVE>/Apps
+        'aurora': target.resolve(target.config['aurora_path']),            # <DRIVE>/Apps/Aurora
+        'salvia': target.resolve(target.config['salvia_path']),            # <DRIVE>/Apps/Salvia
+        'badupdate': target.resolve(target.config['badupdate_path']),      # <DRIVE>/BadUpdatePayload
+        'emulators': target.resolve(target.config['emulators_path']),      # <DRIVE>/Emulators
+        'roms_root': target.resolve(roms_rel),                             # <DRIVE>/Apps/Salvia/roms
+        'homebrew': target.resolve(target.config['homebrew_path']),        # <DRIVE>/Homebrew
+        'xbox360': target.resolve(target.config['xbox360_games_path']),    # <DRIVE>/Games Xbox360
+        'xbox360_content': target.resolve(target.config['content_path']),  # <DRIVE>/Content/0000000000000000
+        'xbox_og': target.resolve(target.config['xbox_og_path']),          # <DRIVE>/Games Xbox
+    }
+    for key, cfg in CONSOLE_CONFIG.items():
+        if cfg.get('group') == 'salvia':
+            new_folders[key] = target.resolve(roms_rel, cfg['folder'])
+
+    with config_lock:
+        CONFIG['download_folders'] = dict(new_folders)
+        t_cfg = _merge_target_defaults(CONFIG.get('target'))
+        t_cfg['target_type'] = 'local'
+        t_cfg['local_path'] = drive_abs
+        t_cfg['txbm'] = dict(target.config)
+        CONFIG['target'] = t_cfg
+        _save_config_unlocked(CONFIG)
+
+    return new_folders, t_cfg
+
+
+def build_active_target(override=None):
+    """Instantiate either LocalTarget or FTPTarget based on persisted (or overridden) target settings."""
+    settings = get_target_settings()
+    if isinstance(override, dict):
+        settings = _merge_target_defaults({**settings, **override})
+
+    if settings['target_type'] == 'ftp':
+        ftp_cfg = settings['ftp']
+        host = str(ftp_cfg.get('host', '')).strip()
+        if not host:
+            raise ValueError('FTP host IP address is required.')
+        return x360.FTPTarget(
+            host=host,
+            port=safe_int(ftp_cfg.get('port', 21), 21),
+            username=ftp_cfg.get('username', 'xboxftp'),
+            password=ftp_cfg.get('password', 'xboxftp'),
+            device=ftp_cfg.get('device', 'Hdd1'),
+            passive=ftp_cfg.get('passive', True),
+            txbm_config=settings['txbm'],
+        )
+
+    local_path = settings.get('local_path', '').strip() or BASE_DOWNLOAD_DIR
+    os.makedirs(local_path, exist_ok=True)
+    return x360.LocalTarget(local_path, txbm_config=settings['txbm'])
+
+
+def get_xbox360_games_dir():
+    custom = get_download_folder('xbox360')
+    if custom:
+        return custom
+    settings = get_target_settings()
+    if settings['target_type'] == 'local' and settings.get('local_path'):
+        return x360.LocalTarget(settings['local_path'], settings['txbm']).resolve(
+            settings['txbm'].get('xbox360_games_path', 'Games Xbox360')
+        )
+    return os.path.join(BASE_DOWNLOAD_DIR, 'Games Xbox360')
+
+
+def get_xbox_content_dir():
+    custom = get_download_folder('xbox360_content')
+    if custom:
+        return custom
+    settings = get_target_settings()
+    if settings['target_type'] == 'local' and settings.get('local_path'):
+        return x360.LocalTarget(settings['local_path'], settings['txbm']).resolve(
+            settings['txbm'].get('content_path', 'Content/0000000000000000')
+        )
+    return os.path.join(BASE_DOWNLOAD_DIR, 'Content', '0000000000000000')
+
+
+def get_xbox_og_dir():
+    custom = get_download_folder('xbox_og')
+    if custom:
+        return custom
+    settings = get_target_settings()
+    if settings['target_type'] == 'local' and settings.get('local_path'):
+        return x360.LocalTarget(settings['local_path'], settings['txbm']).resolve(
+            settings['txbm'].get('xbox_og_path', 'Games Xbox')
+        )
+    return os.path.join(BASE_DOWNLOAD_DIR, 'Games Xbox')
+
+
+def get_unspecified_downloads_dir():
+    """Default destination for All Consoles / unspecified files (e.g. .zip): <DRIVE>/Downloads."""
+    custom = get_download_folder('all')
+    if custom:
+        return custom
+    settings = get_target_settings()
+    if settings['target_type'] == 'local' and settings.get('local_path'):
+        return x360.LocalTarget(settings['local_path'], settings['txbm']).resolve(
+            settings['txbm'].get('downloads_path', 'Downloads')
+        )
+    return os.path.join(BASE_DOWNLOAD_DIR, 'Downloads')
+
+
+def resolve_console_download_dir(console, search_console='', filename='', auto_sort_all=True):
+    """Determine destination directory for a download.
+    When downloading from a specific console search, always honor that search_console.
+    When downloading from an 'All Consoles' search:
+      - If auto_sort_all is True and the extension uniquely belongs to a single console, route there.
+      - Otherwise (unspecified / .zip / shared extensions, or auto_sort_all is False), send to <DRIVE>/Downloads.
+    """
+    if search_console and search_console != 'all' and search_console in CONSOLE_CONFIG:
+        console = search_console
+    elif search_console == 'all':
+        if auto_sort_all:
+            single = detect_single_console_for_file(filename)
+            if single:
+                console = single
+            else:
+                return get_unspecified_downloads_dir(), 'unspecified'
+        else:
+            return get_unspecified_downloads_dir(), 'all'
+
+    if console == 'xbox360':
+        return get_xbox360_games_dir(), 'xbox360'
+    if console == 'xbox_og':
+        return get_xbox_og_dir(), 'xbox_og'
+
+    custom = get_download_folder(console)
+    if custom:
+        return custom, console
+
+    if console in CONSOLE_CONFIG and CONSOLE_CONFIG[console].get('group') == 'salvia':
+        roms_root = get_download_folder('roms_root')
+        if roms_root:
+            return os.path.join(roms_root, CONSOLE_CONFIG[console]['folder']), console
+        settings = get_target_settings()
+        if settings['target_type'] == 'local' and settings.get('local_path'):
+            return x360.LocalTarget(settings['local_path'], settings['txbm']).resolve(
+                settings['txbm'].get('roms_path', 'Apps/Salvia/roms'),
+                CONSOLE_CONFIG[console]['folder']
+            ), console
+        return os.path.join(BASE_DOWNLOAD_DIR, 'Apps', 'Salvia', 'roms', CONSOLE_CONFIG[console]['folder']), console
+
+    return get_unspecified_downloads_dir(), 'unspecified'
+
+
+# ============ Download History ============
+
+def load_history():
+    if os.path.exists(HISTORY_FILE):
+        try:
+            with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return data[:MAX_HISTORY_ENTRIES]
+        except (json.JSONDecodeError, IOError):
+            pass
+    return []
+
+
+def _save_history_unlocked(entries):
+    try:
+        _atomic_write_json(HISTORY_FILE, entries)
+    except (IOError, OSError) as e:
+        logger.error(f"Failed to save download history: {e}")
+
+
+DOWNLOAD_HISTORY = load_history()
+
+
+def record_history_entry(identifier, filename, console, status, destination='', size=0, error='', note=''):
+    console_name = (
+        'Downloads (All Consoles)' if console == 'all'
+        else ('Downloads (Unspecified)' if console == 'unspecified'
+              else CONSOLE_CONFIG.get(console, {}).get('name', 'Other'))
+    )
+    entry = {
+        'id': uuid.uuid4().hex[:10],
+        'identifier': identifier,
+        'filename': filename,
+        'saved_name': os.path.basename(destination) if destination else os.path.basename(filename.replace('\\', '/')),
+        'console': console,
+        'console_name': console_name,
+        'destination': destination,
+        'size': safe_int(size, 0),
+        'status': status,
+        'error': error,
+        'note': note,
+        'timestamp': datetime.now().isoformat(),
+        'archive_url': f"https://archive.org/details/{quote(identifier)}" if identifier else '',
+    }
+    with history_lock:
+        DOWNLOAD_HISTORY.insert(0, entry)
+        del DOWNLOAD_HISTORY[MAX_HISTORY_ENTRIES:]
+        _save_history_unlocked(DOWNLOAD_HISTORY)
+    return entry
+
+
+def get_history_entries(status_filter='all', query=''):
+    q = (query or '').strip().lower()
+    st = (status_filter or 'all').strip().lower()
+    with history_lock:
+        snapshot = [dict(e) for e in DOWNLOAD_HISTORY]
+
+    total = len(snapshot)
+    results = []
+    for entry in snapshot:
+        if st != 'all' and entry.get('status') != st:
+            continue
+        if q:
+            haystack = ' '.join(
+                str(entry.get(k, '')) for k in ('filename', 'saved_name', 'identifier', 'console_name', 'destination')
+            ).lower()
+            if q not in haystack:
+                continue
+        results.append(entry)
+    return results, total
+
+
+def clear_history_entries():
+    with history_lock:
+        DOWNLOAD_HISTORY.clear()
+        _save_history_unlocked(DOWNLOAD_HISTORY)
+
+
+def delete_history_entry(entry_id):
+    with history_lock:
+        before = len(DOWNLOAD_HISTORY)
+        DOWNLOAD_HISTORY[:] = [e for e in DOWNLOAD_HISTORY if e.get('id') != entry_id]
+        removed = len(DOWNLOAD_HISTORY) < before
+        if removed:
+            _save_history_unlocked(DOWNLOAD_HISTORY)
+    return removed
+
+
+# ============ Internet Archive Helpers ============
+
+def authenticate_ia(email, password):
+    try:
+        from internetarchive.config import get_auth_config
+        from internetarchive.exceptions import AuthenticationError
+        try:
+            return get_auth_config(email, password)
+        except AuthenticationError as exc:
+            raise ValueError('Invalid Internet Archive email or password.') from exc
+    except ImportError:
+        pass
+
+    resp = requests.post(
+        'https://archive.org/services/xauthn/',
+        params={'op': 'login'},
+        data={'email': email, 'password': password},
+        headers={'User-Agent': '360Central/1.0'},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    if not payload.get('success'):
+        raise ValueError('Invalid Internet Archive email or password.')
+
+    values = payload.get('values', {})
+    return {
+        's3': values.get('s3', {}),
+        'cookies': values.get('cookies', {}),
+        'general': {'screenname': values.get('screenname') or email},
+    }
+
+
+def build_ia_session(auth_config=None):
+    cfg = {'general': {'user_agent_suffix': '360Central/1.0'}}
+    if isinstance(auth_config, dict):
+        if auth_config.get('s3'):
+            cfg['s3'] = auth_config['s3']
+        if auth_config.get('cookies'):
+            cfg['cookies'] = auth_config['cookies']
+        screenname = auth_config.get('general', {}).get('screenname')
+        if screenname:
+            cfg['general']['screenname'] = screenname
+
+    ia_sess = get_session(config=cfg)
+    if isinstance(auth_config, dict) and isinstance(auth_config.get('cookies'), dict):
+        for k, v in auth_config['cookies'].items():
+            if v:
+                ia_sess.cookies.set(k, str(v), domain='.archive.org')
+    return ia_sess
+
+
+def get_current_ia_session():
+    return build_ia_session(session.get('ia_auth_config'))
+
+
+def normalize_str(val, default=''):
+    if val is None:
+        return default
+    if isinstance(val, list):
+        return ', '.join(str(v) for v in val if v is not None) or default
+    return str(val)
+
+
+def strip_html(text):
+    return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', text)).strip() if text else ''
+
+
+def match_file_extension(filename, console='all'):
+    lower = filename.lower()
+    if any(lower.endswith(s) for s in METADATA_SUFFIXES):
+        return '', []
+
+    if console != 'all' and console in CONSOLE_CONFIG:
+        exts = sorted(CONSOLE_CONFIG[console]['extensions'], key=len, reverse=True)
+        for ext in exts:
+            if lower.endswith(ext.lower()):
+                return ext.lstrip('.'), [console]
+        return '', []
+
+    for ext in ALL_GAME_EXTENSIONS:
+        if lower.endswith(ext):
+            matched_consoles = [k for k, c in CONSOLE_CONFIG.items() if ext in {e.lower() for e in c['extensions']}]
+            return ext.lstrip('.'), matched_consoles
+    return '', []
+
+
+def resolve_download_path(download_dir, archive_filename, avoid_overwrite=False):
+    base_abs = os.path.abspath(download_dir)
+    normalized = archive_filename.replace('\\', '/').strip('/')
+    parts = [x360.sanitize_folder_name(p) for p in normalized.split('/') if p and p not in ('.', '..')]
+    rel_path = parts[-1] if parts else 'downloaded_file'
+    candidate = os.path.abspath(os.path.join(base_abs, rel_path))
+    if not x360.is_within_dir(candidate, base_abs, allow_equal=False):
+        raise ValueError(f"Unsafe target path: {archive_filename}")
+    if avoid_overwrite and os.path.exists(candidate):
+        stem, ext = os.path.splitext(rel_path)
+        if len(parts) > 1:
+            prefixed = f"{parts[-2]}_{rel_path}"
+            cand2 = os.path.abspath(os.path.join(base_abs, prefixed))
+            if x360.is_within_dir(cand2, base_abs, allow_equal=False) and not os.path.exists(cand2):
+                return cand2
+            stem, ext = os.path.splitext(prefixed)
+        counter = 1
+        while True:
+            alt = os.path.abspath(os.path.join(base_abs, f"{stem}_{counter}{ext}"))
+            if x360.is_within_dir(alt, base_abs, allow_equal=False) and not os.path.exists(alt):
+                return alt
+            counter += 1
+    return candidate
+
+
+def _sanitize_solr_term(term):
+    safe = re.sub(r'[+\-!(){}\[\]^~?:\\"/]', ' ', str(term or '')).strip()
+    tokens = [tok.lower() if tok in ('AND', 'OR', 'NOT') else tok for tok in safe.split()]
+    return ' '.join(tokens).strip()
+
+
+def build_solr_query(
+    query,
+    console='all',
+    search_type='all',
+    keywords=None,
+    keyword_mode='any',
+    exclude_keywords=None,
+):
+    parts = []
+    clean_query = _sanitize_solr_term(query)
+    if clean_query:
+        parts.append(f'({clean_query})')
+
+    if isinstance(keywords, str):
+        keywords = [k.strip() for k in re.split(r'[,;]+', keywords) if k.strip()]
+    if isinstance(keywords, list):
+        clean_kws = [_sanitize_solr_term(k) for k in keywords if _sanitize_solr_term(k)]
+        if clean_kws:
+            joiner = ' AND ' if str(keyword_mode or 'any').lower() == 'all' else ' OR '
+            kw_terms = [f'"{k}"' if ' ' in k else k for k in clean_kws[:12]]
+            parts.append('(' + joiner.join(kw_terms) + ')')
+
+    if console != 'all' and console in CONSOLE_CONFIG:
+        terms = CONSOLE_CONFIG[console]['search_terms']
+        parts.append('(' + ' OR '.join(f'"{t}"' for t in terms) + ')')
+
+    if search_type == 'packs':
+        pack_clause = ' OR '.join(f'"{t}"' for t in (
+            'no-intro', 'redump', 'romset', 'rom set', 'megathread',
+            'game pack', 'rom collection', 'complete', 'tosec', '1g1r', 'full set'
+        ))
+        parts.append(f'({pack_clause})')
+    elif search_type == 'games':
+        exclude_clause = ' OR '.join(f'"{t}"' for t in (
+            'no-intro', 'redump', 'romset', 'rom set', 'megathread',
+            'tosec', '1g1r', 'full set', 'complete set', 'rom collection'
+        ))
+        parts.append(f'-title:({exclude_clause})')
+
+    if isinstance(exclude_keywords, str):
+        exclude_keywords = [k.strip() for k in re.split(r'[,;]+', exclude_keywords) if k.strip()]
+    if isinstance(exclude_keywords, list):
+        clean_ex = [_sanitize_solr_term(k) for k in exclude_keywords if _sanitize_solr_term(k)]
+        if clean_ex:
+            ex_terms = [f'"{k}"' if ' ' in k else k for k in clean_ex[:12]]
+            parts.append('-title:(' + ' OR '.join(ex_terms) + ')')
+
+    positive_parts = [p for p in parts if not p.startswith('-title:')]
+    if not positive_parts:
+        return None
+    parts.append('mediatype:(software OR data)')
+    return ' AND '.join(parts)
+
+
+def run_ia_search(
+    query,
+    console='all',
+    search_type='all',
+    page=1,
+    limit=25,
+    ia_session=None,
+    keywords=None,
+    keyword_mode='any',
+    exclude_keywords=None,
+    sort_by='downloads',
+):
+    solr_query = build_solr_query(
+        query,
+        console=console,
+        search_type=search_type,
+        keywords=keywords,
+        keyword_mode=keyword_mode,
+        exclude_keywords=exclude_keywords,
+    )
+    if not solr_query:
+        return {'error': 'Enter a search term, keyword, or pick a console.'}, 400
+
+    page = max(1, safe_int(page, 1))
+    limit = min(50, max(1, safe_int(limit, 25)))
+
+    params = {
+        'q': solr_query,
+        'fl[]': [
+            'identifier', 'title', 'creator', 'description',
+            'mediatype', 'item_size', 'downloads', 'files_count', 'date', 'collection'
+        ],
+        'rows': limit,
+        'page': page,
+        'output': 'json',
+    }
+    sort_key = str(sort_by or 'downloads').strip().lower()
+    if sort_key == 'date':
+        params['sort[]'] = 'date desc'
+    elif sort_key != 'relevance':
+        params['sort[]'] = 'downloads desc'
+
+    ia_session = ia_session or get_current_ia_session()
+    resp = ia_session.get('https://archive.org/advancedsearch.php', params=params, timeout=30)
+    resp.raise_for_status()
+    response_obj = resp.json().get('response', {})
+    total = safe_int(response_obj.get('numFound', 0))
+    docs = response_obj.get('docs', [])
+
+    items = []
+    for doc in docs:
+        identifier = doc.get('identifier', '')
+        if not identifier:
+            continue
+        title = normalize_str(doc.get('title'), identifier)
+        creator = normalize_str(doc.get('creator'), 'Unknown')
+        raw_desc = strip_html(normalize_str(doc.get('description'), ''))
+        description = raw_desc[:200] + ('...' if len(raw_desc) > 200 else '')
+        raw_fc = doc.get('files_count')
+        file_count = safe_int(raw_fc, -1) if raw_fc is not None else -1
+        haystack = f"{identifier} {title} {raw_desc}".lower()
+        is_pack = any(kw in haystack for kw in PACK_KEYWORDS) or file_count >= 25
+
+        items.append({
+            'identifier': identifier,
+            'title': title,
+            'creator': creator,
+            'description': description,
+            'file_count': file_count,
+            'size': safe_int(doc.get('item_size', 0)),
+            'downloads': safe_int(doc.get('downloads', 0)),
+            'date': normalize_str(doc.get('date'), '')[:10],
+            'is_pack': is_pack,
+            'archive_url': f"https://archive.org/details/{quote(identifier)}",
+        })
+
+    if search_type == 'all':
+        items.sort(key=lambda x: (not x['is_pack'], -x['downloads']))
+
+    return {
+        'query': query,
+        'console': console,
+        'search_type': search_type,
+        'total': total,
+        'page': page,
+        'limit': limit,
+        'items': items,
+    }, 200
+
+
+# ============ Authentication Routes ============
+
+@app.route('/login')
+def login():
+    if session.get('ia_username'):
+        return redirect(url_for('index'))
+    return render_template('login.html', error=None)
+
+
+@app.route('/auth', methods=['POST'])
+def auth():
+    wants_json = request.is_json or 'application/json' in request.headers.get('Accept', '')
+    data = request.get_json(silent=True) if request.is_json else request.form
+    email = (data.get('username') or data.get('email') or '').strip()
+    password = (data.get('password') or '').strip()
+
+    if not email or not password:
+        msg = 'Internet Archive email and password are required.'
+        if wants_json:
+            return jsonify({'error': msg}), 400
+        return render_template('login.html', error=msg), 400
+
+    try:
+        auth_cfg = authenticate_ia(email, password)
+        screenname = auth_cfg.get('general', {}).get('screenname') or email
+        session['ia_username'] = screenname
+        session['ia_email'] = email
+        session['ia_auth_config'] = auth_cfg
+        session['ia_guest'] = False
+        session['ia_authenticated'] = True
+        if wants_json:
+            return jsonify({'success': True, 'username': screenname})
+        return redirect(url_for('index'))
+    except ValueError as e:
+        if wants_json:
+            return jsonify({'error': str(e)}), 401
+        return render_template('login.html', error=str(e)), 401
+    except requests.exceptions.RequestException as e:
+        msg = f'Could not reach archive.org: {e}'
+        if wants_json:
+            return jsonify({'error': msg}), 502
+        return render_template('login.html', error=msg), 502
+    except Exception as e:
+        msg = f'Authentication failed: {e}'
+        if wants_json:
+            return jsonify({'error': msg}), 500
+        return render_template('login.html', error=msg), 500
+
+
+@app.route('/auth/guest', methods=['POST'])
+def auth_guest():
+    session.clear()
+    session['ia_username'] = 'Guest'
+    session['ia_auth_config'] = None
+    session['ia_guest'] = True
+    session['ia_authenticated'] = False
+    return redirect(url_for('index'))
+
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    return redirect(url_for('login'))
+
+
+@app.route('/')
+def index():
+    username = session.get('ia_username')
+    if not username:
+        return redirect(url_for('login'))
+    return render_template(
+        'index.html',
+        username=username,
+        is_guest=session.get('ia_guest', False),
+        consoles=CONSOLE_CONFIG
+    )
+
+
+def require_session():
+    return None if session.get('ia_username') else (jsonify({'error': 'Not authenticated'}), 401)
+
+
+# ============ Search & Item Endpoints ============
+
+@app.route('/api/search', methods=['POST'])
+def search():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    try:
+        result, status = run_ia_search(
+            query=data.get('query', ''),
+            console=data.get('console', 'all'),
+            search_type=data.get('search_type', 'all'),
+            page=data.get('page', 1),
+            limit=data.get('limit', 25)
+        )
+        return jsonify(result), status
+    except Exception as e:
+        logger.exception("Search error")
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/item/<identifier>/files')
+def get_item_files(identifier):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+
+    console = request.args.get('console', 'all')
+    filter_q = request.args.get('q', '').strip().lower()
+    game_only = request.args.get('game_only', 'true').lower() != 'false'
+    max_files = min(2000, max(50, safe_int(request.args.get('limit', 500), 500)))
+
+    try:
+        ia_session = get_current_ia_session()
+        item = ia_session.get_item(identifier)
+
+        if not getattr(item, 'exists', True):
+            return jsonify({'error': f'Item "{identifier}" was not found.'}), 404
+        item_meta = getattr(item, 'item_metadata', {}) or {}
+        if item_meta.get('is_dark'):
+            return jsonify({'error': 'This item was removed (dark) on Internet Archive.'}), 410
+
+        raw_files = item.files if isinstance(item.files, list) else []
+        meta = getattr(item, 'metadata', {}) or {}
+        restricted = bool(meta.get('access-restricted-item')) or any(
+            str(f.get('private', '')).lower() == 'true' for f in raw_files
+        )
+
+        matched_files = []
+        for f in raw_files:
+            name = f.get('name', '')
+            if not name:
+                continue
+            source = f.get('source', '')
+            lower_name = name.lower()
+            if game_only and (source == 'metadata' or any(lower_name.endswith(s) for s in METADATA_SUFFIXES)):
+                continue
+
+            ext, matched_consoles = match_file_extension(name, console=console)
+            is_game = bool(matched_consoles)
+            if game_only and not is_game:
+                continue
+            if filter_q and filter_q not in lower_name:
+                continue
+            if not ext and '.' in name:
+                ext = name.rsplit('.', 1)[-1].lower()
+
+            matched_files.append({
+                'name': name,
+                'size': safe_int(f.get('size', 0)),
+                'extension': ext,
+            })
+
+        matched_files.sort(key=lambda x: x['name'].lower())
+        return jsonify({
+            'identifier': identifier,
+            'title': normalize_str(meta.get('title'), identifier),
+            'restricted': restricted,
+            'total_item_files': len(raw_files),
+            'matched_count': len(matched_files),
+            'truncated': len(matched_files) > max_files,
+            'files': matched_files[:max_files],
+        })
+    except Exception as e:
+        logger.exception(f"Error fetching files for {identifier}")
+        return jsonify({'error': str(e)}), 500
+
+
+# ============ Unified Pausable Download Queue Engine (FAT32-Safe, GOD-Only, FTP-Aware & Validate) ============
+
+DOWNLOAD_QUEUE = []            # Ordered list of queue item dicts (newest batches appended to tail)
+queue_lock = threading.Lock()
+queue_wake_event = threading.Event()
+queue_paused = False           # Global queue pause state
+_queue_worker_started = False
+_active_item_cancel_event = None
+_active_item_id = None
+MAX_QUEUE_ITEMS = 500
+
+
+def _prune_job_store(store, cancel_store):
+    if len(store) <= MAX_TRACKED_TASKS:
+        return
+    done_ids = [tid for tid, t in store.items() if t.get('status') in ('completed', 'cancelled', 'error')]
+    for tid in done_ids[:len(store) - MAX_TRACKED_TASKS]:
+        store.pop(tid, None)
+        cancel_store.pop(tid, None)
+
+
+def _prune_queue_unlocked():
+    """Keep DOWNLOAD_QUEUE bounded by trimming oldest finished items once over MAX_QUEUE_ITEMS."""
+    if len(DOWNLOAD_QUEUE) <= MAX_QUEUE_ITEMS:
+        return
+    overflow = len(DOWNLOAD_QUEUE) - MAX_QUEUE_ITEMS
+    kept = []
+    removed = 0
+    for it in DOWNLOAD_QUEUE:
+        if removed < overflow and it['status'] in ('completed', 'cancelled', 'error'):
+            removed += 1
+            continue
+        kept.append(it)
+    DOWNLOAD_QUEUE[:] = kept
+
+
+def _cleanup_item_resume_files(item):
+    """Delete any preserved .part / staging directory for a paused or removed queue item."""
+    rdir = item.pop('_resume_stage_dir', None)
+    item.pop('_resume_part_path', None)
+    if rdir and os.path.isdir(rdir):
+        shutil.rmtree(rdir, ignore_errors=True)
+
+
+def _serialize_queue_item(item):
+    """Return a JSON-safe snapshot of a queue item (never exposing auth_config or internal paths)."""
+    con_key = item.get('resolved_console') or item.get('console') or 'auto'
+    con_name = (
+        'Auto-Sort' if con_key == 'auto'
+        else ('Downloads' if con_key in ('all', 'unspecified', 'downloads')
+              else CONSOLE_CONFIG.get(con_key, {}).get('name', con_key))
+    )
+    return {
+        'id': item['id'],
+        'batch_id': item['batch_id'],
+        'identifier': item['identifier'],
+        'filename': item['filename'],
+        'display_name': os.path.basename(item['filename'].replace('\\', '/')),
+        'item_title': item.get('item_title', ''),
+        'console': con_key,
+        'console_name': con_name,
+        'target_mode': item.get('target_mode', ''),
+        'status': item['status'],
+        'stage': item['stage'],
+        'bytes_done': item['bytes_done'],
+        'bytes_total': item['bytes_total'],
+        'destination': item.get('destination', ''),
+        'downloaded': list(item.get('downloaded', [])),
+        'warnings': list(item.get('warnings', [])),
+        'converted_god': list(item.get('converted_god', [])),
+        'error': item.get('error', ''),
+        'note': item.get('note', ''),
+        'added_at': item.get('added_at', ''),
+        'completed_at': item.get('completed_at'),
+    }
+
+
+def get_queue_snapshot():
+    """Return full queue status & item list for the Queue tab and AI assistant."""
+    with queue_lock:
+        counts = {'active': 0, 'queued': 0, 'paused': 0, 'completed': 0, 'error': 0, 'cancelled': 0, 'total': len(DOWNLOAD_QUEUE)}
+        items = []
+        for it in DOWNLOAD_QUEUE:
+            st = it['status']
+            if st in ('downloading', 'processing'):
+                counts['active'] += 1
+            elif st in counts:
+                counts[st] += 1
+            items.append(_serialize_queue_item(it))
+        return {
+            'paused': queue_paused,
+            'counts': counts,
+            'items': items,
+        }
+
+
+def _ensure_queue_worker_started_unlocked():
+    global _queue_worker_started
+    if not _queue_worker_started:
+        _queue_worker_started = True
+        threading.Thread(target=_queue_worker_loop, name='DownloadQueueWorker', daemon=True).start()
+
+
+def _start_download_task(downloads, auth_config=None, auto_sort_all=None):
+    """Enqueue one or more downloads into the unified pausable queue; shared by /api/download and AI Assistant."""
+    if auto_sort_all is None:
+        auto_sort_all = get_target_settings().get('auto_sort_all_consoles', True)
+    batch_id = uuid.uuid4().hex[:12]
+    now_iso = datetime.now().isoformat()
+
+    with queue_lock:
+        for dl in downloads:
+            if not isinstance(dl, dict):
+                continue
+            ident = str(dl.get('identifier', '')).strip()
+            fname = str(dl.get('filename', '')).strip()
+            if not ident or not fname:
+                continue
+            item = {
+                'id': f'q_{uuid.uuid4().hex[:10]}',
+                'batch_id': batch_id,
+                'identifier': ident,
+                'filename': fname,
+                'item_title': str(dl.get('item_title', '')).strip(),
+                'console': str(dl.get('console', 'other')).strip() or 'other',
+                'search_console': str(dl.get('search_console', '')).strip(),
+                'target_mode': str(dl.get('target_mode', '')).strip(),
+                'auto_sort_all': bool(auto_sort_all),
+                'resolved_console': '',
+                'status': 'queued',
+                'stage': 'Queued',
+                'bytes_done': 0,
+                'bytes_total': 0,
+                'destination': '',
+                'downloaded': [],
+                'warnings': [],
+                'converted_god': [],
+                'error': '',
+                'note': '',
+                'added_at': now_iso,
+                'completed_at': None,
+                '_auth_config': auth_config,
+                '_pause_requested': False,
+                '_cancel_requested': False,
+                '_remove_requested': False,
+                '_resume_stage_dir': None,
+                '_resume_part_path': None,
+            }
+            DOWNLOAD_QUEUE.append(item)
+        _prune_queue_unlocked()
+        _ensure_queue_worker_started_unlocked()
+        queue_wake_event.set()
+    return batch_id
+
+
+def _is_fat32_volume(path):
+    """Walk up to the nearest existing ancestor directory so nonexistent subfolders on FAT32 USB drives are still detected."""
+    check_p = os.path.abspath(path or BASE_DOWNLOAD_DIR)
+    while check_p and not os.path.exists(check_p):
+        parent = os.path.dirname(check_p)
+        if parent == check_p:
+            break
+        check_p = parent
+    return x360.is_fat32_filesystem(x360.detect_volume_filesystem(check_p))
+
+
+def _create_staging_dir():
+    """Create a temporary staging directory on the host SSD under cache/staging."""
+    staging_parent = os.path.join(CACHE_DIR, 'staging')
+    os.makedirs(staging_parent, exist_ok=True)
+    return tempfile.mkdtemp(prefix='c360_stage_', dir=staging_parent)
+
+
+def _queue_worker_loop():
+    """Single background worker loop processing DOWNLOAD_QUEUE items sequentially with Pause/Resume/Remove support."""
+    global _active_item_cancel_event, _active_item_id
+    rate_limit_delay = 1.0
+
+    while True:
+        next_item = None
+        cancel_ev = None
+        with queue_lock:
+            if not queue_paused:
+                for it in DOWNLOAD_QUEUE:
+                    if it['status'] == 'queued':
+                        it['status'] = 'downloading'
+                        it['stage'] = 'Starting...'
+                        it['_pause_requested'] = False
+                        it['_cancel_requested'] = False
+                        cancel_ev = threading.Event()
+                        _active_item_cancel_event = cancel_ev
+                        _active_item_id = it['id']
+                        next_item = it
+                        break
+            if next_item is None:
+                queue_wake_event.clear()
+
+        if next_item is None:
+            queue_wake_event.wait(timeout=1.0)
+            continue
+
+        try:
+            _run_single_queue_item(next_item, cancel_ev)
+        finally:
+            with queue_lock:
+                _active_item_cancel_event = None
+                _active_item_id = None
+                if next_item.get('_remove_requested'):
+                    _cleanup_item_resume_files(next_item)
+                    if next_item in DOWNLOAD_QUEUE:
+                        DOWNLOAD_QUEUE.remove(next_item)
+                has_more = (not queue_paused) and any(x['status'] == 'queued' for x in DOWNLOAD_QUEUE)
+
+        if has_more:
+            time.sleep(rate_limit_delay)
+
+
+def _run_single_queue_item(item, cancel_event):
+    """Download, stage, auto-sort, convert/validate, and install a single queue item (supports mid-download HTTP Range pause/resume)."""
+    settings = get_target_settings()
+    auto_process = settings.get('auto_extract_validate', True)
+    strip_su = settings.get('txbm', {}).get('strip_system_update', True)
+    is_ftp_target = settings.get('target_type') == 'ftp'
+    chunk_size = 131072
+
+    identifier = item['identifier']
+    filename = item['filename']
+    item_title = item.get('item_title', '')
+    console = item['console']
+    search_console = item['search_console']
+    target_mode = item.get('target_mode', '')
+    auto_sort_all = item.get('auto_sort_all', True)
+    ia_session = build_ia_session(item.get('_auth_config'))
+
+    if target_mode == 'auto':
+        search_console = 'all'
+        console = 'auto'
+        item_auto_sort = True
+    elif target_mode == 'downloads':
+        search_console = 'all'
+        console = 'all'
+        item_auto_sort = False
+    elif target_mode in CONSOLE_CONFIG:
+        search_console = target_mode
+        console = target_mode
+        item_auto_sort = False
+    else:
+        item_auto_sort = auto_sort_all
+
+    part_path = None
+    temp_stage_dir = None
+    final_path = ''
+    bytes_written = 0
+    resolved_console = console
+    keep_resume_stage = False
+
+    def _should_pause():
+        with queue_lock:
+            return bool(queue_paused or item.get('_pause_requested'))
+
+    def _should_cancel():
+        with queue_lock:
+            return bool(cancel_event.is_set() or item.get('_cancel_requested') or item.get('_remove_requested'))
+
+    try:
+        needs_deep_autosort = ((search_console == 'all' and item_auto_sort) or console == 'auto')
+        download_dir, resolved_console = resolve_console_download_dir(
+            console, search_console, filename=filename, auto_sort_all=item_auto_sort
+        )
+        with queue_lock:
+            item['resolved_console'] = resolved_console
+
+        dest_is_fat32 = (not is_ftp_target) and _is_fat32_volume(download_dir)
+        is_archive_dl = filename.lower().endswith(x360.ARCHIVE_EXTENSIONS)
+        is_xbox_dl = resolved_console in ('xbox360', 'xbox_og')
+
+        stage_on_host = (
+            is_ftp_target
+            or needs_deep_autosort
+            or dest_is_fat32
+            or (auto_process and (is_archive_dl or is_xbox_dl))
+        )
+
+        # Resume from preserved staging .part file if this item was previously paused mid-download
+        existing_stage = item.get('_resume_stage_dir')
+        existing_part = item.get('_resume_part_path')
+        if existing_part and os.path.isfile(existing_part):
+            temp_stage_dir = existing_stage
+            part_path = existing_part
+            final_path = part_path[:-5] if part_path.endswith('.part') else part_path
+            bytes_written = os.path.getsize(part_path)
+            with queue_lock:
+                item['bytes_done'] = bytes_written
+                item['stage'] = 'Resuming download'
+        else:
+            if stage_on_host:
+                temp_stage_dir = _create_staging_dir()
+                active_dl_dir = temp_stage_dir
+            else:
+                os.makedirs(download_dir, exist_ok=True)
+                active_dl_dir = download_dir
+            final_path = resolve_download_path(active_dl_dir, filename, avoid_overwrite=(not auto_process and not stage_on_host))
+            part_path = final_path + '.part'
+            with queue_lock:
+                item['bytes_done'] = 0
+                item['stage'] = 'Downloading'
+
+        url = f"https://archive.org/download/{quote(identifier)}/{quote(filename, safe='/')}"
+        req_headers = {'Range': f'bytes={bytes_written}-'} if bytes_written > 0 else {}
+
+        with ia_session.get(url, stream=True, timeout=(15, 180), allow_redirects=True, headers=req_headers) as resp:
+            if resp.status_code in (401, 403):
+                raise PermissionError("HTTP 403 — sign in with an Internet Archive account to download this item.")
+            if resp.status_code == 416 and bytes_written > 0:
+                # Server says existing .part is already complete
+                pass
+            else:
+                resp.raise_for_status()
+                if bytes_written > 0 and resp.status_code == 206:
+                    cr = resp.headers.get('Content-Range', '')
+                    total_bytes = safe_int(cr.split('/')[-1], 0) if '/' in cr else (bytes_written + safe_int(resp.headers.get('Content-Length', 0)))
+                    open_mode = 'ab'
+                else:
+                    bytes_written = 0
+                    total_bytes = safe_int(resp.headers.get('Content-Length', 0))
+                    open_mode = 'wb'
+
+                with queue_lock:
+                    item['bytes_total'] = total_bytes
+                    item['bytes_done'] = bytes_written
+                    item['stage'] = 'Downloading'
+
+                if not temp_stage_dir and total_bytes >= x360.FAT32_MAX_FILE_SIZE:
+                    temp_stage_dir = _create_staging_dir()
+                    final_path = resolve_download_path(temp_stage_dir, filename, avoid_overwrite=False)
+                    part_path = final_path + '.part'
+                    open_mode = 'wb'
+                    bytes_written = 0
+
+                with open(part_path, open_mode) as out_f:
+                    for chunk in resp.iter_content(chunk_size=chunk_size):
+                        if _should_cancel():
+                            raise InterruptedError('Cancelled by user')
+                        if _should_pause():
+                            keep_resume_stage = True
+                            with queue_lock:
+                                item['status'] = 'paused'
+                                item['stage'] = 'Paused'
+                                item['bytes_done'] = bytes_written
+                                item['_resume_stage_dir'] = temp_stage_dir
+                                item['_resume_part_path'] = part_path
+                            return
+                        if chunk:
+                            out_f.write(chunk)
+                            bytes_written += len(chunk)
+                            with queue_lock:
+                                item['bytes_done'] = bytes_written
+
+        # Download bytes finished — clear resume pointers and enter processing phase
+        with queue_lock:
+            item['_resume_stage_dir'] = None
+            item['_resume_part_path'] = None
+            item['status'] = 'processing'
+            item['stage'] = 'Processing'
+
+        os.replace(part_path, final_path)
+        part_path = None
+
+        def _proc_cb(stage, done, total, detail=''):
+            with queue_lock:
+                item['stage'] = f'{stage}: {detail}' if detail else stage
+                item['bytes_done'] = done
+                item['bytes_total'] = total
+
+        auto_sort_reason = ''
+        if needs_deep_autosort:
+            _proc_cb('Auto-sorting', 0, 100, os.path.basename(final_path))
+            detected_key, auto_sort_reason = x360.detect_console_deep(
+                final_path,
+                CONSOLE_CONFIG,
+                item_identifier=identifier,
+                item_title=item_title,
+                archive_filename=filename,
+                cancel_event=cancel_event,
+                max_depth=3,
+            )
+            if not detected_key:
+                ai_cfg = get_ai_settings()
+                if ai_cfg.get('enabled') and ai_cfg.get('auto_sort_fallback') and ai_cfg.get('model'):
+                    _proc_cb('AI Auto-sorting', 0, 100, os.path.basename(final_path))
+                    zip_members = []
+                    if final_path.lower().endswith('.zip'):
+                        try:
+                            with zipfile.ZipFile(final_path, 'r') as zf:
+                                zip_members = [n for n in zf.namelist() if not n.endswith('/')][:15]
+                        except Exception:
+                            pass
+                    detected_key, auto_sort_reason = ai_mod.classify_console_with_ai(
+                        ai_cfg,
+                        filename=filename,
+                        console_config=CONSOLE_CONFIG,
+                        member_names=zip_members,
+                        item_title=item_title,
+                        item_identifier=identifier,
+                    )
+            if detected_key and detected_key in CONSOLE_CONFIG:
+                resolved_console = detected_key
+                download_dir, resolved_console = resolve_console_download_dir(
+                    detected_key, detected_key, filename=filename, auto_sort_all=False
+                )
+            else:
+                resolved_console = 'unspecified'
+                download_dir = get_unspecified_downloads_dir()
+            with queue_lock:
+                item['resolved_console'] = resolved_console
+
+        dest_is_fat32 = (not is_ftp_target) and _is_fat32_volume(download_dir)
+        if (
+            dest_is_fat32
+            and resolved_console in ('unspecified', 'all')
+            and os.path.getsize(final_path) >= x360.FAT32_MAX_FILE_SIZE
+        ):
+            magic_console = x360.detect_console_binary_magic(final_path)
+            if magic_console in ('xbox360', 'xbox_og'):
+                resolved_console = magic_console
+                download_dir, resolved_console = resolve_console_download_dir(
+                    magic_console, magic_console, filename=filename, auto_sort_all=False
+                )
+                auto_sort_reason = 'FAT32 >4GB Xbox ISO auto-convert'
+                with queue_lock:
+                    item['resolved_console'] = resolved_console
+
+        push_to_ftp = is_ftp_target and auto_process and resolved_console in ('xbox360', 'xbox_og')
+        push_salvia_ftp = (
+            is_ftp_target
+            and resolved_console in CONSOLE_CONFIG
+            and CONSOLE_CONFIG[resolved_console].get('group') == 'salvia'
+            and not get_download_folder(resolved_console)
+            and not get_download_folder('roms_root')
+        )
+        push_unspecified_ftp = (
+            is_ftp_target
+            and resolved_console in ('unspecified', 'all')
+            and not get_download_folder('all')
+        )
+
+        effective_paths = []
+        history_status = 'completed'
+        history_note = ''
+
+        if push_to_ftp:
+            ftp_target = build_active_target(settings)
+            deployed = x360.deploy_input_to_target(
+                final_path, ftp_target,
+                strip_system_update=strip_su,
+                progress_cb=_proc_cb,
+                cancel_event=cancel_event
+            )
+            effective_paths = [f"ftp://{ftp_target.host}/{ftp_target.device}/{d['dest']}" for d in deployed]
+            god_titles = [f"{d.get('title', '')} [{d.get('title_id', '')}]" for d in deployed if d.get('type') == 'xbox360_god']
+            if god_titles:
+                with queue_lock:
+                    item['converted_god'].extend(god_titles)
+                history_note = 'Converted to GOD & uploaded via FTP: ' + ', '.join(god_titles)
+            else:
+                history_note = f'Uploaded {len(deployed)} item(s) via FTP'
+
+        elif push_salvia_ftp:
+            ftp_target = build_active_target(settings)
+            roms_rel = ftp_target.config.get('roms_path', 'Apps/Salvia/roms').strip('/')
+            salvia_rel_dir = f"{roms_rel}/{CONSOLE_CONFIG[resolved_console]['folder']}"
+            if auto_process:
+                proc = x360.process_downloaded_file(
+                    final_path, resolved_console, CONSOLE_CONFIG, temp_stage_dir,
+                    xbox_content_dir=temp_stage_dir, xbox_og_dir=temp_stage_dir, xbox360_games_dir=temp_stage_dir,
+                    strip_system_update=strip_su, progress_cb=_proc_cb, cancel_event=cancel_event,
+                )
+                with queue_lock:
+                    if proc['warnings']:
+                        item['warnings'].extend(proc['warnings'])
+                if proc['action'] == 'deleted_invalid':
+                    effective_paths = []
+                    history_status = 'error'
+                    history_note = '; '.join(proc['warnings'])
+                else:
+                    uploaded = []
+                    for kp in (proc['kept_paths'] or []):
+                        flat_name = x360.sanitize_folder_name(os.path.basename(kp))
+                        remote_rel = f'{salvia_rel_dir}/{flat_name}'
+                        if os.path.isdir(kp):
+                            ftp_target.copy_directory(kp, remote_rel, progress_cb=lambda d, t, n: _proc_cb('Uploading ROMs', d, t, n), cancel_event=cancel_event)
+                        elif os.path.isfile(kp):
+                            ftp_target.copy_file(kp, remote_rel, progress_cb=lambda d, t, n: _proc_cb('Uploading ROM', d, t, n), cancel_event=cancel_event)
+                        uploaded.append(f"ftp://{ftp_target.host}/{ftp_target.device}/{remote_rel}")
+                    effective_paths = uploaded
+                    history_note = f'Uploaded {len(uploaded)} ROM file(s) via FTP'
+            else:
+                remote_rel = f'{salvia_rel_dir}/{os.path.basename(final_path)}'
+                ftp_target.copy_file(final_path, remote_rel, progress_cb=lambda d, t, n: _proc_cb('Uploading ROM', d, t, n), cancel_event=cancel_event)
+                effective_paths = [f"ftp://{ftp_target.host}/{ftp_target.device}/{remote_rel}"]
+                history_note = 'Uploaded ROM via FTP'
+
+        elif push_unspecified_ftp:
+            ftp_target = build_active_target(settings)
+            dl_rel = ftp_target.config.get('downloads_path', 'Downloads').strip('/')
+            remote_rel = f'{dl_rel}/{os.path.basename(final_path)}'
+            ftp_target.copy_file(final_path, remote_rel, progress_cb=lambda d, t, n: _proc_cb('Uploading to Downloads', d, t, n), cancel_event=cancel_event)
+            effective_paths = [f"ftp://{ftp_target.host}/{ftp_target.device}/{remote_rel}"]
+            history_note = 'Uploaded to Downloads (unspecified console)'
+
+        elif auto_process and resolved_console in CONSOLE_CONFIG:
+            os.makedirs(download_dir, exist_ok=True)
+            proc = x360.process_downloaded_file(
+                final_path, resolved_console, CONSOLE_CONFIG, download_dir,
+                xbox_content_dir=get_xbox_content_dir(),
+                xbox_og_dir=get_xbox_og_dir(),
+                xbox360_games_dir=get_xbox360_games_dir(),
+                strip_system_update=strip_su,
+                progress_cb=_proc_cb,
+                cancel_event=cancel_event,
+            )
+            with queue_lock:
+                if proc['warnings']:
+                    item['warnings'].extend(proc['warnings'])
+                if proc['converted_god']:
+                    item['converted_god'].extend(proc['converted_god'])
+
+            if proc['action'] == 'deleted_invalid':
+                effective_paths = []
+                history_status = 'error'
+                history_note = '; '.join(proc['warnings'])
+            else:
+                effective_paths = proc['kept_paths'] or []
+                if proc['converted_god']:
+                    history_note = 'Converted to GOD: ' + ', '.join(proc['converted_god'])
+                elif proc['action'] == 'extracted':
+                    history_note = f'Extracted {len(effective_paths)} file(s)'
+                elif proc['action'] == 'extracted_xog':
+                    history_note = 'Extracted Xbox Original game folder'
+                if needs_deep_autosort and resolved_console in CONSOLE_CONFIG:
+                    sort_tag = f"Auto-sorted to {CONSOLE_CONFIG[resolved_console]['name']} ({auto_sort_reason})"
+                    history_note = f"{sort_tag} — {history_note}" if history_note else sort_tag
+
+        else:
+            os.makedirs(download_dir, exist_ok=True)
+            fsize = os.path.getsize(final_path) if os.path.isfile(final_path) else 0
+            if dest_is_fat32 and fsize >= x360.FAT32_MAX_FILE_SIZE:
+                if final_path.lower().endswith(x360.ARCHIVE_EXTENSIONS):
+                    _proc_cb('Extracting >4GB archive for FAT32', 0, 100, os.path.basename(final_path))
+                    ext_stage = tempfile.mkdtemp(prefix='c360_fat32_', dir=temp_stage_dir)
+                    extracted = x360._extract_archive_recursive(
+                        final_path, ext_stage,
+                        should_unpack_inner_fn=lambda p, _d: os.path.getsize(p) >= x360.FAT32_MAX_FILE_SIZE and p.lower().endswith(x360.ARCHIVE_EXTENSIONS),
+                        progress_cb=lambda d, t, n: _proc_cb('Extracting archive', d, t, n),
+                        cancel_event=cancel_event,
+                        max_depth=2,
+                    )
+                    out_sub = os.path.join(download_dir, x360.sanitize_folder_name(os.path.splitext(os.path.basename(final_path))[0]))
+                    os.makedirs(out_sub, exist_ok=True)
+                    oversized = []
+                    for ef in extracted:
+                        if os.path.getsize(ef) >= x360.FAT32_MAX_FILE_SIZE:
+                            m_con = x360.detect_console_binary_magic(ef)
+                            if m_con in ('xbox360', 'xbox_og'):
+                                proc2 = x360.process_downloaded_file(
+                                    ef, m_con, CONSOLE_CONFIG,
+                                    get_xbox360_games_dir() if m_con == 'xbox360' else get_xbox_og_dir(),
+                                    xbox_content_dir=get_xbox_content_dir(),
+                                    xbox_og_dir=get_xbox_og_dir(),
+                                    xbox360_games_dir=get_xbox360_games_dir(),
+                                    strip_system_update=strip_su,
+                                    progress_cb=_proc_cb,
+                                    cancel_event=cancel_event,
+                                )
+                                effective_paths.extend(proc2['kept_paths'])
+                                with queue_lock:
+                                    item['converted_god'].extend(proc2['converted_god'])
+                            else:
+                                host_dir = get_large_files_dir()
+                                os.makedirs(host_dir, exist_ok=True)
+                                hp = resolve_download_path(host_dir, os.path.basename(ef), avoid_overwrite=True)
+                                x360.safe_move_file(ef, hp, cancel_event=cancel_event)
+                                oversized.append(hp)
+                                effective_paths.append(hp)
+                        else:
+                            rel_p = os.path.relpath(ef, ext_stage).replace('\\', '/')
+                            dst_p = os.path.join(out_sub, *[x360.sanitize_folder_name(p) for p in rel_p.split('/') if p and p not in ('.', '..')])
+                            x360.safe_move_file(ef, dst_p, progress_cb=lambda d, t, n: _proc_cb('Transferring to drive', d, t, n), cancel_event=cancel_event)
+                            effective_paths.append(dst_p)
+                    if oversized:
+                        with queue_lock:
+                            item['warnings'].append(
+                                f'FAT32 drives cannot store single files >= 4 GB; saved {len(oversized)} oversized file(s) to {get_large_files_dir()}.'
+                            )
+                    history_note = f'Extracted >4GB archive into {len(effective_paths)} FAT32-safe file(s)'
+                else:
+                    host_dir = get_large_files_dir()
+                    os.makedirs(host_dir, exist_ok=True)
+                    hp = resolve_download_path(host_dir, os.path.basename(final_path), avoid_overwrite=True)
+                    x360.safe_move_file(final_path, hp, cancel_event=cancel_event)
+                    effective_paths = [hp]
+                    warn_msg = (
+                        f'"{os.path.basename(final_path)}" is >= 4 GB and cannot be copied raw onto a FAT32 drive. '
+                        f'Saved to your computer at {hp} instead.'
+                    )
+                    with queue_lock:
+                        item['warnings'].append(warn_msg)
+                    history_note = f'Saved >4GB file to host ({hp})'
+            elif temp_stage_dir and os.path.isfile(final_path):
+                dest_target = resolve_download_path(download_dir, filename, avoid_overwrite=True)
+                x360.safe_move_file(final_path, dest_target, progress_cb=lambda d, t, n: _proc_cb('Transferring to drive', d, t, n), cancel_event=cancel_event)
+                effective_paths = [dest_target]
+                history_note = 'Saved to Downloads (unspecified console)' if resolved_console == 'unspecified' else 'Saved to Downloads'
+            else:
+                effective_paths = [final_path]
+                history_note = 'Saved to Downloads (unspecified console)' if resolved_console == 'unspecified' else 'Saved to Downloads'
+
+        with queue_lock:
+            item['downloaded'] = list(effective_paths)
+            item['destination'] = effective_paths[0] if effective_paths else ''
+            item['status'] = history_status
+            item['stage'] = 'Failed' if history_status == 'error' else 'Completed'
+            item['note'] = history_note if history_status == 'completed' else ''
+            item['error'] = history_note if history_status == 'error' else ''
+            item['completed_at'] = datetime.now().isoformat()
+
+        record_history_entry(
+            identifier=identifier,
+            filename=filename,
+            console=resolved_console,
+            status=history_status,
+            destination=effective_paths[0] if effective_paths else '',
+            size=bytes_written,
+            error=history_note if history_status == 'error' else '',
+            note=history_note if history_status == 'completed' else ''
+        )
+
+    except InterruptedError:
+        if part_path and os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        if auto_process and resolved_console in ('xbox360', 'xbox_og') and final_path and os.path.isfile(final_path):
+            try:
+                os.remove(final_path)
+            except OSError:
+                pass
+        with queue_lock:
+            item['status'] = 'cancelled'
+            item['stage'] = 'Cancelled'
+            item['error'] = 'Cancelled'
+            item['completed_at'] = datetime.now().isoformat()
+        record_history_entry(identifier, filename, resolved_console, 'cancelled', final_path, bytes_written, 'Cancelled')
+    except Exception as e:
+        logger.exception(f"Download error for {identifier}/{filename}")
+        if part_path and os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+        with queue_lock:
+            item['status'] = 'error'
+            item['stage'] = 'Failed'
+            item['error'] = str(e)
+            item['completed_at'] = datetime.now().isoformat()
+        record_history_entry(identifier, filename, resolved_console, 'error', final_path, bytes_written, str(e))
+    finally:
+        if temp_stage_dir and not keep_resume_stage:
+            shutil.rmtree(temp_stage_dir, ignore_errors=True)
+
+
+# ---- Download & Queue REST API Endpoints ----
+
+@app.route('/api/download', methods=['POST'])
+def download_files():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+
+    data = request.get_json(silent=True) or {}
+    downloads = data.get('downloads', [])
+    if not isinstance(downloads, list) or not downloads:
+        return jsonify({'error': 'No files selected'}), 400
+
+    task_id = _start_download_task(
+        downloads=downloads,
+        auth_config=session.get('ia_auth_config'),
+        auto_sort_all=data.get('auto_sort_all'),
+    )
+    return jsonify({'task_id': task_id, 'queued_count': len(downloads), 'status': 'started'})
+
+
+@app.route('/api/download-status/<task_id>')
+def download_status(task_id):
+    """Backwards-compatible batch status view derived live from DOWNLOAD_QUEUE."""
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with queue_lock:
+        batch_items = [it for it in DOWNLOAD_QUEUE if it['batch_id'] == task_id]
+        if not batch_items:
+            return jsonify({'error': 'Task not found'}), 404
+        done_items = [it for it in batch_items if it['status'] in ('completed', 'error', 'cancelled')]
+        active_item = next((it for it in batch_items if it['status'] in ('downloading', 'processing')), None)
+        paused_items = [it for it in batch_items if it['status'] == 'paused']
+        queued_items = [it for it in batch_items if it['status'] == 'queued']
+
+        if active_item:
+            status = 'running'
+        elif queue_paused and (paused_items or queued_items):
+            status = 'paused'
+        elif queued_items:
+            status = 'running'
+        elif paused_items:
+            status = 'paused'
+        elif all(it['status'] == 'cancelled' for it in batch_items):
+            status = 'cancelled'
+        else:
+            status = 'completed'
+
+        downloaded = []
+        warnings = []
+        converted_god = []
+        errors = []
+        for it in batch_items:
+            downloaded.extend(it.get('downloaded', []))
+            warnings.extend(it.get('warnings', []))
+            converted_god.extend(it.get('converted_god', []))
+            if it['status'] == 'error' and it.get('error'):
+                errors.append({'identifier': it['identifier'], 'filename': it['filename'], 'error': it['error']})
+
+        return jsonify({
+            'id': task_id,
+            'status': status,
+            'paused': queue_paused or (status == 'paused'),
+            'progress': len(done_items),
+            'total': len(batch_items),
+            'current_file': os.path.basename(active_item['filename'].replace('\\', '/')) if active_item else '',
+            'stage': active_item['stage'] if active_item else ('Paused' if status == 'paused' else ('Completed' if status == 'completed' else 'Queued')),
+            'current_bytes': active_item['bytes_done'] if active_item else 0,
+            'current_total_bytes': active_item['bytes_total'] if active_item else 0,
+            'downloaded': downloaded,
+            'warnings': warnings,
+            'converted_god': converted_god,
+            'errors': errors,
+        })
+
+
+@app.route('/api/download-cancel/<task_id>', methods=['POST'])
+def cancel_download(task_id):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with queue_lock:
+        matched = [it for it in DOWNLOAD_QUEUE if it['batch_id'] == task_id]
+        if not matched:
+            return jsonify({'error': 'Task not found'}), 404
+        for it in matched:
+            if it['status'] in ('downloading', 'processing'):
+                it['_cancel_requested'] = True
+                if _active_item_id == it['id'] and _active_item_cancel_event:
+                    _active_item_cancel_event.set()
+            elif it['status'] in ('queued', 'paused'):
+                _cleanup_item_resume_files(it)
+                it['status'] = 'cancelled'
+                it['stage'] = 'Cancelled'
+                it['completed_at'] = datetime.now().isoformat()
+    return jsonify({'success': True})
+
+
+@app.route('/api/queue', methods=['GET'])
+def api_get_queue():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    return jsonify(get_queue_snapshot())
+
+
+@app.route('/api/queue/pause', methods=['POST'])
+def api_queue_pause():
+    global queue_paused
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with queue_lock:
+        queue_paused = True
+        for it in DOWNLOAD_QUEUE:
+            if it['status'] == 'downloading':
+                it['_pause_requested'] = True
+    return jsonify({'success': True, 'paused': True, **get_queue_snapshot()})
+
+
+@app.route('/api/queue/resume', methods=['POST'])
+def api_queue_resume():
+    global queue_paused
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with queue_lock:
+        queue_paused = False
+        for it in DOWNLOAD_QUEUE:
+            if it['status'] == 'paused':
+                it['status'] = 'queued'
+                it['stage'] = 'Queued'
+                it['_pause_requested'] = False
+        _ensure_queue_worker_started_unlocked()
+        queue_wake_event.set()
+    return jsonify({'success': True, 'paused': False, **get_queue_snapshot()})
+
+
+@app.route('/api/queue/<item_id>/pause', methods=['POST'])
+def api_queue_item_pause(item_id):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with queue_lock:
+        it = next((x for x in DOWNLOAD_QUEUE if x['id'] == item_id), None)
+        if not it:
+            return jsonify({'error': 'Queue item not found'}), 404
+        if it['status'] == 'queued':
+            it['status'] = 'paused'
+            it['stage'] = 'Paused'
+        elif it['status'] == 'downloading':
+            it['_pause_requested'] = True
+            it['stage'] = 'Pausing...'
+    return jsonify({'success': True, **get_queue_snapshot()})
+
+
+@app.route('/api/queue/<item_id>/resume', methods=['POST'])
+def api_queue_item_resume(item_id):
+    global queue_paused
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with queue_lock:
+        it = next((x for x in DOWNLOAD_QUEUE if x['id'] == item_id), None)
+        if not it:
+            return jsonify({'error': 'Queue item not found'}), 404
+        if it['status'] == 'paused':
+            it['status'] = 'queued'
+            it['stage'] = 'Queued'
+            it['_pause_requested'] = False
+            if queue_paused:
+                queue_paused = False
+            _ensure_queue_worker_started_unlocked()
+            queue_wake_event.set()
+    return jsonify({'success': True, **get_queue_snapshot()})
+
+
+@app.route('/api/queue/<item_id>/retry', methods=['POST'])
+def api_queue_item_retry(item_id):
+    global queue_paused
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with queue_lock:
+        it = next((x for x in DOWNLOAD_QUEUE if x['id'] == item_id), None)
+        if not it:
+            return jsonify({'error': 'Queue item not found'}), 404
+        if it['status'] in ('error', 'cancelled'):
+            _cleanup_item_resume_files(it)
+            it['status'] = 'queued'
+            it['stage'] = 'Queued'
+            it['bytes_done'] = 0
+            it['bytes_total'] = 0
+            it['error'] = ''
+            it['warnings'] = []
+            it['completed_at'] = None
+            it['_cancel_requested'] = False
+            it['_pause_requested'] = False
+            if queue_paused:
+                queue_paused = False
+            _ensure_queue_worker_started_unlocked()
+            queue_wake_event.set()
+    return jsonify({'success': True, **get_queue_snapshot()})
+
+
+@app.route('/api/queue/<item_id>', methods=['DELETE'])
+def api_queue_item_remove(item_id):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with queue_lock:
+        it = next((x for x in DOWNLOAD_QUEUE if x['id'] == item_id), None)
+        if not it:
+            return jsonify({'error': 'Queue item not found'}), 404
+        if it['status'] in ('downloading', 'processing'):
+            it['_cancel_requested'] = True
+            it['_remove_requested'] = True
+            it['stage'] = 'Removing...'
+            if _active_item_id == it['id'] and _active_item_cancel_event:
+                _active_item_cancel_event.set()
+        else:
+            _cleanup_item_resume_files(it)
+            DOWNLOAD_QUEUE.remove(it)
+    return jsonify({'success': True, **get_queue_snapshot()})
+
+
+@app.route('/api/queue/clear-finished', methods=['POST'])
+def api_queue_clear_finished():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with queue_lock:
+        DOWNLOAD_QUEUE[:] = [
+            it for it in DOWNLOAD_QUEUE
+            if it['status'] not in ('completed', 'error', 'cancelled')
+        ]
+    return jsonify({'success': True, **get_queue_snapshot()})
+
+
+@app.route('/api/queue/clear-all', methods=['POST'])
+def api_queue_clear_all():
+    global queue_paused
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with queue_lock:
+        queue_paused = False
+        kept = []
+        for it in DOWNLOAD_QUEUE:
+            if it['status'] in ('downloading', 'processing'):
+                it['_cancel_requested'] = True
+                it['_remove_requested'] = True
+                it['stage'] = 'Removing...'
+                if _active_item_id == it['id'] and _active_item_cancel_event:
+                    _active_item_cancel_event.set()
+                kept.append(it)
+            else:
+                _cleanup_item_resume_files(it)
+        DOWNLOAD_QUEUE[:] = kept
+    return jsonify({'success': True, **get_queue_snapshot()})
+
+
+# ============ Unified Installed Library API ============
+
+def _collect_library_snapshot():
+    """Scan Xbox 360 GOD/XBLA/DLC/TU, Original Xbox, Salvia ROMs, and Downloads into one unified list."""
+    items = []
+    settings = get_target_settings()
+    target_info = {'connected': False, 'target_type': settings['target_type'], 'space': None, 'error': ''}
+    xbox_seen_tids = set()
+    scanned_content_dirs = set()
+    scanned_xog_dirs = set()
+
+    try:
+        target = build_active_target(settings)
+        xbox_games = target.scan_xbox_library(icon_cache_dir=ASSETS_CACHE_DIR)
+        target_info['connected'] = True
+        if isinstance(target, x360.LocalTarget):
+            target_info['path'] = target.root_path
+            target_info['space'] = target.free_space_bytes()
+            scanned_content_dirs.add(os.path.abspath(target.resolve(target.config['content_path'])))
+            if target.config.get('xbox360_games_path'):
+                scanned_content_dirs.add(os.path.abspath(target.resolve(target.config['xbox360_games_path'])))
+            scanned_xog_dirs.add(os.path.abspath(target.resolve(target.config['xbox_og_path'])))
+        else:
+            target_info['path'] = f"ftp://{target.host}:{target.port}/{target.device}"
+
+        for g in xbox_games:
+            xbox_seen_tids.add(g['title_id'])
+            g['source'] = 'target'
+            g['asset_key'] = g['title_id']
+            items.append(g)
+
+        if isinstance(target, x360.FTPTarget):
+            try:
+                items.extend(target.scan_salvia_roms(CONSOLE_CONFIG))
+            except Exception as ftp_rom_err:
+                logger.warning(f"FTP Salvia ROM scan notice: {ftp_rom_err}")
+    except Exception as e:
+        target_info['error'] = str(e)
+
+    # Scan custom xbox360 / xbox360_content / xbox_og folders ONLY if they point somewhere outside the active target
+    for custom_key in ('xbox360', 'xbox360_content'):
+        custom_x360 = get_download_folder(custom_key)
+        if custom_x360 and os.path.isdir(custom_x360) and os.path.abspath(custom_x360) not in scanned_content_dirs:
+            scanned_content_dirs.add(os.path.abspath(custom_x360))
+            alt_target = x360.LocalTarget(custom_x360, txbm_config={
+                **x360.DEFAULT_TXBM_CONFIG, 'xbox360_games_path': '', 'content_path': '__none__', 'xbox_og_path': '__none__'
+            })
+            for g in alt_target.scan_xbox_library(icon_cache_dir=ASSETS_CACHE_DIR):
+                if g['title_id'] not in xbox_seen_tids:
+                    xbox_seen_tids.add(g['title_id'])
+                    g['source'] = 'local_folder'
+                    g['asset_key'] = g['title_id']
+                    items.append(g)
+
+    custom_xog = get_download_folder('xbox_og')
+    if custom_xog and os.path.isdir(custom_xog) and os.path.abspath(custom_xog) not in scanned_xog_dirs:
+        alt_og = x360.LocalTarget(custom_xog, txbm_config={
+            **x360.DEFAULT_TXBM_CONFIG, 'xbox360_games_path': '__none__', 'content_path': '__none__', 'xbox_og_path': ''
+        })
+        for g in alt_og.scan_xbox_library(icon_cache_dir=ASSETS_CACHE_DIR):
+            if g['title_id'] not in xbox_seen_tids:
+                xbox_seen_tids.add(g['title_id'])
+                g['source'] = 'local_folder'
+                g['asset_key'] = g['title_id']
+                items.append(g)
+
+    protected_dirs = set(scanned_content_dirs) | set(scanned_xog_dirs)
+    for v in get_all_download_folders().values():
+        if v:
+            protected_dirs.add(os.path.abspath(v))
+    for root_base in [settings.get('local_path') if settings['target_type'] == 'local' else '', BASE_DOWNLOAD_DIR]:
+        if root_base:
+            for sub in (
+                'Apps', os.path.join('Apps', 'Aurora'), os.path.join('Apps', 'Salvia'),
+                os.path.join('Apps', 'Salvia', 'roms'),
+                'BadUpdatePayload', 'Emulators', 'Games Xbox', 'Games Xbox360',
+                'Homebrew', 'Downloads', 'Content', 'Games', 'Aurora', 'Salvia', 'Roms',
+            ):
+                protected_dirs.add(os.path.abspath(os.path.join(root_base, sub)))
+            roms_base = os.path.join(root_base, settings['txbm'].get('roms_path', 'Apps/Salvia/roms'))
+            for rf in SALVIA_CONSOLE_FOLDERS:
+                protected_dirs.add(os.path.abspath(os.path.join(roms_base, rf)))
+    if get_download_folder('roms_root'):
+        for rf in SALVIA_CONSOLE_FOLDERS:
+            protected_dirs.add(os.path.abspath(os.path.join(get_download_folder('roms_root'), rf)))
+
+    global_seen_paths = set()
+
+    # Scan Salvia ROM folders, Downloads, and Other directories (skipping protected system/nested console dirs)
+    def scan_rom_console(console_key, display_name, default_folder=None, extra_dirs=None):
+        dirs = []
+        candidates = [
+            get_download_folder(console_key),
+            os.path.join(get_download_folder('roms_root'), default_folder)
+            if (get_download_folder('roms_root') and default_folder and console_key in CONSOLE_CONFIG and CONSOLE_CONFIG[console_key].get('group') == 'salvia')
+            else '',
+            os.path.join(settings['local_path'], settings['txbm'].get('roms_path', 'Apps/Salvia/roms'), default_folder)
+            if (settings['target_type'] == 'local' and settings.get('local_path') and default_folder)
+            else '',
+            os.path.join(BASE_DOWNLOAD_DIR, 'Apps', 'Salvia', 'roms', default_folder)
+            if (default_folder and console_key in CONSOLE_CONFIG and CONSOLE_CONFIG[console_key].get('group') == 'salvia')
+            else (os.path.join(BASE_DOWNLOAD_DIR, default_folder) if default_folder else ''),
+        ]
+        if extra_dirs:
+            candidates.extend(extra_dirs)
+        for candidate in candidates:
+            if candidate:
+                abs_c = os.path.abspath(candidate)
+                if abs_c not in dirs:
+                    dirs.append(abs_c)
+
+        for folder_path in dirs:
+            if not os.path.isdir(folder_path):
+                continue
+            try:
+                for entry in sorted(os.listdir(folder_path)):
+                    if entry.endswith('.part') or entry.startswith('.'):
+                        continue
+                    full = os.path.abspath(os.path.join(folder_path, entry))
+                    if full in global_seen_paths:
+                        continue
+
+                    if os.path.isdir(full):
+                        if full in protected_dirs or any(x360.is_within_dir(p, full, allow_equal=True) for p in protected_dirs):
+                            continue
+
+                    global_seen_paths.add(full)
+
+                    if os.path.isfile(full):
+                        fsize = os.path.getsize(full)
+                        ext = os.path.splitext(entry)[1].lstrip('.').upper()
+                        item_id = 'rom_' + hashlib.md5(full.encode('utf-8')).hexdigest()[:10]
+                        items.append({
+                            'id': item_id,
+                            'title': os.path.splitext(entry)[0],
+                            'title_id': '',
+                            'platform': 'salvia',
+                            'console_key': console_key,
+                            'console_name': display_name,
+                            'formats': [ext] if ext else ['ROM'],
+                            'has_base_game': True,
+                            'has_stfs_icon': False,
+                            'dlc_only_warning': False,
+                            'total_size': fsize,
+                            'asset_key': item_id,
+                            'source': 'local_rom',
+                            'full_path': full,
+                            'folder': folder_path,
+                            'discs': [{
+                                'name': entry,
+                                'filename': entry,
+                                'rel_path': full,
+                                'full_path': full,
+                                'data_rel_path': '',
+                                'data_full_path': '',
+                                'size': fsize,
+                                'type_label': display_name,
+                            }],
+                            'dlcs': [], 'tus': [], 'xblas': [], 'other_items': [],
+                        })
+                    elif os.path.isdir(full):
+                        sub_files = [
+                            os.path.join(r, fn)
+                            for r, _, fns in os.walk(full) for fn in fns
+                            if not fn.endswith('.part') and not x360._is_ignorable_dotfile(fn)
+                        ]
+                        if not sub_files:
+                            continue
+                        fsize = sum(os.path.getsize(sf) for sf in sub_files)
+                        item_id = 'rom_' + hashlib.md5(full.encode('utf-8')).hexdigest()[:10]
+                        items.append({
+                            'id': item_id,
+                            'title': entry,
+                            'title_id': '',
+                            'platform': 'salvia',
+                            'console_key': console_key,
+                            'console_name': display_name,
+                            'formats': ['DISC'],
+                            'has_base_game': True,
+                            'has_stfs_icon': False,
+                            'dlc_only_warning': False,
+                            'total_size': fsize,
+                            'asset_key': item_id,
+                            'source': 'local_rom',
+                            'full_path': full,
+                            'folder': folder_path,
+                            'discs': [{
+                                'name': f'{entry} ({len(sub_files)} files)',
+                                'filename': entry,
+                                'rel_path': full,
+                                'full_path': full,
+                                'data_rel_path': '',
+                                'data_full_path': '',
+                                'size': fsize,
+                                'type_label': f'{display_name} Disc Set',
+                            }],
+                            'dlcs': [], 'tus': [], 'xblas': [], 'other_items': [],
+                        })
+            except OSError as e:
+                logger.warning(f"Cannot scan ROM folder {folder_path}: {e}")
+
+    for ckey, cfg in CONSOLE_CONFIG.items():
+        if cfg.get('group') == 'salvia':
+            scan_rom_console(ckey, cfg['name'], cfg['folder'])
+
+    dl_unspec = get_unspecified_downloads_dir()
+    if dl_unspec and os.path.isdir(dl_unspec):
+        scan_rom_console('all', 'Downloads', None, extra_dirs=[dl_unspec])
+    scan_rom_console('other', 'Other', 'other')
+
+    for it in items:
+        ext0 = (it.get('formats') or [''])[0]
+        eff_ck = infer_console_from_ext(it.get('console_key', ''), ext0)
+        it['has_cached_cover'] = bool(x360.get_cached_asset_path(eff_ck, it.get('asset_key', ''), 'boxart', ASSETS_CACHE_DIR))
+
+    items.sort(key=lambda x: (0 if x['platform'] in ('xbox360', 'xbla', 'xbox_og') else 1, x['title'].lower()))
+    return {'items': items, 'count': len(items), 'target': target_info}
+
+
+@app.route('/api/library', methods=['GET'])
+def api_unified_library():
+    """Return ONE unified library merging Xbox 360 (GOD/XBLA/DLC/TU), Xbox Original,
+    and all Salvia/emulator ROMs across configured folders and the active target."""
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    return jsonify(_collect_library_snapshot())
+
+
+@app.route('/api/library/asset/<console_key>/<asset_key>/<asset_type>')
+def api_library_asset(console_key, asset_key, asset_type):
+    """Instant, non-blocking asset endpoint: serves cached files immediately; enqueues missing assets in background."""
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    if asset_type not in ('boxart', 'title', 'snap', 'icon'):
+        return jsonify({'error': 'Invalid asset type'}), 400
+
+    title_name = request.args.get('title', '')
+    ext_hint = request.args.get('ext', '').strip().lstrip('.').lower()
+    eff_console = infer_console_from_ext(console_key, ext_hint)
+
+    cached = x360.get_cached_asset_path(eff_console, asset_key, asset_type, ASSETS_CACHE_DIR)
+    if cached and os.path.isfile(cached):
+        return send_file(cached)
+
+    # Enqueue background fetch without blocking this HTTP request!
+    if asset_type != 'icon' and request.args.get('enqueue', '1') != '0':
+        settings = get_target_settings()
+        ASSET_PREFETCHER.enqueue(
+            console_key=eff_console,
+            asset_key=asset_key,
+            asset_type=asset_type,
+            title_name=title_name,
+            primary_source=settings.get('cover_source', 'xboxunity'),
+            ext_hint=ext_hint,
+        )
+
+    if asset_type != 'boxart':
+        return ('', 404)
+
+    label = html.escape(CONSOLE_CONFIG.get(eff_console, {}).get('name', 'GAME').upper()[:16])
+    sub = html.escape(re.sub(r'[^0-9A-Za-z ._\'-]', '', title_name or asset_key)[:22])
+    accent = '#238636' if eff_console in ('xbox360', 'xbox_og') else '#1f6feb'
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="220" height="300" viewBox="0 0 220 300">'
+        '<rect width="220" height="300" rx="10" fill="#161b22"/>'
+        '<rect x="8" y="8" width="204" height="284" rx="6" fill="none" stroke="#30363d" stroke-width="2"/>'
+        f'<rect x="8" y="8" width="204" height="32" rx="6" fill="{accent}"/>'
+        f'<text x="110" y="29" fill="#ffffff" font-family="sans-serif" font-size="12" font-weight="bold" text-anchor="middle">{label}</text>'
+        f'<text x="110" y="155" fill="#c9d1d9" font-family="sans-serif" font-size="12" text-anchor="middle">{sub}</text>'
+        '<text x="110" y="180" fill="#6e7681" font-family="sans-serif" font-size="10" text-anchor="middle">Cover Pending</text>'
+        '</svg>'
+    )
+    return Response(svg, mimetype='image/svg+xml', headers={'Cache-Control': 'no-store'})
+
+
+@app.route('/api/library/assets/prefetch', methods=['POST'])
+def api_library_assets_prefetch():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    req_items = data.get('items', [])
+    if not isinstance(req_items, list):
+        return jsonify({'error': 'items list required'}), 400
+    settings = get_target_settings()
+    primary = settings.get('cover_source', 'xboxunity')
+    normalized = []
+    for it in req_items[:400]:
+        if not isinstance(it, dict):
+            continue
+        ext_h = str(it.get('ext', '')).strip().lstrip('.').lower()
+        ck = infer_console_from_ext(str(it.get('console_key', '')).strip(), ext_h)
+        normalized.append({
+            'console_key': ck,
+            'asset_key': str(it.get('asset_key', '')).strip(),
+            'asset_type': str(it.get('asset_type', 'boxart')).strip(),
+            'title': str(it.get('title', '')).strip(),
+            'ext': ext_h,
+        })
+    enqueued = ASSET_PREFETCHER.enqueue_batch(normalized, primary_source=primary)
+    st = ASSET_PREFETCHER.status()
+    st['enqueued'] = enqueued
+    return jsonify(st)
+
+
+@app.route('/api/library/assets/status', methods=['GET'])
+def api_library_assets_status():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    return jsonify(ASSET_PREFETCHER.status())
+
+
+@app.route('/api/library/refresh-assets', methods=['POST'])
+def api_library_refresh_assets():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    ASSET_PREFETCHER.reset(clear_files=bool(data.get('clear_files', False)))
+    return jsonify({'success': True})
+
+
+@app.route('/api/library/delete', methods=['POST'])
+def api_library_delete():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+
+    data = request.get_json(silent=True) or {}
+    source = data.get('source', 'target')
+    paths = data.get('paths', [])
+    if isinstance(paths, str):
+        paths = [paths]
+    if not paths:
+        return jsonify({'error': 'No paths specified'}), 400
+
+    try:
+        deleted = []
+        if source == 'target':
+            target = build_active_target()
+            for p in paths:
+                if p:
+                    target.delete_path(p)
+                    deleted.append(p)
+        else:
+            allowed_roots = [os.path.abspath(BASE_DOWNLOAD_DIR)]
+            for v in get_all_download_folders().values():
+                if v:
+                    allowed_roots.append(os.path.abspath(v))
+            settings = get_target_settings()
+            if settings.get('local_path'):
+                allowed_roots.append(os.path.abspath(settings['local_path']))
+
+            for p in paths:
+                abs_p = os.path.abspath(p)
+                matched_roots = [
+                    ar for ar in allowed_roots
+                    if os.path.exists(ar) and x360.is_within_dir(abs_p, ar, allow_equal=False)
+                ]
+                if not matched_roots:
+                    raise ValueError(f'Refusing to delete path outside configured folders: {p}')
+                if os.path.isdir(abs_p):
+                    shutil.rmtree(abs_p)
+                elif os.path.isfile(abs_p):
+                    os.remove(abs_p)
+                deleted.append(abs_p)
+
+                best_root = max(matched_roots, key=len)
+                parent = os.path.dirname(abs_p)
+                for _ in range(2):
+                    if not x360.is_within_dir(parent, best_root, allow_equal=False):
+                        break
+                    if not x360.prune_empty_dir_ignoring_macos_junk(parent):
+                        break
+                    parent = os.path.dirname(parent)
+
+        return jsonify({'success': True, 'deleted': deleted})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+
+# ============ Download History API ============
+
+@app.route('/api/download-history', methods=['GET'])
+def api_get_download_history():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    entries, total = get_history_entries(request.args.get('status', 'all'), request.args.get('q', ''))
+    return jsonify({'history': entries, 'total': total})
+
+
+@app.route('/api/download-history', methods=['DELETE'])
+def api_clear_download_history():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    clear_history_entries()
+    return jsonify({'success': True})
+
+
+@app.route('/api/download-history/<entry_id>', methods=['DELETE'])
+def api_delete_history_entry(entry_id):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    if not delete_history_entry(entry_id):
+        return jsonify({'error': 'Not found'}), 404
+    return jsonify({'success': True})
+
+
+# ============ Paths, Target Config & Drive Mapping APIs ============
+
+@app.route('/api/health', methods=['GET'])
+def api_health():
+    return jsonify({
+        'ok': True,
+        'app': '360Central',
+        'macos_app': IS_MACOS_APP,
+        'data_dir': DATA_DIR,
+        'download_dir': BASE_DOWNLOAD_DIR,
+    })
+
+
+@app.route('/api/drives', methods=['GET'])
+def api_drives():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    return jsonify({'drives': x360.list_removable_volumes()})
+
+
+@app.route('/api/console-config')
+def get_console_config():
+    return jsonify({'consoles': CONSOLE_CONFIG})
+
+
+@app.route('/api/download-folders', methods=['GET'])
+def get_download_folders():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    return jsonify({
+        'folders': get_all_download_folders(),
+        'target': get_target_settings(),
+        'macos_app': IS_MACOS_APP,
+        'default_download_dir': BASE_DOWNLOAD_DIR,
+        'capabilities': {
+            'iso2god_cli': bool(x360.find_iso2god_cli()),
+            'seven_zip': bool(x360.find_7z_extractor()[0]),
+        }
+    })
+
+
+@app.route('/api/download-folders/<key>', methods=['POST'])
+def set_download_folder_api(key):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    if key not in SPECIAL_FOLDER_KEYS and key not in CONSOLE_CONFIG:
+        return jsonify({'error': f'Unknown folder key: {key}'}), 400
+
+    data = request.get_json(silent=True) or {}
+    try:
+        saved = set_download_folder(key, str(data.get('folder', '')))
+        return jsonify({'success': True, 'folder': saved})
+    except Exception as e:
+        return jsonify({'error': f'Failed to set folder: {e}'}), 500
+
+
+@app.route('/api/paths/map-drive', methods=['POST'])
+def api_map_drive_paths():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    drive_root = str(data.get('drive_root', '')).strip()
+    if not drive_root:
+        return jsonify({'error': 'Select a drive root path first.'}), 400
+    try:
+        folders, target_cfg = map_all_paths_to_drive(drive_root)
+        return jsonify({'success': True, 'folders': folders, 'target': target_cfg})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+
+@app.route('/api/target/config', methods=['POST'])
+def api_save_target_config():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    updated = update_target_settings(data)
+    if data.get('write_txbm'):
+        try:
+            build_active_target(updated).save_txbm()
+        except Exception as e:
+            return jsonify({'success': True, 'target': updated, 'txbm_warning': str(e)})
+    return jsonify({'success': True, 'target': updated})
+
+
+@app.route('/api/target/connect', methods=['POST'])
+def api_connect_target():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    settings = update_target_settings(data)
+    try:
+        if settings['target_type'] == 'ftp':
+            target = build_active_target(settings)
+            info = target.test_connection()
+            update_target_settings({'txbm': info.get('txbm_config', settings['txbm'])})
+            return jsonify({
+                'connected': True,
+                'target_type': 'ftp',
+                'welcome': info.get('welcome', ''),
+                'devices': info.get('devices', []),
+                'txbm': target.config,
+            })
+        local_path = settings.get('local_path', '').strip() or BASE_DOWNLOAD_DIR
+        os.makedirs(local_path, exist_ok=True)
+        target = x360.LocalTarget(local_path, txbm_config=settings['txbm'], prefer_disk_txbm=True)
+        space = target.free_space_bytes()
+        has_txbm = os.path.isfile(target.txbm_path)
+        update_target_settings({'txbm': target.config})
+        return jsonify({
+            'connected': True,
+            'target_type': 'local',
+            'path': target.root_path,
+            'has_txbm': has_txbm,
+            'space': space,
+            'txbm': target.config,
+        })
+    except Exception as e:
+        return jsonify({'connected': False, 'error': str(e)}), 400
+
+
+# ============ Local Import / GOD Conversion Queue ============
+
+deploy_jobs = {}
+deploy_cancel_events = {}
+deploy_jobs_lock = threading.Lock()
+
+
+@app.route('/api/import/inspect', methods=['POST'])
+def api_import_inspect():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    paths = data.get('paths', [])
+    if isinstance(paths, str):
+        paths = [paths]
+
+    results = []
+    for p in paths:
+        cleaned = clean_user_path(p)
+        if not cleaned:
+            continue
+        try:
+            results.append({'ok': True, 'info': x360.inspect_local_input(cleaned)})
+        except Exception as e:
+            results.append({'ok': False, 'path': cleaned, 'error': str(e)})
+    return jsonify({'items': results})
+
+
+@app.route('/api/import/deploy', methods=['POST'])
+def api_import_deploy():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+
+    data = request.get_json(silent=True) or {}
+    items = data.get('items', [])
+    if not isinstance(items, list) or not items:
+        return jsonify({'error': 'Queue at least one file or folder first.'}), 400
+
+    settings = get_target_settings()
+    try:
+        target = build_active_target(settings)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+    strip_su = settings.get('txbm', {}).get('strip_system_update', True)
+    job_id = uuid.uuid4().hex[:12]
+    job = {
+        'id': job_id,
+        'status': 'running',
+        'progress': 0,
+        'total': len(items),
+        'current_item': '',
+        'stage': 'Starting...',
+        'stage_bytes': 0,
+        'stage_total': 0,
+        'deployed': [],
+        'errors': [],
+    }
+    ev = threading.Event()
+    with deploy_jobs_lock:
+        _prune_job_store(deploy_jobs, deploy_cancel_events)
+        deploy_jobs[job_id] = job
+        deploy_cancel_events[job_id] = ev
+
+    def _worker():
+        cancelled = False
+        for idx, item in enumerate(items):
+            if ev.is_set():
+                cancelled = True
+                break
+            path = clean_user_path(item.get('path', '') if isinstance(item, dict) else item)
+            title_override = str(item.get('title', '') if isinstance(item, dict) else '').strip()
+
+            with deploy_jobs_lock:
+                job['current_item'] = os.path.basename(path)
+                job['stage'] = 'Inspecting...'
+                job['stage_bytes'] = 0
+                job['stage_total'] = 0
+
+            def _cb(stage, done, total, detail=''):
+                with deploy_jobs_lock:
+                    job['stage'] = f'{stage}: {detail}' if detail else stage
+                    job['stage_bytes'] = done
+                    job['stage_total'] = total
+
+            try:
+                res = x360.deploy_input_to_target(
+                    path, target, strip_system_update=bool(strip_su),
+                    title_override=title_override, progress_cb=_cb, cancel_event=ev
+                )
+                with deploy_jobs_lock:
+                    job['deployed'].extend(res)
+                    job['progress'] = idx + 1
+            except InterruptedError:
+                cancelled = True
+                break
+            except Exception as e:
+                logger.exception(f"Import deploy failed for {path}")
+                with deploy_jobs_lock:
+                    job['errors'].append({'path': path, 'error': str(e)})
+                    job['progress'] = idx + 1
+
+        with deploy_jobs_lock:
+            job['status'] = 'cancelled' if cancelled else 'completed'
+            job['stage'] = 'Cancelled' if cancelled else 'Completed'
+            job['current_item'] = ''
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return jsonify({'job_id': job_id, 'status': 'started'})
+
+
+@app.route('/api/import/status/<job_id>')
+def api_import_status(job_id):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with deploy_jobs_lock:
+        job = deploy_jobs.get(job_id)
+        if not job:
+            return jsonify({'error': 'Job not found'}), 404
+        return jsonify(dict(job))
+
+
+@app.route('/api/import/cancel/<job_id>', methods=['POST'])
+def api_import_cancel(job_id):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with deploy_jobs_lock:
+        ev = deploy_cancel_events.get(job_id)
+        job = deploy_jobs.get(job_id)
+        if not ev or not job:
+            return jsonify({'error': 'Job not found'}), 404
+        if job['status'] == 'running':
+            ev.set()
+            job['status'] = 'cancelling'
+    return jsonify({'success': True})
+
+
+# ============ Drive Builder, Formatter & Original Xbox HddX Compatibility ============
+
+@app.route('/api/drive/inspect', methods=['POST'])
+def api_drive_inspect():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    drive_path = clean_user_path(data.get('drive_path', ''))
+    if not drive_path or not os.path.isdir(drive_path):
+        return jsonify({'error': 'Select an existing USB/HDD drive or folder.'}), 400
+
+    safe, target_info = x360.is_safe_formattable_drive(drive_path)
+    usage = shutil.disk_usage(drive_path)
+    fs = x360.detect_volume_filesystem(drive_path)
+    return jsonify({
+        'path': os.path.abspath(drive_path),
+        'safe_to_format': safe,
+        'safety_note': '' if safe else target_info,
+        'filesystem': fs,
+        'needs_fat32_format': not x360.is_fat32_filesystem(fs),
+        'total_bytes': usage.total,
+        'free_bytes': usage.free,
+    })
+
+
+@app.route('/api/drive/build', methods=['POST'])
+def api_drive_build():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    drive_path = clean_user_path(data.get('drive_path', ''))
+    if not drive_path:
+        return jsonify({'error': 'Select a USB drive or external HDD first.'}), 400
+
+    raw_overrides = data.get('local_overrides') or {}
+    cleaned_overrides = {
+        k: clean_user_path(v) for k, v in raw_overrides.items()
+    } if isinstance(raw_overrides, dict) else {}
+
+    try:
+        res = x360.build_playable_drive(
+            drive_root=drive_path,
+            salvia_console_folders=SALVIA_CONSOLE_FOLDERS,
+            format_first=bool(data.get('format_first', False)),
+            format_confirmed=bool(data.get('format_confirmed', False)),
+            volume_label=str(data.get('volume_label', 'XBOX360')),
+            exploit=str(data.get('exploit', 'abadavatar')),
+            bootstrap=str(data.get('bootstrap', 'xeunshackle')),
+            include_aurora=bool(data.get('include_aurora', True)),
+            include_salvia=bool(data.get('include_salvia', True)),
+            include_xexmenu=bool(data.get('include_xexmenu', True)),
+            include_nandflasher=bool(data.get('include_nandflasher', False)),
+            default_boot=str(data.get('default_boot', 'aurora')),
+            local_overrides=cleaned_overrides,
+            download_cache_dir=PKG_CACHE_DIR,
+        )
+        if data.get('auto_map_paths', True):
+            map_all_paths_to_drive(res['drive_root'])
+            res['steps'].append('Auto-mapped all 360Central download & library paths to this drive')
+        return jsonify(res)
+    except Exception as e:
+        logger.exception("Drive build failed")
+        return jsonify({'error': str(e)}), 400
+
+
+@app.route('/api/og/compat-status', methods=['GET'])
+def api_og_compat_status():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    try:
+        return jsonify(build_active_target().check_og_compat_status())
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+
+@app.route('/api/og/compat-install', methods=['POST'])
+def api_og_compat_install():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    try:
+        res = x360.install_xbox_og_compatibility(
+            build_active_target(),
+            compat_zip_path=clean_user_path(data.get('compat_zip', '')),
+            fixer_zip_path=clean_user_path(data.get('fixer_zip', '')),
+        )
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+
+@app.route('/api/drive/clean-system-updates', methods=['POST'])
+def api_clean_system_updates():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    try:
+        target = build_active_target()
+        if not isinstance(target, x360.LocalTarget):
+            return jsonify({'error': '$SystemUpdate cleanup runs on Local/USB/HDD targets.'}), 400
+        removed = x360.clean_system_updates_local(target)
+        return jsonify({'success': True, 'removed': removed, 'count': len(removed)})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+
+# ============ AI Assistant (LM Studio / OpenAI-Compatible) & Unsorted Sorter ============
+
+ai_runs = {}
+ai_cancel_events = {}
+ai_runs_lock = threading.Lock()
+ai_plans = {}          # Persisted across multi-turn AI follow-ups (bounded to 30 entries)
+ai_plans_lock = threading.Lock()
+
+AI_CONSOLE_ALIASES = {
+    'xbox 360': 'xbox360', 'x360': 'xbox360', '360': 'xbox360',
+    'original xbox': 'xbox_og', 'xbox original': 'xbox_og', 'xbox og': 'xbox_og', 'og xbox': 'xbox_og', 'xbox': 'xbox_og',
+    'playstation': 'ps1', 'playstation 1': 'ps1', 'psx': 'ps1', 'psone': 'ps1',
+    'super nintendo': 'snes', 'super famicom': 'snes', 'sfc': 'snes',
+    'famicom': 'nes', 'nintendo': 'nes',
+    'nintendo 64': 'n64',
+    'game boy advance': 'gba', 'gameboy advance': 'gba',
+    'game boy': 'gb', 'gameboy': 'gb', 'game boy color': 'gb', 'gbc': 'gb',
+    'genesis': 'megadrive', 'sega genesis': 'megadrive', 'mega drive': 'megadrive',
+    'sega cd': 'sega_cd', 'megacd': 'sega_cd', 'mega cd': 'sega_cd',
+    '32x': 'sega32x', 'sega 32x': 'sega32x',
+    'game gear': 'gamegear', 'gg': 'gamegear',
+    'master system': 'mastersystem', 'sms': 'mastersystem', 'sg-1000': 'mastersystem',
+    'pc engine': 'pce', 'turbografx': 'pce', 'turbografx-16': 'pce', 'tg16': 'pce',
+    'pc engine cd': 'pce_cd', 'pcecd': 'pce_cd', 'turbografx cd': 'pce_cd',
+    'pc-fx': 'pcfx', 'supergrafx': 'pcfx',
+    'fbneo': 'arcade', 'finalburn neo': 'arcade', 'cps1': 'arcade', 'cps2': 'arcade', 'cps3': 'arcade',
+    'mame': 'mame2003', 'mame 2003': 'mame2003',
+    'neogeo cd': 'neo_geo_cd', 'neo geo cd': 'neo_geo_cd', 'neocd': 'neo_geo_cd',
+    'neogeo pocket': 'ngp_beetle', 'neo geo pocket': 'ngp_beetle', 'ngpc': 'ngp_beetle',
+    'amiga': 'amiga500', 'amiga 500': 'amiga500', 'amiga 1200': 'amiga1200', 'amiga cd32': 'amigacd32', 'cd32': 'amigacd32',
+    'commodore 64': 'c64', 'ms-dos': 'dos', 'dosbox': 'dos',
+    'doom': 'prboom', 'zx spectrum': 'spectrum',
+    'virtual boy': 'virtualboy', 'wonder swan': 'wonderswan',
+    'atari lynx': 'atarilynx', 'lynx': 'atarilynx',
+    'atari 2600': 'atari2600', 'atari 5200': 'atari5200', 'atari 800': 'atari800', 'atari 8-bit': 'atari800',
+}
+
+
+def resolve_ai_console_key(raw_key):
+    """Normalize natural-language console names/aliases from an LLM into exact CONSOLE_CONFIG keys."""
+    s = str(raw_key or '').strip().lower()
+    if not s or s == 'all':
+        return 'all'
+    if s in CONSOLE_CONFIG:
+        return s
+    if s in AI_CONSOLE_ALIASES:
+        return AI_CONSOLE_ALIASES[s]
+    norm = re.sub(r'[_-]+', ' ', s).strip()
+    if norm in AI_CONSOLE_ALIASES:
+        return AI_CONSOLE_ALIASES[norm]
+    for k, cfg in CONSOLE_CONFIG.items():
+        if cfg['name'].lower() == norm or cfg['folder'].lower() == s:
+            return k
+    return s
+
+
+def _format_bytes_human(num):
+    val = float(num or 0)
+    for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if val < 1024.0 or unit == 'TB':
+            return f'{val:.2f} {unit}' if unit in ('GB', 'TB') else f'{val:.1f} {unit}'
+        val /= 1024.0
+    return '0 B'
+
+
+def _list_unsorted_folder_entries():
+    """Inspect Downloads, LargeFiles ('too large'), and Other directories for unsorted files."""
+    folder_defs = [
+        ('downloads', 'Downloads', get_unspecified_downloads_dir()),
+        ('large_files', 'LargeFiles (Too Large)', get_large_files_dir()),
+        ('other', 'Other', os.path.join(BASE_DOWNLOAD_DIR, 'other')),
+    ]
+    protected = set()
+    settings = get_target_settings()
+    for root_base in (settings.get('local_path') if settings['target_type'] == 'local' else '', BASE_DOWNLOAD_DIR):
+        if root_base:
+            for sub in ('Apps', 'BadUpdatePayload', 'Emulators', 'Games Xbox', 'Games Xbox360', 'Homebrew', 'Content', 'Roms'):
+                protected.add(os.path.abspath(os.path.join(root_base, sub)))
+
+    summary = {'folders': {}, 'total_files': 0, 'total_bytes': 0}
+    seen = set()
+
+    for fkey, label, fdir in folder_defs:
+        entries = []
+        folder_bytes = 0
+        if fdir and os.path.isdir(fdir):
+            for name in sorted(os.listdir(fdir)):
+                if name.endswith('.part') or name.startswith('.') or x360._is_ignorable_dotfile(name):
+                    continue
+                full = os.path.abspath(os.path.join(fdir, name))
+                if full in seen or full in protected:
+                    continue
+                if os.path.isdir(full) and any(x360.is_within_dir(p, full, allow_equal=True) for p in protected):
+                    continue
+                seen.add(full)
+                if os.path.isfile(full):
+                    sz = os.path.getsize(full)
+                    folder_bytes += sz
+                    entries.append({
+                        'name': name,
+                        'path': full,
+                        'kind': 'file',
+                        'size': sz,
+                        'size_human': _format_bytes_human(sz),
+                        'folder_key': fkey,
+                    })
+                elif os.path.isdir(full):
+                    sub_files = [
+                        os.path.join(r, fn)
+                        for r, _, fns in os.walk(full) for fn in fns
+                        if not fn.endswith('.part') and not x360._is_ignorable_dotfile(fn)
+                    ]
+                    if not sub_files:
+                        continue
+                    sz = sum(os.path.getsize(sf) for sf in sub_files)
+                    folder_bytes += sz
+                    entries.append({
+                        'name': name,
+                        'path': full,
+                        'kind': 'dir',
+                        'file_count': len(sub_files),
+                        'size': sz,
+                        'size_human': _format_bytes_human(sz),
+                        'folder_key': fkey,
+                    })
+        summary['folders'][fkey] = {
+            'label': label,
+            'path': fdir,
+            'count': len(entries),
+            'size': folder_bytes,
+            'size_human': _format_bytes_human(folder_bytes),
+            'entries': entries,
+        }
+        summary['total_files'] += len(entries)
+        summary['total_bytes'] += folder_bytes
+
+    summary['total_size_human'] = _format_bytes_human(summary['total_bytes'])
+    return summary
+
+
+def _sort_unsorted_folders_core(
+    folders=None,
+    dry_run=False,
+    use_ai_tiebreaker=True,
+    filename_filter='',
+    cancel_event=None,
+    progress_cb=None,
+):
+    """Sort and install files from Downloads / LargeFiles / Other into the user's active library target."""
+    wanted = list(folders) if folders else ['downloads', 'large_files']
+    q_filter = (filename_filter or '').strip().lower()
+    snapshot = _list_unsorted_folder_entries()
+    settings = get_target_settings()
+    ai_cfg = get_ai_settings()
+    strip_su = settings.get('txbm', {}).get('strip_system_update', True)
+    is_ftp_target = settings.get('target_type') == 'ftp'
+
+    queue_entries = []
+    for fkey in wanted:
+        f_info = snapshot['folders'].get(fkey)
+        if not f_info:
+            continue
+        for ent in f_info['entries']:
+            if q_filter and q_filter not in ent['name'].lower():
+                continue
+            queue_entries.append(ent)
+
+    sorted_items = []
+    skipped_items = []
+    error_items = []
+
+    for idx, ent in enumerate(queue_entries):
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError('Cancelled by user')
+
+        fpath = ent['path']
+        fname = ent['name']
+        if progress_cb:
+            progress_cb(f"Inspecting ({idx + 1}/{len(queue_entries)}): {fname}")
+
+        try:
+            # Handle directory entries (e.g. extracted Xbox OG / GOD / disc set folders sitting in Downloads/LargeFiles)
+            if ent['kind'] == 'dir':
+                local_info = x360.inspect_local_input(fpath)
+                itype = local_info.get('input_type', '')
+                if itype in ('xbox_og_folder', 'god_folder', 'stfs_batch', 'multi_bundle'):
+                    if dry_run:
+                        sorted_items.append({
+                            'file': fname,
+                            'from': ent['folder_key'],
+                            'console': 'xbox_og' if itype == 'xbox_og_folder' else 'xbox360',
+                            'reason': f'detected {itype}',
+                            'action': 'would_deploy',
+                        })
+                        continue
+                    target = build_active_target(settings)
+                    deployed = x360.deploy_input_to_target(
+                        fpath, target, strip_system_update=strip_su, cancel_event=cancel_event
+                    )
+                    shutil.rmtree(fpath, ignore_errors=True)
+                    sorted_items.append({
+                        'file': fname,
+                        'from': ent['folder_key'],
+                        'console': 'xbox_og' if itype == 'xbox_og_folder' else 'xbox360',
+                        'reason': f'deployed {itype}',
+                        'deployed_count': len(deployed),
+                    })
+                    continue
+
+                # Check if directory holds a Salvia disc set (.cue/.bin/.iso/.chd)
+                sub_files = [
+                    os.path.join(r, fn)
+                    for r, _, fns in os.walk(fpath) for fn in fns
+                    if not fn.endswith('.part') and not x360._is_ignorable_dotfile(fn)
+                ]
+                detected_key, reason = None, 'unspecified'
+                for sf in sorted(sub_files, key=lambda p: -os.path.getsize(p))[:6]:
+                    detected_key, reason = x360.detect_console_deep(
+                        sf, CONSOLE_CONFIG, item_title=fname, archive_filename=os.path.basename(sf),
+                        cancel_event=cancel_event, max_depth=2
+                    )
+                    if detected_key:
+                        break
+                if not detected_key and use_ai_tiebreaker and ai_cfg.get('enabled') and ai_cfg.get('model'):
+                    detected_key, reason = ai_mod.classify_console_with_ai(
+                        ai_cfg, filename=fname, console_config=CONSOLE_CONFIG,
+                        member_names=[os.path.basename(s) for s in sub_files[:15]],
+                        item_title=fname,
+                    )
+                if not detected_key or detected_key not in CONSOLE_CONFIG:
+                    skipped_items.append({'file': fname, 'from': ent['folder_key'], 'reason': 'Could not determine console'})
+                    continue
+                if dry_run:
+                    sorted_items.append({
+                        'file': fname, 'from': ent['folder_key'],
+                        'console': detected_key, 'console_name': CONSOLE_CONFIG[detected_key]['name'],
+                        'reason': reason, 'action': 'would_move',
+                    })
+                    continue
+                # Flatten valid playable files directly into the Salvia console folder (never nest a game subfolder inside psx/ or n64/)
+                placed_flat = []
+                if detected_key in ('xbox360', 'xbox_og'):
+                    for sf in sub_files:
+                        if sf.lower().endswith(('.iso', '.xiso', '.zip', '.7z', '.rar', '.gz')):
+                            if is_ftp_target:
+                                ftp_target = build_active_target(settings)
+                                dep = x360.deploy_input_to_target(sf, ftp_target, strip_system_update=strip_su, cancel_event=cancel_event)
+                                placed_flat.extend(f"ftp://{ftp_target.host}/{ftp_target.device}/{d['dest']}" for d in dep)
+                            else:
+                                proc_sf = x360.process_downloaded_file(
+                                    sf, detected_key, CONSOLE_CONFIG,
+                                    get_xbox360_games_dir() if detected_key == 'xbox360' else get_xbox_og_dir(),
+                                    xbox_content_dir=get_xbox_content_dir(),
+                                    xbox_og_dir=get_xbox_og_dir(),
+                                    xbox360_games_dir=get_xbox360_games_dir(),
+                                    strip_system_update=strip_su,
+                                    delete_on_invalid=False,
+                                    cancel_event=cancel_event,
+                                )
+                                placed_flat.extend(proc_sf['kept_paths'])
+                else:
+                    cfg_det = CONSOLE_CONFIG[detected_key]
+                    readable_det = [e.lower() for e in cfg_det.get('readable_extensions', cfg_det.get('extensions', []))]
+                    valid_direct = [sf for sf in sub_files if any(os.path.basename(sf).lower().endswith(e) for e in readable_det)]
+                    archive_subs = [sf for sf in sub_files if sf not in valid_direct and sf.lower().endswith(x360.ARCHIVE_EXTENSIONS)]
+
+                    if is_ftp_target:
+                        stage_flat = _create_staging_dir()
+                        try:
+                            if valid_direct:
+                                x360._flatten_files_to_dir(valid_direct, stage_flat, source_root=fpath, archive_stem=fname)
+                            for af in archive_subs:
+                                x360.process_downloaded_file(
+                                    af, detected_key, CONSOLE_CONFIG, stage_flat,
+                                    xbox_content_dir=stage_flat, xbox_og_dir=stage_flat, xbox360_games_dir=stage_flat,
+                                    strip_system_update=strip_su, delete_on_invalid=False, cancel_event=cancel_event,
+                                )
+                            ftp_target = build_active_target(settings)
+                            roms_rel = ftp_target.config.get('roms_path', 'Apps/Salvia/roms').strip('/')
+                            salvia_rel = f"{roms_rel}/{cfg_det['folder']}"
+                            for fn_flat in sorted(os.listdir(stage_flat)):
+                                fp_flat = os.path.join(stage_flat, fn_flat)
+                                if os.path.isfile(fp_flat):
+                                    ftp_target.copy_file(fp_flat, f'{salvia_rel}/{fn_flat}', cancel_event=cancel_event)
+                                    placed_flat.append(f"ftp://{ftp_target.host}/{ftp_target.device}/{salvia_rel}/{fn_flat}")
+                        finally:
+                            shutil.rmtree(stage_flat, ignore_errors=True)
+                    else:
+                        dest_dir, _ = resolve_console_download_dir(detected_key, detected_key, filename=fname, auto_sort_all=False)
+                        os.makedirs(dest_dir, exist_ok=True)
+                        if valid_direct:
+                            placed_flat.extend(x360._flatten_files_to_dir(
+                                valid_direct, dest_dir, source_root=fpath, archive_stem=fname,
+                                move_fn=lambda s, d: x360.safe_move_file(s, d, cancel_event=cancel_event),
+                            ))
+                        for af in archive_subs:
+                            proc_af = x360.process_downloaded_file(
+                                af, detected_key, CONSOLE_CONFIG, dest_dir,
+                                xbox_content_dir=get_xbox_content_dir(),
+                                xbox_og_dir=get_xbox_og_dir(),
+                                xbox360_games_dir=get_xbox360_games_dir(),
+                                strip_system_update=strip_su,
+                                delete_on_invalid=False,
+                                cancel_event=cancel_event,
+                            )
+                            placed_flat.extend(proc_af['kept_paths'])
+
+                if placed_flat:
+                    shutil.rmtree(fpath, ignore_errors=True)
+                    sorted_items.append({
+                        'file': fname, 'from': ent['folder_key'],
+                        'console': detected_key, 'console_name': CONSOLE_CONFIG[detected_key]['name'],
+                        'reason': reason, 'destination': placed_flat[0], 'files_placed': len(placed_flat),
+                    })
+                else:
+                    skipped_items.append({'file': fname, 'from': ent['folder_key'], 'reason': f'No readable {CONSOLE_CONFIG[detected_key]["name"]} files inside folder'})
+                continue
+
+            # Regular file entry
+            detected_key, reason = x360.detect_console_deep(
+                fpath, CONSOLE_CONFIG, item_title=os.path.splitext(fname)[0], archive_filename=fname,
+                cancel_event=cancel_event, max_depth=3,
+            )
+            if not detected_key and use_ai_tiebreaker and ai_cfg.get('enabled') and ai_cfg.get('model'):
+                zip_members = []
+                if fpath.lower().endswith('.zip'):
+                    try:
+                        with zipfile.ZipFile(fpath, 'r') as zf:
+                            zip_members = [n for n in zf.namelist() if not n.endswith('/')][:15]
+                    except Exception:
+                        pass
+                detected_key, reason = ai_mod.classify_console_with_ai(
+                    ai_cfg, filename=fname, console_config=CONSOLE_CONFIG,
+                    member_names=zip_members, item_title=os.path.splitext(fname)[0],
+                )
+
+            if not detected_key or detected_key not in CONSOLE_CONFIG:
+                skipped_items.append({'file': fname, 'from': ent['folder_key'], 'reason': 'Could not determine console'})
+                continue
+
+            if dry_run:
+                sorted_items.append({
+                    'file': fname, 'from': ent['folder_key'],
+                    'console': detected_key, 'console_name': CONSOLE_CONFIG[detected_key]['name'],
+                    'reason': reason, 'action': 'would_sort',
+                })
+                continue
+
+            if progress_cb:
+                progress_cb(f"Installing {fname} -> {CONSOLE_CONFIG[detected_key]['name']}...")
+
+            if is_ftp_target and detected_key in ('xbox360', 'xbox_og'):
+                ftp_target = build_active_target(settings)
+                deployed = x360.deploy_input_to_target(
+                    fpath, ftp_target, strip_system_update=strip_su, cancel_event=cancel_event
+                )
+                if os.path.isfile(fpath):
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+                sorted_items.append({
+                    'file': fname, 'from': ent['folder_key'],
+                    'console': detected_key, 'console_name': CONSOLE_CONFIG[detected_key]['name'],
+                    'reason': reason,
+                    'destination': f"ftp://{ftp_target.host}/{ftp_target.device}/{deployed[0]['dest']}" if deployed else '',
+                })
+            elif is_ftp_target and CONSOLE_CONFIG[detected_key].get('group') == 'salvia' and not get_download_folder(detected_key) and not get_download_folder('roms_root'):
+                stage_tmp = _create_staging_dir()
+                try:
+                    staged_copy = os.path.join(stage_tmp, x360.sanitize_folder_name(fname))
+                    shutil.copy2(fpath, staged_copy)
+                    proc = x360.process_downloaded_file(
+                        staged_copy, detected_key, CONSOLE_CONFIG, stage_tmp,
+                        xbox_content_dir=stage_tmp, xbox_og_dir=stage_tmp, xbox360_games_dir=stage_tmp,
+                        strip_system_update=strip_su, cancel_event=cancel_event,
+                    )
+                    if proc['action'] == 'deleted_invalid':
+                        skipped_items.append({'file': fname, 'from': ent['folder_key'], 'reason': '; '.join(proc['warnings'])})
+                    else:
+                        ftp_target = build_active_target(settings)
+                        roms_rel = ftp_target.config.get('roms_path', 'Apps/Salvia/roms').strip('/')
+                        salvia_rel = f"{roms_rel}/{CONSOLE_CONFIG[detected_key]['folder']}"
+                        for kp in (proc['kept_paths'] or []):
+                            flat_name = x360.sanitize_folder_name(os.path.basename(kp))
+                            if os.path.isfile(kp):
+                                ftp_target.copy_file(kp, f'{salvia_rel}/{flat_name}', cancel_event=cancel_event)
+                        try:
+                            os.remove(fpath)
+                        except OSError:
+                            pass
+                        sorted_items.append({
+                            'file': fname, 'from': ent['folder_key'],
+                            'console': detected_key, 'console_name': CONSOLE_CONFIG[detected_key]['name'],
+                            'reason': reason, 'destination': f"ftp://{ftp_target.host}/{ftp_target.device}/{salvia_rel}",
+                        })
+                finally:
+                    shutil.rmtree(stage_tmp, ignore_errors=True)
+            else:
+                dest_dir, _ = resolve_console_download_dir(detected_key, detected_key, filename=fname, auto_sort_all=False)
+                os.makedirs(dest_dir, exist_ok=True)
+                # Process safely with delete_on_invalid=False so a misclassified file in Downloads/LargeFiles is NEVER lost
+                proc = x360.process_downloaded_file(
+                    fpath,
+                    detected_key,
+                    CONSOLE_CONFIG,
+                    dest_dir,
+                    xbox_content_dir=get_xbox_content_dir(),
+                    xbox_og_dir=get_xbox_og_dir(),
+                    xbox360_games_dir=get_xbox360_games_dir(),
+                    strip_system_update=strip_su,
+                    delete_on_invalid=False,
+                    cancel_event=cancel_event,
+                )
+                if proc['action'] == 'deleted_invalid':
+                    skipped_items.append({
+                        'file': fname, 'from': ent['folder_key'],
+                        'reason': '; '.join(proc['warnings']) or f'Not valid for {CONSOLE_CONFIG[detected_key]["name"]}',
+                    })
+                else:
+                    sorted_items.append({
+                        'file': fname, 'from': ent['folder_key'],
+                        'console': detected_key, 'console_name': CONSOLE_CONFIG[detected_key]['name'],
+                        'reason': reason,
+                        'destination': proc['kept_paths'][0] if proc['kept_paths'] else dest_dir,
+                        'converted_god': proc['converted_god'],
+                    })
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            error_items.append({'file': fname, 'from': ent['folder_key'], 'error': str(exc)})
+
+    return {
+        'dry_run': bool(dry_run),
+        'folders_checked': wanted,
+        'sorted_count': len(sorted_items),
+        'skipped_count': len(skipped_items),
+        'error_count': len(error_items),
+        'sorted': sorted_items[:60],
+        'skipped': skipped_items[:40],
+        'errors': error_items[:20],
+    }
+
+
+def _get_protected_child_names_map():
+    """Return map of parent Salvia folder (lowercase) -> set of intentional child core folder names (e.g. fbneo -> {'neocd', 'megadrive'})."""
+    children = {}
+    for cfg in CONSOLE_CONFIG.values():
+        if cfg.get('group') == 'salvia':
+            rel = cfg['folder'].replace('\\', '/').strip('/')
+            if '/' in rel:
+                parent_f, child_f = rel.split('/', 1)
+                children.setdefault(parent_f.lower(), set()).add(child_f.split('/', 1)[0].lower())
+    return children
+
+
+def _audit_console_folders_core(console='all'):
+    """Audit one Salvia console folder or all Salvia folders for duplicates, wrong files, and stray subfolders."""
+    target_con = resolve_ai_console_key(console or 'all')
+    if target_con != 'all' and target_con not in CONSOLE_CONFIG:
+        return {'error': f'Unknown console key "{console}". Call list_supported_consoles for valid keys.'}
+    if target_con in ('xbox360', 'xbox_og'):
+        return {
+            'console': target_con,
+            'folders_audited': 1,
+            'total_duplicates': 0,
+            'total_wrong_files': 0,
+            'total_stray_subfolders': 0,
+            'note': 'Xbox 360 (Games Xbox360) and Original Xbox (Games Xbox) intentionally use TitleID/game folders rather than flat ROM files.',
+            'reports': [],
+        }
+
+    keys_to_audit = (
+        [k for k, c in CONSOLE_CONFIG.items() if c.get('group') == 'salvia']
+        if target_con == 'all'
+        else [target_con]
+    )
+    protected_children = _get_protected_child_names_map()
+
+    reports = []
+    tot_dups = 0
+    tot_wrong = 0
+    tot_sub = 0
+    tot_reclaim = 0
+
+    for ck in keys_to_audit:
+        folder_dir, _ = resolve_console_download_dir(ck, ck, auto_sort_all=False)
+        if not os.path.isdir(folder_dir):
+            continue
+        rel_folder = CONSOLE_CONFIG[ck]['folder'].replace('\\', '/').strip('/').lower()
+        rep = x360.audit_salvia_console_folder(
+            folder_dir,
+            ck,
+            CONSOLE_CONFIG,
+            protected_child_names=protected_children.get(rel_folder),
+        )
+        tot_dups += len(rep['duplicates'])
+        tot_wrong += len(rep['wrong_files'])
+        tot_sub += len(rep['stray_subfolders'])
+        tot_reclaim += rep['reclaimable_bytes']
+        # Include folder in summary if it has issues OR if user specifically audited this one console
+        if target_con != 'all' or rep['duplicates'] or rep['wrong_files'] or rep['stray_subfolders']:
+            reports.append({
+                'console': ck,
+                'console_name': rep['console_name'],
+                'folder': rep['folder'],
+                'valid_games_count': rep['valid_games_count'],
+                'duplicates': [
+                    {'name': d['name'], 'keeper': d['keeper'], 'size_human': _format_bytes_human(d['size'])}
+                    for d in rep['duplicates'][:30]
+                ],
+                'wrong_files': [
+                    {'name': w['name'], 'reason': w['reason'], 'detected_console': w['detected_console'], 'size_human': _format_bytes_human(w['size'])}
+                    for w in rep['wrong_files'][:30]
+                ],
+                'stray_subfolders': [
+                    {'name': s['name'], 'file_count': s['file_count'], 'sample_files': s['sample_files'], 'size_human': _format_bytes_human(s['size'])}
+                    for s in rep['stray_subfolders'][:20]
+                ],
+            })
+
+    return {
+        'console': target_con,
+        'folders_audited': len(keys_to_audit),
+        'folders_with_issues': len([r for r in reports if r['duplicates'] or r['wrong_files'] or r['stray_subfolders']]),
+        'total_duplicates': tot_dups,
+        'total_wrong_files': tot_wrong,
+        'total_stray_subfolders': tot_sub,
+        'reclaimable_bytes': tot_reclaim,
+        'reclaimable_human': _format_bytes_human(tot_reclaim),
+        'reports': reports[:30],
+    }
+
+
+def _cleanup_console_folders_core(
+    console='all',
+    remove_duplicates=True,
+    remove_wrong_files=True,
+    relocate_misplaced=True,
+    flatten_subfolders=True,
+    dry_run=False,
+    cancel_event=None,
+    progress_cb=None,
+):
+    """Clean up duplicates, wrong/misplaced files, and stray subfolders in one or all Salvia console folders."""
+    target_con = resolve_ai_console_key(console or 'all')
+    if target_con != 'all' and target_con not in CONSOLE_CONFIG:
+        return {'error': f'Unknown console key "{console}". Call list_supported_consoles for valid keys.'}
+    if target_con in ('xbox360', 'xbox_og'):
+        return {'error': f'{CONSOLE_CONFIG[target_con]["name"]} uses structured game folders; run folder cleanup on Salvia ROM consoles.'}
+
+    keys_to_clean = (
+        [k for k, c in CONSOLE_CONFIG.items() if c.get('group') == 'salvia']
+        if target_con == 'all'
+        else [target_con]
+    )
+    protected_children = _get_protected_child_names_map()
+    settings = get_target_settings()
+    strip_su = settings.get('txbm', {}).get('strip_system_update', True)
+
+    dups_removed = []
+    wrong_removed = []
+    relocated = []
+    extracted_in_place = []
+    flattened_subs = []
+    errors = []
+    freed_bytes = 0
+
+    for ck in keys_to_clean:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError('Cancelled by user')
+
+        folder_dir, _ = resolve_console_download_dir(ck, ck, auto_sort_all=False)
+        if not os.path.isdir(folder_dir):
+            continue
+        rel_folder = CONSOLE_CONFIG[ck]['folder'].replace('\\', '/').strip('/').lower()
+        skip_names = protected_children.get(rel_folder)
+
+        rep = x360.audit_salvia_console_folder(folder_dir, ck, CONSOLE_CONFIG, protected_child_names=skip_names)
+        if not (rep['stray_subfolders'] or rep['wrong_files'] or rep['duplicates']):
+            continue
+
+        if progress_cb:
+            progress_cb(f"Cleaning {CONSOLE_CONFIG[ck]['name']} folder...")
+
+        # Step 1: Flatten stray game subfolders inside this Salvia console folder
+        if flatten_subfolders and rep['stray_subfolders']:
+            cfg_ck = CONSOLE_CONFIG[ck]
+            readable_ck = [e.lower() for e in cfg_ck.get('readable_extensions', cfg_ck.get('extensions', []))]
+            for sub in rep['stray_subfolders']:
+                sub_path = sub['path']
+                if dry_run:
+                    flattened_subs.append({'console': ck, 'folder': sub['name'], 'action': 'would_flatten'})
+                    continue
+                try:
+                    sub_files = [
+                        os.path.join(r, fn)
+                        for r, _, fns in os.walk(sub_path) for fn in fns
+                        if not fn.endswith('.part') and not x360._is_ignorable_dotfile(fn)
+                    ]
+                    valid_direct = [sf for sf in sub_files if any(os.path.basename(sf).lower().endswith(e) for e in readable_ck)]
+                    archives_in_sub = [sf for sf in sub_files if sf not in valid_direct and sf.lower().endswith(x360.ARCHIVE_EXTENSIONS)]
+
+                    moved_count = 0
+                    if valid_direct:
+                        placed = x360._flatten_files_to_dir(
+                            valid_direct, folder_dir, source_root=sub_path, archive_stem=sub['name'],
+                            move_fn=lambda s, d: x360.safe_move_file(s, d, cancel_event=cancel_event),
+                        )
+                        moved_count += len(placed)
+                    for af in archives_in_sub:
+                        proc_af = x360.process_downloaded_file(
+                            af, ck, CONSOLE_CONFIG, folder_dir,
+                            xbox_content_dir=get_xbox_content_dir(),
+                            xbox_og_dir=get_xbox_og_dir(),
+                            xbox360_games_dir=get_xbox360_games_dir(),
+                            strip_system_update=strip_su,
+                            delete_on_invalid=False,
+                            cancel_event=cancel_event,
+                        )
+                        moved_count += len(proc_af['kept_paths'])
+
+                    # Remove the stray subfolder if we flattened files out or it only contained junk
+                    remaining = [
+                        os.path.join(r, fn)
+                        for r, _, fns in os.walk(sub_path) for fn in fns
+                        if not x360._is_ignorable_dotfile(fn)
+                    ]
+                    rem_bytes = sum(os.path.getsize(rf) for rf in remaining if os.path.isfile(rf))
+                    if remove_wrong_files or not remaining:
+                        shutil.rmtree(sub_path, ignore_errors=True)
+                        freed_bytes += rem_bytes
+                    flattened_subs.append({
+                        'console': ck, 'folder': sub['name'],
+                        'files_flattened': moved_count, 'junk_removed': len(remaining) if remove_wrong_files else 0,
+                    })
+                except Exception as exc:
+                    errors.append({'console': ck, 'item': sub['name'], 'error': str(exc)})
+
+            # Re-audit now that flattened files are sitting at the top level!
+            if not dry_run:
+                rep = x360.audit_salvia_console_folder(folder_dir, ck, CONSOLE_CONFIG, protected_child_names=skip_names)
+
+        # Step 2: Handle wrong/unreadable files (extract if archive for THIS core, relocate if other console, or delete)
+        for wf in rep['wrong_files']:
+            wpath = wf['path']
+            wname = wf['name']
+            if not os.path.isfile(wpath):
+                continue
+            try:
+                # 2a. If it's an archive (e.g. .zip inside psx/) check if it actually contains playable files for THIS core
+                if wname.lower().endswith(x360.ARCHIVE_EXTENSIONS):
+                    det_k, det_reason = x360.detect_console_deep(
+                        wpath, CONSOLE_CONFIG, item_title=os.path.splitext(wname)[0], archive_filename=wname,
+                        cancel_event=cancel_event, max_depth=3,
+                    )
+                    if det_k == ck:
+                        if dry_run:
+                            extracted_in_place.append({'console': ck, 'file': wname, 'action': 'would_extract_flat'})
+                            continue
+                        proc_in = x360.process_downloaded_file(
+                            wpath, ck, CONSOLE_CONFIG, folder_dir,
+                            xbox_content_dir=get_xbox_content_dir(),
+                            xbox_og_dir=get_xbox_og_dir(),
+                            xbox360_games_dir=get_xbox360_games_dir(),
+                            strip_system_update=strip_su,
+                            delete_on_invalid=False,
+                            cancel_event=cancel_event,
+                        )
+                        if proc_in['kept_paths']:
+                            extracted_in_place.append({'console': ck, 'file': wname, 'extracted_count': len(proc_in['kept_paths'])})
+                            continue
+                    elif relocate_misplaced and det_k and det_k in CONSOLE_CONFIG and det_k != ck:
+                        if dry_run:
+                            relocated.append({'from': ck, 'to': det_k, 'file': wname, 'reason': det_reason, 'action': 'would_relocate'})
+                            continue
+                        target_dir, _ = resolve_console_download_dir(det_k, det_k, filename=wname, auto_sort_all=False)
+                        os.makedirs(target_dir, exist_ok=True)
+                        proc_mv = x360.process_downloaded_file(
+                            wpath, det_k, CONSOLE_CONFIG, target_dir,
+                            xbox_content_dir=get_xbox_content_dir(),
+                            xbox_og_dir=get_xbox_og_dir(),
+                            xbox360_games_dir=get_xbox360_games_dir(),
+                            strip_system_update=strip_su,
+                            delete_on_invalid=False,
+                            cancel_event=cancel_event,
+                        )
+                        if proc_mv['kept_paths']:
+                            relocated.append({'from': ck, 'to': det_k, 'file': wname, 'reason': det_reason})
+                            continue
+
+                # 2b. Relocate misplaced non-archive game belonging to a different console
+                if relocate_misplaced:
+                    other_con = wf.get('detected_console')
+                    if not other_con:
+                        other_con, _ = x360.detect_console_deep(
+                            wpath, CONSOLE_CONFIG, item_title=os.path.splitext(wname)[0], archive_filename=wname,
+                            cancel_event=cancel_event, max_depth=2,
+                        )
+                    if other_con and other_con in CONSOLE_CONFIG and other_con != ck:
+                        if dry_run:
+                            relocated.append({'from': ck, 'to': other_con, 'file': wname, 'action': 'would_relocate'})
+                            continue
+                        target_dir, _ = resolve_console_download_dir(other_con, other_con, filename=wname, auto_sort_all=False)
+                        os.makedirs(target_dir, exist_ok=True)
+                        proc_mv = x360.process_downloaded_file(
+                            wpath, other_con, CONSOLE_CONFIG, target_dir,
+                            xbox_content_dir=get_xbox_content_dir(),
+                            xbox_og_dir=get_xbox_og_dir(),
+                            xbox360_games_dir=get_xbox360_games_dir(),
+                            strip_system_update=strip_su,
+                            delete_on_invalid=False,
+                            cancel_event=cancel_event,
+                        )
+                        if proc_mv['kept_paths']:
+                            relocated.append({'from': ck, 'to': other_con, 'file': wname})
+                            continue
+
+                # 2c. Remove truly invalid / unreadable / junk file
+                if remove_wrong_files:
+                    if dry_run:
+                        wrong_removed.append({'console': ck, 'file': wname, 'reason': wf['reason'], 'action': 'would_delete'})
+                        freed_bytes += wf['size']
+                    else:
+                        sz = os.path.getsize(wpath)
+                        os.remove(wpath)
+                        freed_bytes += sz
+                        wrong_removed.append({'console': ck, 'file': wname, 'reason': wf['reason'], 'size_human': _format_bytes_human(sz)})
+            except Exception as exc:
+                errors.append({'console': ck, 'item': wname, 'error': str(exc)})
+
+        # Step 3: Re-audit and remove duplicate copies (keeping best format/region keeper)
+        if remove_duplicates:
+            if not dry_run and extracted_in_place:
+                rep = x360.audit_salvia_console_folder(folder_dir, ck, CONSOLE_CONFIG, protected_child_names=skip_names)
+            # Track files belonging to keepers so we never touch a shared track
+            keeper_names_low = {d['keeper'].lower() for d in rep['duplicates']}
+            for dup in rep['duplicates']:
+                if dry_run:
+                    dups_removed.append({'console': ck, 'file': dup['name'], 'kept': dup['keeper'], 'size_human': _format_bytes_human(dup['size'])})
+                    freed_bytes += dup['size']
+                    continue
+                try:
+                    removed_sz = 0
+                    for dp in dup['paths']:
+                        if os.path.basename(dp).lower() in keeper_names_low:
+                            continue
+                        if os.path.isfile(dp):
+                            removed_sz += os.path.getsize(dp)
+                            os.remove(dp)
+                    freed_bytes += removed_sz
+                    dups_removed.append({'console': ck, 'file': dup['name'], 'kept': dup['keeper'], 'size_human': _format_bytes_human(removed_sz)})
+                except Exception as exc:
+                    errors.append({'console': ck, 'item': dup['name'], 'error': str(exc)})
+
+    return {
+        'dry_run': bool(dry_run),
+        'console': target_con,
+        'duplicates_removed': len(dups_removed),
+        'wrong_removed': len(wrong_removed),
+        'relocated': len(relocated),
+        'extracted_in_place': len(extracted_in_place),
+        'subfolders_flattened': len(flattened_subs),
+        'error_count': len(errors),
+        'freed_bytes': freed_bytes,
+        'freed_human': _format_bytes_human(freed_bytes),
+        'details': {
+            'duplicates': dups_removed[:40],
+            'wrong_files': wrong_removed[:40],
+            'relocated': relocated[:30],
+            'extracted': extracted_in_place[:20],
+            'flattened': flattened_subs[:20],
+            'errors': errors[:20],
+        },
+    }
+
+
+# ---- Pre-Download Filename & Type Guard (prevents AI from queuing wrong consoles or junk archives) ----
+
+_JUNK_FILE_EXTENSIONS = (
+    '.mp3', '.flac', '.ogg', '.wav', '.m4a', '.aac', '.wma',
+    '.mp4', '.mkv', '.avi', '.mov', '.wmv', '.webm',
+    '.pdf', '.epub', '.cbz', '.cbr', '.djvu', '.doc', '.docx',
+    '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tif', '.tiff', '.svg',
+    '.txt', '.nfo', '.md', '.rtf', '.html', '.htm', '.css', '.js', '.url',
+    '.xml', '.json', '.sqlite', '.torrent', '.sfv', '.md5', '.sha1', '.sha256', '.par2',
+    '.dmg', '.pkg', '.apk', '.msi', '.deb', '.rpm', '.appimage',
+)
+
+_UNSUPPORTED_SYSTEM_EXTENSIONS = (
+    '.nds', '.dsi', '.3ds', '.3dsx', '.cia', '.nsp', '.xci', '.nsz', '.xcz',
+    '.rvz', '.wbfs', '.gcz', '.wad.wad', '.cso', '.vpk', '.pkg', '.ps3', '.wux', '.wud',
+)
+
+_FOREIGN_CONSOLE_TAG_RE = re.compile(
+    r'(?:\(|\[|\b)(?:ps2|ps3|ps4|ps5|psp|ps\s*vita|vita|gamecube|ngc|wii\s*u|wii|nds|nintendo\s*ds|'
+    r'3ds|nintendo\s*3ds|switch|dreamcast|saturn|pc\s*game|windows|mac\s*os|android|ios)(?:\)|\]|\b)',
+    re.IGNORECASE,
+)
+
+_NON_GAME_FILENAME_RE = re.compile(
+    r'\b(?:soundtrack|ost|manual|magazine|artbook|strategy\s*guide|box\s*art|boxart|'
+    r'cover\s*art|screenshots?|commercials?|trailer|bios|firmware|cheats?\s*pack)\b',
+    re.IGNORECASE,
+)
+
+
+def _check_file_compatibility_pre_download(filename, target_console, pack_title=''):
+    """Validate a candidate filename & extension BEFORE downloading for `target_console`.
+    Returns `(is_compatible: bool, reason: str)`.
+    """
+    fname = os.path.basename(str(filename or '').replace('\\', '/')).strip()
+    low = fname.lower()
+    if not low:
+        return False, 'Empty filename'
+
+    if any(low.endswith(s) for s in METADATA_SUFFIXES) or any(low.endswith(e) for e in _JUNK_FILE_EXTENSIONS):
+        return False, 'Non-game media/document/metadata file'
+
+    if any(low.endswith(e) for e in _UNSUPPORTED_SYSTEM_EXTENSIONS):
+        return False, 'Unsupported console format (not playable on Xbox 360 or Salvia)'
+
+    if target_console and target_console != 'all' and target_console in CONSOLE_CONFIG:
+        cfg = CONSOLE_CONFIG[target_console]
+        readable = [e.lower() for e in cfg.get('readable_extensions', cfg.get('extensions', []))]
+        allowed_outer = set(readable) | {'.zip', '.7z', '.rar', '.gz'}
+        if not any(low.endswith(ext) for ext in allowed_outer):
+            return False, f'Extension not valid for {cfg["name"]} (expected {", ".join(readable[:6])})'
+
+        # Check double extensions inside archives (e.g. "Game.v64.zip", "Game.gba.zip", "Game.nds.zip")
+        for arch_ext in ('.zip', '.7z', '.rar', '.gz'):
+            if low.endswith(arch_ext):
+                inner_stem = low[:-len(arch_ext)]
+                if '.' in inner_stem:
+                    inner_ext = '.' + inner_stem.rsplit('.', 1)[-1]
+                    if inner_ext == '.v64' and target_console == 'n64':
+                        return False, 'Contains .v64 ROM (N64 core only reads .z64/.n64)'
+                    if inner_ext in _UNSUPPORTED_SYSTEM_EXTENSIONS or inner_ext in _JUNK_FILE_EXTENSIONS:
+                        return False, f'Archive wraps unsupported {inner_ext} file'
+                    # Check if inner_ext uniquely belongs to a DIFFERENT console
+                    owner = UNIQUE_CONSOLE_EXTENSIONS.get(inner_ext)
+                    if owner and owner != target_console:
+                        return False, f'Archive wraps a {CONSOLE_CONFIG[owner]["name"]} ({inner_ext}) file, not {cfg["name"]}'
+                break
+
+        # Check foreign console tags in filename (e.g. "(PS2)" or "(GBA)" when targeting N64)
+        if _FOREIGN_CONSOLE_TAG_RE.search(fname):
+            return False, 'Filename indicates a console not supported by this target'
+        ctx_hits = x360.detect_console_from_context(fname)
+        compatible_siblings = {
+            ('fbneo_megadrive', 'megadrive'), ('megadrive', 'fbneo_megadrive'),
+            ('arcade', 'mame2003'), ('mame2003', 'arcade'),
+            ('msx', 'msx2'), ('msx2', 'msx'),
+            ('ngp', 'ngp_beetle'), ('ngp_beetle', 'ngp'),
+            ('pce', 'pce_cd'), ('pce', 'pcfx'),
+            ('amiga500', 'amiga1200'), ('amiga1200', 'amiga500'), ('amiga500', 'amigacd32'),
+        }
+        if ctx_hits and target_console not in ctx_hits:
+            if not any((target_console, h) in compatible_siblings for h in ctx_hits):
+                other_name = CONSOLE_CONFIG.get(ctx_hits[0], {}).get('name', ctx_hits[0])
+                return False, f'Filename appears to be for {other_name}, not {cfg["name"]}'
+
+    if _NON_GAME_FILENAME_RE.search(fname) and not (pack_title and 'soundtrack' in pack_title.lower() and False):
+        return False, 'Appears to be a soundtrack, manual, BIOS, or non-game extra'
+
+    return True, 'ok'
+
+
+def _delete_unsorted_files_core(filenames, folders=None):
+    """Safely delete specific unwanted/wrong-type files strictly inside Downloads, LargeFiles, or Other."""
+    wanted_folders = list(folders) if folders else ['downloads', 'large_files']
+    target_names = {os.path.basename(str(fn).replace('\\', '/')).strip().lower() for fn in (filenames or []) if str(fn).strip()}
+    if not target_names:
+        return {'error': 'Provide at least one filename to delete.'}
+
+    folder_map = {
+        'downloads': get_unspecified_downloads_dir(),
+        'large_files': get_large_files_dir(),
+        'other': os.path.join(BASE_DOWNLOAD_DIR, 'other'),
+    }
+    deleted = []
+    not_found = []
+    freed = 0
+    matched_names = set()
+
+    for fkey in wanted_folders:
+        fdir = folder_map.get(fkey)
+        if not fdir or not os.path.isdir(fdir):
+            continue
+        fdir_abs = os.path.abspath(fdir)
+        for entry in list(os.listdir(fdir_abs)):
+            if entry.lower() not in target_names:
+                continue
+            full = os.path.abspath(os.path.join(fdir_abs, entry))
+            if not x360.is_within_dir(full, fdir_abs, allow_equal=False):
+                continue
+            try:
+                if os.path.isfile(full):
+                    sz = os.path.getsize(full)
+                    os.remove(full)
+                elif os.path.isdir(full):
+                    sz = sum(os.path.getsize(os.path.join(r, fn)) for r, _, fns in os.walk(full) for fn in fns)
+                    shutil.rmtree(full)
+                else:
+                    continue
+                freed += sz
+                matched_names.add(entry.lower())
+                deleted.append({'name': entry, 'folder': fkey, 'size_human': _format_bytes_human(sz)})
+            except OSError:
+                continue
+
+    for req in target_names:
+        if req not in matched_names:
+            not_found.append(req)
+
+    return {
+        'deleted_count': len(deleted),
+        'freed_bytes': freed,
+        'freed_human': _format_bytes_human(freed),
+        'deleted': deleted,
+        'not_found': not_found,
+    }
+
+
+def _build_ai_tool_handlers(auth_config):
+    """Create the tool-handler dictionary wired to 360Central's live search, library, download, sort, and folder-cleanup APIs."""
+    ia_session = build_ia_session(auth_config)
+
+    _NON_GAME_PACK_TERMS = (
+        'soundtrack', ' ost ', '(ost)', 'manual', 'magazines', 'magazine',
+        'strategy guide', 'box art', 'boxart', 'cover art', 'screenshots',
+        'commercials', 'videos', 'trailer', 'firmware', 'bios pack',
+    )
+
+    def _h_list_consoles(_args, _ctx):
+        return {
+            'consoles': [
+                {
+                    'key': k,
+                    'name': cfg['name'],
+                    'group': cfg['group'],
+                    'folder': cfg['folder'],
+                    'readable_extensions': cfg.get('readable_extensions', cfg.get('extensions', [])),
+                }
+                for k, cfg in CONSOLE_CONFIG.items()
+            ]
+        }
+
+    def _h_library_summary(args, _ctx):
+        snap = _collect_library_snapshot()
+        con_filter = resolve_ai_console_key(args.get('console') or 'all')
+        q = str(args.get('query') or '').strip().lower()
+        by_console = {}
+        matched = []
+        total_bytes = 0
+        for it in snap['items']:
+            ck = it.get('console_key', 'other')
+            by_console[ck] = by_console.get(ck, 0) + 1
+            total_bytes += safe_int(it.get('total_size', 0))
+            if con_filter != 'all' and ck != con_filter:
+                continue
+            if q and q not in it.get('title', '').lower() and q not in it.get('title_id', '').lower():
+                continue
+            matched.append({
+                'title': it.get('title', ''),
+                'console': ck,
+                'size_human': _format_bytes_human(it.get('total_size', 0)),
+            })
+        t_info = snap.get('target') or {}
+        space = t_info.get('space') or {}
+        return {
+            'total_items': snap['count'],
+            'total_size_human': _format_bytes_human(total_bytes),
+            'by_console': by_console,
+            'target_path': t_info.get('path', ''),
+            'free_space_human': _format_bytes_human(space.get('free', 0)) if space.get('free') else 'unknown',
+            'matching_count': len(matched),
+            'sample_titles': matched[:40],
+        }
+
+    def _h_search_archive(args, _ctx):
+        query = str(args.get('query') or '').strip()
+        keywords = args.get('keywords')
+        keyword_mode = str(args.get('keyword_mode') or 'any').strip().lower()
+        exclude_keywords = args.get('exclude_keywords')
+        sort_by = str(args.get('sort_by') or 'downloads').strip().lower()
+        console = resolve_ai_console_key(args.get('console') or 'all')
+        if console != 'all' and console not in CONSOLE_CONFIG:
+            return {'error': f'Unknown console key "{console}". Call list_supported_consoles first.'}
+        search_type = str(args.get('search_type') or 'all').strip().lower()
+        if search_type not in ('all', 'games', 'packs'):
+            search_type = 'all'
+        page = max(1, safe_int(args.get('page', 1), 1))
+        limit = min(25, max(1, safe_int(args.get('limit', 15), 15)))
+        res, status = run_ia_search(
+            query,
+            console=console,
+            search_type=search_type,
+            page=page,
+            limit=limit,
+            ia_session=ia_session,
+            keywords=keywords,
+            keyword_mode=keyword_mode,
+            exclude_keywords=exclude_keywords,
+            sort_by=sort_by,
+        )
+        if status != 200:
+            return res
+        compact = [
+            {
+                'identifier': it['identifier'],
+                'title': it['title'],
+                'description': it.get('description', ''),
+                'creator': it.get('creator', ''),
+                'size': it['size'],
+                'size_human': _format_bytes_human(it['size']),
+                'downloads': it['downloads'],
+                'file_count': it['file_count'],
+                'is_pack': it['is_pack'],
+            }
+            for it in res.get('items', [])
+        ]
+        return {'total': res.get('total', 0), 'page': page, 'sort_by': sort_by, 'items': compact}
+
+    def _h_inspect_files(args, _ctx):
+        identifier = str(args.get('identifier') or '').strip()
+        if not identifier:
+            return {'error': 'identifier is required'}
+        console = resolve_ai_console_key(args.get('console') or 'all')
+        filter_q = str(args.get('filter_q') or '').strip().lower()
+        raw_kws = args.get('keywords') or []
+        if isinstance(raw_kws, str):
+            raw_kws = [k.strip() for k in re.split(r'[,;]+', raw_kws) if k.strip()]
+        kws_low = [str(k).strip().lower() for k in raw_kws if str(k).strip()]
+        raw_ex = args.get('exclude_keywords') or []
+        if isinstance(raw_ex, str):
+            raw_ex = [k.strip() for k in re.split(r'[,;]+', raw_ex) if k.strip()]
+        ex_low = [str(k).strip().lower() for k in raw_ex if str(k).strip()]
+        limit = min(100, max(1, safe_int(args.get('limit', 40), 40)))
+
+        item = ia_session.get_item(identifier)
+        if not getattr(item, 'exists', True):
+            return {'error': f'Item "{identifier}" not found on Internet Archive.'}
+        raw_files = item.files if isinstance(item.files, list) else []
+        meta = getattr(item, 'metadata', {}) or {}
+        title = normalize_str(meta.get('title'), identifier)
+        desc = strip_html(normalize_str(meta.get('description'), ''))[:220]
+        restricted = bool(meta.get('access-restricted-item')) or any(
+            str(f.get('private', '')).lower() == 'true' for f in raw_files
+        )
+        matched = []
+        total_bytes = 0
+        for f in raw_files:
+            name = f.get('name', '')
+            if not name or f.get('source') == 'metadata' or any(name.lower().endswith(s) for s in METADATA_SUFFIXES):
+                continue
+            ext, matched_cons = match_file_extension(name, console=console)
+            if not matched_cons:
+                continue
+            name_low = name.lower()
+            if filter_q and filter_q not in name_low:
+                continue
+            if kws_low and not any(kw in name_low for kw in kws_low):
+                continue
+            if ex_low and any(ex in name_low for ex in ex_low):
+                continue
+            sz = safe_int(f.get('size', 0))
+            total_bytes += sz
+            base_name = os.path.basename(name.replace('\\', '/'))
+            is_compat, compat_note = _check_file_compatibility_pre_download(name, console, pack_title=title)
+            matched.append({
+                'name': name,
+                'display_title': x360._strip_rom_extension(base_name),
+                'size': sz,
+                'size_human': _format_bytes_human(sz),
+                'ext': ext,
+                'compatible': is_compat,
+                'compatibility_note': '' if is_compat else compat_note,
+            })
+        matched.sort(key=lambda x: (not x['compatible'], x['name'].lower()))
+        con_readable = CONSOLE_CONFIG[console].get('readable_extensions', []) if console in CONSOLE_CONFIG else []
+        return {
+            'identifier': identifier,
+            'pack_title': title,
+            'description': desc,
+            'restricted': restricted,
+            'console': console,
+            'console_readable_extensions': con_readable,
+            'total_item_files': len(raw_files),
+            'matched_count': len(matched),
+            'compatible_count': sum(1 for x in matched if x['compatible']),
+            'total_size_human': _format_bytes_human(total_bytes),
+            'files': matched[:limit],
+        }
+
+    def _h_collect_by_budget(args, run_ctx):
+        console = resolve_ai_console_key(args.get('console') or '')
+        if console not in CONSOLE_CONFIG:
+            return {'error': f'Unknown console key "{console}". Valid examples: n64, ps1, gba, snes, nes, xbox360, xbox_og.'}
+        max_gb = float(args.get('max_total_gb') or 10.0)
+        max_gb = max(0.05, min(2000.0, max_gb))
+        budget_bytes = int(max_gb * (1024 ** 3))
+        max_files = min(1000, max(1, safe_int(args.get('max_files', 400), 400)))
+        query = str(args.get('query') or '').strip()
+        raw_kws = args.get('keywords') or []
+        if isinstance(raw_kws, str):
+            raw_kws = [k.strip() for k in re.split(r'[,;]+', raw_kws) if k.strip()]
+        keywords_list = [str(k).strip() for k in raw_kws if str(k).strip()]
+        raw_ex = args.get('exclude_keywords') or []
+        if isinstance(raw_ex, str):
+            raw_ex = [k.strip() for k in re.split(r'[,;]+', raw_ex) if k.strip()]
+        ex_list = [str(k).strip().lower() for k in raw_ex if str(k).strip()]
+        skip_installed = bool(args.get('skip_installed', True))
+        auto_queue = bool(args.get('auto_queue', False))
+        cancel_ev = run_ctx.get('cancel_event')
+
+        installed_norms = set()
+        if skip_installed:
+            snap = _collect_library_snapshot()
+            for it in snap['items']:
+                if it.get('console_key') == console:
+                    t = it.get('title', '')
+                    nk = x360._normalize_title_key(t)
+                    if nk:
+                        installed_norms.add((nk, x360._extract_disc_tag(t)))
+
+        candidate_items = []
+        seen_ids = set()
+        if keywords_list:
+            search_passes = [
+                (query, keywords_list, 'all', 20),
+                ('', [], 'packs', 10),
+            ]
+        elif query:
+            search_passes = [(query, [], 'all', 20)]
+        else:
+            search_passes = [('', [], 'packs', 12), ('', [], 'games', 15)]
+
+        for q_str, kws_pass, stype, lim in search_passes:
+            if cancel_ev and cancel_ev.is_set():
+                raise InterruptedError('Cancelled by user')
+            res, status = run_ia_search(
+                q_str, console=console, search_type=stype, page=1, limit=lim,
+                ia_session=ia_session, keywords=kws_pass, exclude_keywords=ex_list,
+            )
+            if status == 200:
+                for it in res.get('items', []):
+                    title_low = f" {it.get('title', '').lower()} {it.get('description', '').lower()} "
+                    if any(ng in title_low for ng in _NON_GAME_PACK_TERMS):
+                        continue
+                    if it['identifier'] not in seen_ids:
+                        seen_ids.add(it['identifier'])
+                        candidate_items.append(it)
+
+        selected = []
+        selected_norms = set(installed_norms)
+        packs_used = []
+        packs_used_set = set()
+        total_bytes = 0
+        items_inspected = 0
+        skipped_restricted = 0
+        is_guest = not bool(auth_config)
+        kws_low = [k.lower() for k in keywords_list]
+
+        def _file_priority(fn):
+            low = fn.lower()
+            score = 0
+            if kws_low and any(kw in low for kw in kws_low):
+                score += 65
+            if '(usa)' in low or '(u)' in low:
+                score += 50
+            elif '(usa,' in low or '(world)' in low:
+                score += 45
+            elif '(europe)' in low or '(e)' in low:
+                score += 30
+            elif '(en' in low:
+                score += 20
+            elif '(japan)' in low or '(j)' in low:
+                score += 5
+            for bad in ('(beta', '(proto', '(demo', '(sample', '(kiosk', '(pirate', '(unl)', '[b', '[h', '[t', 'bios', 'program', 'test'):
+                if bad in low:
+                    score -= 60
+            return -score
+
+        for item_doc in candidate_items:
+            if cancel_ev and cancel_ev.is_set():
+                raise InterruptedError('Cancelled by user')
+            if total_bytes >= budget_bytes or len(selected) >= max_files or items_inspected >= 14:
+                break
+
+            ident = item_doc['identifier']
+            if run_ctx.get('emit'):
+                run_ctx['emit']('tool', f"Scanning IA archive: {item_doc['title'][:60]}...")
+            try:
+                ia_item = ia_session.get_item(ident)
+                if not getattr(ia_item, 'exists', True):
+                    continue
+                meta = getattr(ia_item, 'metadata', {}) or {}
+                raw_files = ia_item.files if isinstance(ia_item.files, list) else []
+                restricted = bool(meta.get('access-restricted-item')) or any(
+                    str(f.get('private', '')).lower() == 'true' for f in raw_files
+                )
+                if restricted and is_guest:
+                    skipped_restricted += 1
+                    continue
+                items_inspected += 1
+
+                playable = []
+                for f in raw_files:
+                    name = f.get('name', '')
+                    if not name or f.get('source') == 'metadata' or any(name.lower().endswith(s) for s in METADATA_SUFFIXES):
+                        continue
+                    _, mcons = match_file_extension(name, console=console)
+                    if not mcons:
+                        continue
+                    is_ok, _ = _check_file_compatibility_pre_download(name, console, pack_title=item_doc['title'])
+                    if not is_ok:
+                        continue
+                    name_low = name.lower()
+                    if ex_list and any(ex in name_low for ex in ex_list):
+                        continue
+                    sz = safe_int(f.get('size', 0))
+                    if sz <= 0:
+                        continue
+                    playable.append((name, sz))
+
+                playable.sort(key=lambda pair: (_file_priority(pair[0]), pair[0].lower()))
+
+                for fname, sz in playable:
+                    if total_bytes >= budget_bytes or len(selected) >= max_files:
+                        break
+                    if total_bytes > 0 and (total_bytes + sz) > int(budget_bytes * 1.05):
+                        continue
+                    base_fn = os.path.basename(fname.replace('\\', '/'))
+                    nk = x360._normalize_title_key(base_fn)
+                    disc_t = x360._extract_disc_tag(base_fn)
+                    dedup_key = (nk, disc_t) if nk else (base_fn.lower(), '')
+                    if dedup_key in selected_norms:
+                        continue
+                    selected_norms.add(dedup_key)
+                    if ident not in packs_used_set:
+                        packs_used_set.add(ident)
+                        packs_used.append({'identifier': ident, 'title': item_doc['title']})
+                    selected.append({
+                        'identifier': ident,
+                        'filename': fname,
+                        'item_title': item_doc['title'],
+                        'console': console,
+                        'search_console': console,
+                        'target_mode': console,
+                        'size': sz,
+                    })
+                    total_bytes += sz
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                logger.debug(f'AI collector skipped {ident}: {exc}')
+                continue
+
+        plan_id = f'plan_{uuid.uuid4().hex[:8]}'
+        plan_obj = {
+            'console': console,
+            'items': selected,
+            'total_bytes': total_bytes,
+        }
+        with ai_plans_lock:
+            if len(ai_plans) >= 30:
+                oldest = next(iter(ai_plans))
+                ai_plans.pop(oldest, None)
+            ai_plans[plan_id] = plan_obj
+        run_ctx['plans'][plan_id] = plan_obj
+
+        resp_obj = {
+            'plan_id': plan_id,
+            'console': console,
+            'console_name': CONSOLE_CONFIG[console]['name'],
+            'requested_gb': round(max_gb, 2),
+            'selected_count': len(selected),
+            'total_bytes': total_bytes,
+            'total_gb': round(total_bytes / (1024 ** 3), 2),
+            'total_size_human': _format_bytes_human(total_bytes),
+            'archives_scanned': items_inspected,
+            'packs_used': packs_used[:12],
+            'skipped_restricted_guest': skipped_restricted,
+            'sample_files': [
+                {'title': x360._strip_rom_extension(os.path.basename(x['filename'])), 'pack_title': x['item_title']}
+                for x in selected[:25]
+            ],
+        }
+
+        if auto_queue and selected:
+            dl_payload = [{k: v for k, v in it.items() if k != 'size'} for it in selected]
+            task_id = _start_download_task(dl_payload, auth_config=auth_config, auto_sort_all=False)
+            run_ctx['download_task_ids'].append(task_id)
+            resp_obj['task_id'] = task_id
+            resp_obj['queued'] = True
+        else:
+            resp_obj['queued'] = False
+
+        return resp_obj
+
+    def _h_queue_downloads(args, run_ctx):
+        plan_id = str(args.get('plan_id') or '').strip()
+        raw_tm = str(args.get('target_mode') or 'auto').strip().lower()
+        target_mode = raw_tm if raw_tm in ('auto', 'downloads') else resolve_ai_console_key(raw_tm)
+        dl_list = []
+
+        plan = run_ctx['plans'].get(plan_id)
+        if not plan and plan_id:
+            with ai_plans_lock:
+                plan = ai_plans.get(plan_id)
+        if plan:
+            eff_mode = target_mode if target_mode in CONSOLE_CONFIG or target_mode in ('auto', 'downloads') else plan['console']
+            for it in plan['items']:
+                dl_list.append({
+                    'identifier': it['identifier'],
+                    'filename': it['filename'],
+                    'item_title': it.get('item_title', ''),
+                    'console': eff_mode if eff_mode in CONSOLE_CONFIG else it.get('console', 'auto'),
+                    'search_console': 'all' if eff_mode in ('auto', 'downloads') else eff_mode,
+                    'target_mode': eff_mode,
+                })
+        rejected = []
+        if not plan:
+            raw_items = args.get('items') or []
+            if not isinstance(raw_items, list) or not raw_items:
+                return {'error': 'Provide either a valid plan_id or a non-empty items list.'}
+            check_con = target_mode if target_mode in CONSOLE_CONFIG else 'all'
+            for it in raw_items:
+                if not isinstance(it, dict) or not it.get('identifier') or not it.get('filename'):
+                    continue
+                fn_str = str(it['filename']).strip()
+                it_title = str(it.get('item_title') or '').strip()
+                is_ok, bad_reason = _check_file_compatibility_pre_download(fn_str, check_con, pack_title=it_title)
+                if not is_ok:
+                    rejected.append({'filename': fn_str, 'reason': bad_reason})
+                    continue
+                dl_list.append({
+                    'identifier': str(it['identifier']).strip(),
+                    'filename': fn_str,
+                    'item_title': it_title,
+                    'console': target_mode if target_mode in CONSOLE_CONFIG else 'auto',
+                    'search_console': 'all' if target_mode in ('auto', 'downloads') else target_mode,
+                    'target_mode': target_mode,
+                })
+
+        if not dl_list:
+            if rejected:
+                return {
+                    'error': 'All requested files failed pre-download type/console compatibility checks and were blocked.',
+                    'rejected': rejected[:20],
+                }
+            return {'error': 'No valid files to queue.'}
+
+        task_id = _start_download_task(
+            dl_list,
+            auth_config=auth_config,
+            auto_sort_all=(target_mode == 'auto'),
+        )
+        run_ctx['download_task_ids'].append(task_id)
+        out = {'queued': True, 'task_id': task_id, 'count': len(dl_list), 'target_mode': target_mode}
+        if rejected:
+            out['rejected_count'] = len(rejected)
+            out['rejected'] = rejected[:20]
+        return out
+
+    def _h_inspect_unsorted(_args, _ctx):
+        snap = _list_unsorted_folder_entries()
+        compact_folders = {}
+        for k, v in snap['folders'].items():
+            compact_folders[k] = {
+                'label': v['label'],
+                'path': v['path'],
+                'count': v['count'],
+                'size_human': v['size_human'],
+                'sample_files': [
+                    {'name': e['name'], 'title': x360._strip_rom_extension(e['name']), 'size': e['size_human'], 'kind': e['kind']}
+                    for e in v['entries'][:30]
+                ],
+            }
+        return {
+            'total_files': snap['total_files'],
+            'total_size_human': snap['total_size_human'],
+            'folders': compact_folders,
+        }
+
+    def _h_sort_unsorted(args, run_ctx):
+        res = _sort_unsorted_folders_core(
+            folders=args.get('folders'),
+            dry_run=bool(args.get('dry_run', False)),
+            use_ai_tiebreaker=bool(args.get('use_ai_tiebreaker', True)),
+            filename_filter=str(args.get('filename_filter') or ''),
+            cancel_event=run_ctx.get('cancel_event'),
+            progress_cb=lambda msg: run_ctx['emit']('tool', msg) if run_ctx.get('emit') else None,
+        )
+        if not res['dry_run'] and res['sorted_count'] > 0:
+            run_ctx['sorted_count'] += res['sorted_count']
+            run_ctx['library_changed'] = True
+        return res
+
+    def _h_audit_folder(args, _ctx):
+        return _audit_console_folders_core(console=args.get('console') or 'all')
+
+    def _h_cleanup_folder(args, run_ctx):
+        res = _cleanup_console_folders_core(
+            console=args.get('console') or 'all',
+            remove_duplicates=bool(args.get('remove_duplicates', True)),
+            remove_wrong_files=bool(args.get('remove_wrong_files', True)),
+            relocate_misplaced=bool(args.get('relocate_misplaced', True)),
+            flatten_subfolders=bool(args.get('flatten_subfolders', True)),
+            dry_run=bool(args.get('dry_run', False)),
+            cancel_event=run_ctx.get('cancel_event'),
+            progress_cb=lambda msg: run_ctx['emit']('tool', msg) if run_ctx.get('emit') else None,
+        )
+        if not res.get('dry_run') and (
+            res.get('duplicates_removed', 0) > 0
+            or res.get('wrong_removed', 0) > 0
+            or res.get('relocated', 0) > 0
+            or res.get('subfolders_flattened', 0) > 0
+            or res.get('extracted_in_place', 0) > 0
+        ):
+            run_ctx['library_changed'] = True
+        return res
+
+    def _h_delete_unsorted(args, run_ctx):
+        res = _delete_unsorted_files_core(
+            filenames=args.get('filenames') or [],
+            folders=args.get('folders'),
+        )
+        if res.get('deleted_count', 0) > 0:
+            run_ctx['library_changed'] = True
+        return res
+
+    def _h_queue_status(_args, _ctx):
+        snap = get_queue_snapshot()
+        return {
+            'paused': snap['paused'],
+            'counts': snap['counts'],
+            'items': [
+                {
+                    'id': it['id'],
+                    'file': it['display_name'],
+                    'console': it['console_name'],
+                    'status': it['status'],
+                    'stage': it['stage'],
+                    'error': it['error'],
+                    'warnings': it['warnings'],
+                }
+                for it in snap['items'][:40]
+            ],
+        }
+
+    return {
+        'list_supported_consoles': _h_list_consoles,
+        'get_library_summary': _h_library_summary,
+        'search_archive': _h_search_archive,
+        'inspect_archive_files': _h_inspect_files,
+        'collect_games_by_budget': _h_collect_by_budget,
+        'queue_downloads': _h_queue_downloads,
+        'inspect_unsorted_folders': _h_inspect_unsorted,
+        'sort_unsorted_folders': _h_sort_unsorted,
+        'audit_console_folder': _h_audit_folder,
+        'cleanup_console_folder': _h_cleanup_folder,
+        'delete_unsorted_files': _h_delete_unsorted,
+        'get_queue_status': _h_queue_status,
+    }
+
+
+@app.route('/api/ai/settings', methods=['GET'])
+def api_get_ai_settings():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    return jsonify({'ai': get_ai_settings()})
+
+
+@app.route('/api/ai/settings', methods=['POST'])
+def api_save_ai_settings():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    updated = update_ai_settings(data)
+    return jsonify({'success': True, 'ai': updated})
+
+
+@app.route('/api/ai/models', methods=['POST'])
+def api_list_ai_models():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    current = get_ai_settings()
+    base_url = str(data.get('base_url') or current['base_url']).strip()
+    api_key = str(data.get('api_key') if 'api_key' in data else current['api_key']).strip()
+    try:
+        res = ai_mod.list_available_models(base_url, api_key=api_key, timeout=15)
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({'connected': False, 'error': str(e), 'models': []}), 400
+
+
+@app.route('/api/ai/run', methods=['POST'])
+def api_ai_run():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    ai_cfg = get_ai_settings()
+    if not ai_cfg.get('enabled'):
+        return jsonify({'error': 'AI Assistant is turned off. Enable it under Profile → AI Settings.'}), 400
+    if not ai_cfg.get('model'):
+        return jsonify({'error': 'Select an AI model under Profile → AI Settings first.'}), 400
+
+    data = request.get_json(silent=True) or {}
+    prompt = str(data.get('prompt') or '').strip()
+    history = data.get('history') if isinstance(data.get('history'), list) else []
+    if not prompt:
+        return jsonify({'error': 'Enter a prompt for the AI Assistant.'}), 400
+
+    auth_config = session.get('ia_auth_config')
+    run_id = uuid.uuid4().hex[:12]
+    run_obj = {
+        'id': run_id,
+        'status': 'running',
+        'stage': 'Connecting to AI model...',
+        'prompt': prompt,
+        'reply': '',
+        'steps': [],
+        'download_task_ids': [],
+        'sorted_count': 0,
+        'library_changed': False,
+        'error': '',
+        'started_at': datetime.now().isoformat(),
+    }
+    ev = threading.Event()
+    with ai_runs_lock:
+        _prune_job_store(ai_runs, ai_cancel_events)
+        ai_runs[run_id] = run_obj
+        ai_cancel_events[run_id] = ev
+
+    def _worker():
+        def _on_event(kind, message, detail=None):
+            with ai_runs_lock:
+                run_obj['stage'] = message
+                if kind == 'tool_done' and isinstance(detail, dict):
+                    run_obj['steps'].append(detail)
+
+        try:
+            handlers = _build_ai_tool_handlers(auth_config)
+            with ai_plans_lock:
+                plans_ref = dict(ai_plans)
+            result = ai_mod.run_ai_agent(
+                user_prompt=prompt,
+                ai_settings=ai_cfg,
+                tool_handlers=handlers,
+                history_messages=history,
+                shared_plans=plans_ref,
+                on_event=_on_event,
+                cancel_event=ev,
+            )
+            with ai_runs_lock:
+                run_obj['status'] = 'completed'
+                run_obj['stage'] = 'Completed'
+                run_obj['reply'] = result['reply']
+                run_obj['steps'] = result['steps']
+                run_obj['download_task_ids'] = result['download_task_ids']
+                run_obj['sorted_count'] = result['sorted_count']
+                run_obj['library_changed'] = result['library_changed']
+        except InterruptedError:
+            with ai_runs_lock:
+                run_obj['status'] = 'cancelled'
+                run_obj['stage'] = 'Cancelled'
+                run_obj['reply'] = 'AI request cancelled.'
+        except Exception as exc:
+            logger.exception('AI agent run failed')
+            with ai_runs_lock:
+                run_obj['status'] = 'error'
+                run_obj['stage'] = 'Error'
+                run_obj['error'] = str(exc)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return jsonify({'run_id': run_id, 'status': 'started'})
+
+
+@app.route('/api/ai/status/<run_id>', methods=['GET'])
+def api_ai_status(run_id):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with ai_runs_lock:
+        run_obj = ai_runs.get(run_id)
+        if not run_obj:
+            return jsonify({'error': 'AI run not found'}), 404
+        return jsonify({
+            **run_obj,
+            'steps': list(run_obj['steps']),
+            'download_task_ids': list(run_obj['download_task_ids']),
+        })
+
+
+@app.route('/api/ai/cancel/<run_id>', methods=['POST'])
+def api_ai_cancel(run_id):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with ai_runs_lock:
+        ev = ai_cancel_events.get(run_id)
+        run_obj = ai_runs.get(run_id)
+        if not ev or not run_obj:
+            return jsonify({'error': 'AI run not found'}), 404
+        if run_obj['status'] == 'running':
+            ev.set()
+            run_obj['status'] = 'cancelling'
+    return jsonify({'success': True})
+
+
+@app.route('/api/unsorted/inspect', methods=['GET'])
+def api_unsorted_inspect():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    return jsonify(_list_unsorted_folder_entries())
+
+
+@app.route('/api/unsorted/sort', methods=['POST'])
+def api_unsorted_sort():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    try:
+        res = _sort_unsorted_folders_core(
+            folders=data.get('folders'),
+            dry_run=bool(data.get('dry_run', False)),
+            use_ai_tiebreaker=bool(data.get('use_ai_tiebreaker', True)),
+            filename_filter=str(data.get('filename_filter') or ''),
+        )
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+
+@app.route('/api/library/audit', methods=['POST'])
+def api_library_audit():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    return jsonify(_audit_console_folders_core(console=data.get('console') or 'all'))
+
+
+@app.route('/api/library/cleanup', methods=['POST'])
+def api_library_cleanup():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    try:
+        res = _cleanup_console_folders_core(
+            console=data.get('console') or 'all',
+            remove_duplicates=bool(data.get('remove_duplicates', True)),
+            remove_wrong_files=bool(data.get('remove_wrong_files', True)),
+            relocate_misplaced=bool(data.get('relocate_misplaced', True)),
+            flatten_subfolders=bool(data.get('flatten_subfolders', True)),
+            dry_run=bool(data.get('dry_run', False)),
+        )
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+
+# ============ Unified Native OS Picker Helper ============
+
+def _run_macos_picker(mode, initial_dir, prefer_volumes=False):
+    if prefer_volumes and (not initial_dir or not os.path.isdir(initial_dir)) and os.path.isdir('/Volumes'):
+        initial_dir = '/Volumes'
+    elif not initial_dir or not os.path.isdir(initial_dir):
+        initial_dir = BASE_DOWNLOAD_DIR
+
+    if mode == 'directory':
+        script = (
+            'on run argv\n'
+            '  set initDir to POSIX file (item 1 of argv)\n'
+            '  activate\n'
+            '  set p to choose folder with prompt "Select Folder or Drive" default location initDir\n'
+            '  return POSIX path of p\n'
+            'end run'
+        )
+    elif mode == 'zip':
+        script = (
+            'on run argv\n'
+            '  set initDir to POSIX file (item 1 of argv)\n'
+            '  activate\n'
+            '  set p to choose file with prompt "Select Archive (.zip)" of type {"zip", "public.zip-archive", "com.pkware.zip-archive"} default location initDir\n'
+            '  return POSIX path of p\n'
+            'end run'
+        )
+    else:
+        script = (
+            'on run argv\n'
+            '  set initDir to POSIX file (item 1 of argv)\n'
+            '  activate\n'
+            '  set ps to choose file with prompt "Select Xbox 360 / OG ISOs, Archives, XBLA, DLC, or TUs" default location initDir with multiple selections allowed\n'
+            '  set outText to ""\n'
+            '  repeat with f in ps\n'
+            '    set outText to outText & (POSIX path of f) & linefeed\n'
+            '  end repeat\n'
+            '  return outText\n'
+            'end run'
+        )
+
+    try:
+        proc = subprocess.run(
+            ['/usr/bin/osascript', '-e', script, initial_dir],
+            capture_output=True, text=True, timeout=180
+        )
+        if proc.returncode != 0:
+            err_low = (proc.stderr or '').lower()
+            if '-128' in err_low or 'user canceled' in err_low:
+                return True, [], ''
+            raise RuntimeError(proc.stderr.strip() or 'AppleScript picker error')
+        lines = []
+        for ln in proc.stdout.splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            lines.append(os.path.abspath(s.rstrip('/')) if s != '/' else '/')
+        return True, lines, ''
+    except subprocess.TimeoutExpired:
+        return True, [], ''
+    except Exception as e:
+        logger.warning(f"macOS native picker unavailable: {e}")
+        return False, [], 'Native dialog unavailable. Paste the full path manually.'
+
+
+def _run_tk_picker(mode, initial_dir):
+    if IS_FROZEN:
+        return False, [], 'Native dialog unavailable. Paste the full path manually.'
+    if not initial_dir or not os.path.isdir(initial_dir):
+        initial_dir = BASE_DOWNLOAD_DIR
+
+    scripts = {
+        'directory': (
+            "import sys, json, tkinter as tk\n"
+            "from tkinter import filedialog\n"
+            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True)\n"
+            "p = filedialog.askdirectory(title='Select Folder or Drive', initialdir=sys.argv[1])\n"
+            "r.destroy(); print(json.dumps([p] if p else []))\n"
+        ),
+        'zip': (
+            "import sys, json, tkinter as tk\n"
+            "from tkinter import filedialog\n"
+            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True)\n"
+            "p = filedialog.askopenfilename(title='Select Archive (.zip)', initialdir=sys.argv[1], "
+            "filetypes=[('Zip Archives', '*.zip'), ('All Files', '*.*')])\n"
+            "r.destroy(); print(json.dumps([p] if p else []))\n"
+        ),
+        'files': (
+            "import sys, json, tkinter as tk\n"
+            "from tkinter import filedialog\n"
+            "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True)\n"
+            "ps = filedialog.askopenfilenames(title='Select Xbox 360 / OG ISOs, Archives, XBLA, DLC, or TUs', initialdir=sys.argv[1], "
+            "filetypes=[('Xbox / Archives', '*.iso *.xiso *.gz *.zip *.7z *.rar'), ('All Files (STFS/DLC/XBLA)', '*.*')])\n"
+            "r.destroy(); print(json.dumps(list(ps)))\n"
+        ),
+    }
+
+    script = scripts.get(mode, scripts['files'])
+    try:
+        proc = subprocess.run([sys.executable, '-c', script, initial_dir], capture_output=True, text=True, timeout=120)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or 'Dialog error')
+        return True, json.loads(proc.stdout.strip() or '[]'), ''
+    except subprocess.TimeoutExpired:
+        return True, [], ''
+    except Exception as e:
+        logger.warning(f"Native picker unavailable: {e}")
+        return False, [], 'Native dialog unavailable. Paste the full path manually.'
+
+
+def _run_native_picker(mode, initial_dir, prefer_volumes=False):
+    if sys.platform == 'darwin':
+        ok, paths, err = _run_macos_picker(mode, initial_dir, prefer_volumes=prefer_volumes)
+        if ok or IS_FROZEN:
+            return ok, paths, err
+    return _run_tk_picker(mode, initial_dir)
+
+
+@app.route('/api/browse-folder', methods=['POST'])
+def browse_folder_api():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    init_dir = clean_user_path(data.get('initial_dir', ''))
+    prefer_volumes = bool(data.get('prefer_volumes', False))
+    ok, paths, err = _run_native_picker('directory', init_dir, prefer_volumes=prefer_volumes)
+    return jsonify({'supported': ok, 'folder': paths[0] if paths else '', 'error': err})
+
+
+@app.route('/api/browse-files', methods=['POST'])
+def browse_files_api():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    mode = 'directory' if data.get('mode') == 'folder' else data.get('mode', 'files')
+    init_dir = clean_user_path(data.get('initial_dir', ''))
+    prefer_volumes = bool(data.get('prefer_volumes', False))
+    ok, paths, err = _run_native_picker(mode, init_dir, prefer_volumes=prefer_volumes)
+    return jsonify({'supported': ok, 'paths': paths, 'error': err})
+
+
+def _start_parent_watchdog():
+    """Exit cleanly if the native macOS Cocoa launcher terminates while the Flask backend is running."""
+    ppid = safe_int(os.environ.get('C360_PARENT_PID', 0), 0)
+    if ppid <= 1:
+        return
+
+    def _watch():
+        while True:
+            time.sleep(2.0)
+            alive = True
+            try:
+                if os.getppid() == 1:
+                    alive = False
+                else:
+                    os.kill(ppid, 0)
+            except OSError:
+                alive = False
+            if not alive:
+                with queue_lock:
+                    if _active_item_cancel_event:
+                        _active_item_cancel_event.set()
+                with deploy_jobs_lock:
+                    for ev in deploy_cancel_events.values():
+                        ev.set()
+                with ai_runs_lock:
+                    for ev in ai_cancel_events.values():
+                        ev.set()
+                os._exit(0)
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
+def _pick_listen_port():
+    """Select the configured port or scan 5000..5050 for an available loopback port."""
+    env_port = os.environ.get('C360_PORT') or os.environ.get('PORT')
+    if env_port:
+        return safe_int(env_port, 5000)
+    for candidate in range(5000, 5051):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(('127.0.0.1', candidate))
+            return candidate
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    return 5000
+
+
+if __name__ == '__main__':
+    _start_parent_watchdog()
+    debug_mode = False if IS_FROZEN else (os.environ.get('FLASK_DEBUG', '').lower() in ('1', 'true', 'yes'))
+    port = _pick_listen_port()
+    print("=" * 60)
+    print("  360Central - Unified Xbox 360, Xbox OG & Salvia Hub")
+    print("=" * 60)
+    print(f"  Data directory    : {DATA_DIR}")
+    print(f"  Base directory    : {BASE_DOWNLOAD_DIR}")
+    print(f"  Supported systems : {len(CONSOLE_CONFIG)}")
+    print(f"  iso2god CLI found : {bool(x360.find_iso2god_cli())}")
+    print("=" * 60)
+    print(f"\n  Starting server on http://127.0.0.1:{port}")
+    print("  Press Ctrl+C to stop\n")
+    print("=" * 60)
+
+    app.run(debug=debug_mode, host='127.0.0.1', port=port, threaded=True, use_reloader=False if IS_MACOS_APP else debug_mode)

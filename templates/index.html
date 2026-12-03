@@ -1,0 +1,911 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>360Central</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <!-- Header -->
+    <header class="header">
+        <div class="header-content">
+            <div class="header-left">
+                <!-- App Brand & Workspace Switcher Dropdown -->
+                <div class="app-nav-menu" id="appNavMenu">
+                    <button type="button" class="app-nav-trigger" id="appNavTrigger"
+                            aria-haspopup="true" aria-expanded="false" title="Switch workspace (Discover, Queue, Library, Import, Drive Builder)">
+                        <span class="brand-logo-wrap">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <circle cx="12" cy="12" r="10"/>
+                                <path d="M7 7l10 10M17 7L7 17"/>
+                            </svg>
+                            <span class="brand-title">360Central</span>
+                        </span>
+                        <span class="brand-sep" aria-hidden="true">/</span>
+                        <span class="active-view-label" id="activeViewLabel">Discover</span>
+                        <svg class="brand-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <polyline points="6 9 12 15 18 9"/>
+                        </svg>
+                    </button>
+
+                    <nav class="app-nav-dropdown" aria-label="Main Workspaces" role="menu">
+                        <button type="button" class="app-nav-item nav-tab active" data-view="discover" role="menuitem">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                            </svg>
+                            <span class="app-nav-item-text">
+                                <strong>Discover</strong>
+                                <small>Search Internet Archive &amp; Ask AI</small>
+                            </span>
+                        </button>
+
+                        <button type="button" class="app-nav-item nav-tab" data-view="queue" role="menuitem">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                                <polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+                            </svg>
+                            <span class="app-nav-item-text">
+                                <strong>Queue</strong>
+                                <small>Active downloads, pause &amp; resume</small>
+                            </span>
+                            <span class="menu-badge" id="queueCountBadge" style="display: none;">0</span>
+                        </button>
+
+                        <button type="button" class="app-nav-item nav-tab" data-view="library" role="menuitem">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
+                                <rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>
+                            </svg>
+                            <span class="app-nav-item-text">
+                                <strong>Library</strong>
+                                <small>Installed Xbox &amp; Salvia games</small>
+                            </span>
+                            <span class="menu-badge" id="libraryCountBadge" style="display: none;">0</span>
+                        </button>
+
+                        <button type="button" class="app-nav-item nav-tab" data-view="import" role="menuitem">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                                <polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
+                            </svg>
+                            <span class="app-nav-item-text">
+                                <strong>Import</strong>
+                                <small>Convert &amp; install local ISOs/STFS</small>
+                            </span>
+                            <span class="menu-badge" id="importQueueBadge" style="display: none;">0</span>
+                        </button>
+
+                        <button type="button" class="app-nav-item nav-tab" data-view="builder" role="menuitem">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <rect x="2" y="6" width="20" height="12" rx="2"/><line x1="6" y1="12" x2="6.01" y2="12"/><line x1="10" y1="12" x2="10.01" y2="12"/>
+                            </svg>
+                            <span class="app-nav-item-text">
+                                <strong>Drive Builder</strong>
+                                <small>FAT32, BadBuilder, Aurora &amp; Salvia</small>
+                            </span>
+                        </button>
+                    </nav>
+                </div>
+            </div>
+
+            <div class="header-actions">
+                <button type="button" class="queue-header-chip" id="headerQueueChip" style="display: none;" title="Open Download Queue">Queue: 0</button>
+                <button type="button" class="target-chip" id="headerTargetChip" title="Active storage target — click to configure Paths &amp; Target">Local</button>
+
+                <div class="profile-menu" id="profileMenu">
+                    <button type="button" class="profile-trigger" id="profileTrigger"
+                            aria-haspopup="true" aria-expanded="false" title="Profile, History &amp; Paths">
+                        <span class="profile-avatar" aria-hidden="true">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
+                                <circle cx="12" cy="7" r="4"/>
+                            </svg>
+                        </span>
+                        <span class="profile-name">{{ username }}</span>
+                        {% if is_guest %}<span class="badge badge-guest">Guest</span>{% endif %}
+                        <svg class="profile-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <polyline points="6 9 12 15 18 9"/>
+                        </svg>
+                    </button>
+
+                    <div class="profile-dropdown" role="menu">
+                        <div class="profile-dropdown-header">
+                            <div class="profile-dropdown-name">{{ username }}</div>
+                            <div class="profile-dropdown-role">
+                                {% if is_guest %}Guest Session{% else %}Internet Archive Account{% endif %}
+                            </div>
+                        </div>
+
+                        <div class="profile-dropdown-divider"></div>
+
+                        <button type="button" class="profile-dropdown-item" id="openHistoryBtn" role="menuitem">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <circle cx="12" cy="12" r="10"/>
+                                <polyline points="12 6 12 12 16 14"/>
+                            </svg>
+                            <span>Download History</span>
+                            <span class="menu-badge" id="historyCountBadge" style="display: none;">0</span>
+                        </button>
+
+                        <button type="button" class="profile-dropdown-item" id="openPathsBtn" role="menuitem">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+                            </svg>
+                            <span>Paths &amp; Target</span>
+                        </button>
+
+                        <button type="button" class="profile-dropdown-item" id="openAiSettingsBtn" role="menuitem">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M12 2a4 4 0 0 1 4 4v1h1a3 3 0 0 1 3 3v2a3 3 0 0 1-3 3h-1v1a4 4 0 0 1-8 0v-1H7a3 3 0 0 1-3-3v-2a3 3 0 0 1 3-3h1V6a4 4 0 0 1 4-4z"/>
+                                <circle cx="9.5" cy="11" r="1"/>
+                                <circle cx="14.5" cy="11" r="1"/>
+                            </svg>
+                            <span>AI Settings</span>
+                            <span class="menu-badge ai-menu-pill" id="aiMenuStatusPill">OFF</span>
+                        </button>
+
+                        <div class="profile-dropdown-divider"></div>
+
+                        <a href="/logout" class="profile-dropdown-item profile-dropdown-danger" role="menuitem">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+                                <polyline points="16 17 21 12 16 7"/>
+                                <line x1="21" y1="12" x2="9" y2="12"/>
+                            </svg>
+                            <span>{% if is_guest %}Sign In{% else %}Logout{% endif %}</span>
+                        </a>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <main class="main">
+        <!-- ==================== TAB 1: DISCOVER ==================== -->
+        <section id="viewDiscover" class="view-section">
+            <div class="panel discover-card">
+                <!-- Unified Top Bar: Segmented Mode Control (left) + Subtle Destination / AI Meta (right) -->
+                <div class="discover-top-bar">
+                    <div class="segmented-tabs search-mode-tabs" role="tablist">
+                        <button type="button" class="mode-btn active" data-mode="all">All</button>
+                        <button type="button" class="mode-btn" data-mode="games">Games</button>
+                        <button type="button" class="mode-btn" data-mode="packs">Packs</button>
+                        <button type="button" class="mode-btn ai-mode-btn" id="aiModeTab" data-mode="ai" style="display: none;">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                                <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                            </svg>
+                            <span>Ask AI</span>
+                        </button>
+                    </div>
+
+                    <!-- Standard Search Meta -->
+                    <div class="discover-sort-controls" id="discoverSearchMeta">
+                        <label class="switch-label" id="autoSortToggleWrap"
+                               title="Auto-sort single-console files to their console folder and send unspecified files to Downloads">
+                            <input type="checkbox" id="discoverAutoSortToggle" checked>
+                            <span class="switch-slider"></span>
+                            <span>Auto-sort</span>
+                        </label>
+                        <div class="active-dest-pill">
+                            <span>Save to</span>
+                            <strong id="activeDestText">Auto</strong>
+                            <button type="button" class="link-btn" id="quickPathsBtn">Edit</button>
+                        </div>
+                    </div>
+
+                    <!-- Subtle AI Meta (shown only when Ask AI mode is selected) -->
+                    <div class="discover-ai-meta" id="discoverAiMeta" style="display: none;">
+                        <button type="button" class="ghost-meta-btn" id="aiQuickSettingsBtn" title="Configure AI model &amp; server">
+                            <span class="ai-status-dot"></span>
+                            <span id="aiActiveModelBadge">No Model</span>
+                        </button>
+                        <button type="button" class="link-btn" id="aiClearChatBtn" style="display: none;">Clear</button>
+                    </div>
+                </div>
+
+                <!-- Standard Internet Archive Search Bar -->
+                <div id="standardSearchBlock">
+                    <div class="search-box">
+                        <input type="text" id="searchInput" class="search-input"
+                               placeholder="Search Internet Archive (e.g. 'halo 3', 'super mario', 'redump')...">
+                        <select id="consoleFilter" class="console-filter">
+                            <option value="all">All Consoles</option>
+                            {% for key, config in consoles.items() %}
+                            <option value="{{ key }}">{{ config.name }}</option>
+                            {% endfor %}
+                        </select>
+                        <button type="button" id="searchBtn" class="btn btn-primary">Search</button>
+                    </div>
+
+                    <div class="quick-chips-row">
+                        <span class="quick-chips-label">Quick:</span>
+                        <button type="button" class="chip-link hint-btn" data-console="xbox360">Xbox 360</button>
+                        <button type="button" class="chip-link hint-btn" data-console="xbox_og">Xbox OG</button>
+                        <button type="button" class="chip-link hint-btn" data-console="ps1">PS1</button>
+                        <button type="button" class="chip-link hint-btn" data-console="snes">SNES</button>
+                        <button type="button" class="chip-link hint-btn" data-console="n64">N64</button>
+                        <button type="button" class="chip-link hint-btn" data-console="gba">GBA</button>
+                        <button type="button" class="chip-link hint-btn" data-console="nes">NES</button>
+                    </div>
+                </div>
+
+                <!-- Integrated Ask AI Bar (only visible when user selects the Ask AI tab) -->
+                <div id="aiSearchBlock" style="display: none;">
+                    <div class="search-box">
+                        <input type="text" id="aiPromptInput" class="search-input"
+                               placeholder="Ask AI to search, budget-download, or sort (e.g. 'find 100GB of popular n64 games and add them to my library')...">
+                        <button type="button" id="aiRunBtn" class="btn btn-primary">Ask</button>
+                        <button type="button" id="aiCancelBtn" class="btn btn-danger" style="display: none;">Stop</button>
+                    </div>
+
+                    <div class="quick-chips-row" id="aiQuickChips">
+                        <span class="quick-chips-label">Try:</span>
+                        <button type="button" class="chip-link ai-chip-btn" data-ai-prompt="Find 100GB of popular N64 games and add them to my library">100GB popular N64</button>
+                        <button type="button" class="chip-link ai-chip-btn" data-ai-prompt="Sort my Downloads and LargeFiles (too large) folders into my library">Sort Downloads &amp; LargeFiles</button>
+                        <button type="button" class="chip-link ai-chip-btn" data-ai-prompt="Check my console folders for duplicates, wrong files, or stray subfolders and clean them up">Clean Duplicates &amp; Wrong Files</button>
+                        <button type="button" class="chip-link ai-chip-btn" data-ai-prompt="Find popular GBA games under 2GB and add them to my library">Popular GBA (&lt;2GB)</button>
+                    </div>
+
+                    <div id="aiResponseBox" class="ai-response-box" style="display: none;">
+                        <div id="aiStageBar" class="ai-stage-bar" style="display: none;"></div>
+                        <details id="aiStepsDetails" class="ai-steps-details" style="display: none;">
+                            <summary id="aiStepsSummary">Activity</summary>
+                            <div id="aiStepsList" class="ai-steps-list"></div>
+                        </details>
+                        <div id="aiReplyContent" class="ai-reply-content"></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Live Download & Auto-Convert Progress -->
+            <div class="panel" id="downloadSection" style="display: none;">
+                <div class="panel-header-row">
+                    <h3>Download &amp; Processing</h3>
+                    <div class="btn-row">
+                        <button type="button" class="btn btn-sm btn-outline" id="discoverPauseQueueBtn" style="display: none;">Pause</button>
+                        <button type="button" class="btn btn-sm btn-outline" id="openQueueFromDiscoverBtn">Open Queue</button>
+                        <button type="button" class="btn btn-sm btn-danger" id="cancelDownloadBtn" style="display: none;">Cancel</button>
+                        <button type="button" class="btn btn-sm btn-outline" id="closeDownloadBtn">Dismiss</button>
+                    </div>
+                </div>
+                <div class="progress-bar-container">
+                    <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+                    <span class="progress-text" id="progressText">0 / 0</span>
+                </div>
+                <div class="download-status" id="downloadStatus">Starting...</div>
+                <div class="download-current-file" id="downloadCurrentFile"></div>
+                <div class="download-errors" id="downloadErrors" style="display: none;">
+                    <h4>Errors</h4>
+                    <ul id="errorList"></ul>
+                </div>
+            </div>
+
+            <!-- Search Results -->
+            <div id="resultsSection" style="display: none;">
+                <div class="results-header">
+                    <div class="results-info">
+                        <span id="resultsCount">0 results</span>
+                        <span id="resultsQuery"></span>
+                    </div>
+                    <div class="btn-row">
+                        <button type="button" id="selectAllBtn" class="btn btn-sm btn-outline">Select Loaded</button>
+                        <button type="button" id="deselectAllBtn" class="btn btn-sm btn-outline">Clear</button>
+                    </div>
+                </div>
+                <div id="resultsContainer" class="results-container"></div>
+                <div class="pagination" id="pagination"></div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 2: DOWNLOAD QUEUE ==================== -->
+        <section id="viewQueue" class="view-section" style="display: none;">
+            <div class="panel">
+                <div class="panel-header-row">
+                    <div>
+                        <h2>Download Queue</h2>
+                        <p class="subtitle" id="queueSummaryText">No downloads queued</p>
+                    </div>
+                    <div class="btn-row">
+                        <button type="button" class="btn btn-sm btn-primary" id="queuePauseResumeBtn" disabled>Pause Queue</button>
+                        <button type="button" class="btn btn-sm btn-outline" id="queueClearFinishedBtn" disabled>Clear Finished</button>
+                        <button type="button" class="btn btn-sm btn-danger" id="queueClearAllBtn" disabled>Clear All</button>
+                    </div>
+                </div>
+
+                <div class="queue-toolbar">
+                    <div class="segmented-tabs queue-filter-tabs" role="tablist">
+                        <button type="button" class="mode-btn active" data-queue-filter="all">All</button>
+                        <button type="button" class="mode-btn" data-queue-filter="active">Active &amp; Queued</button>
+                        <button type="button" class="mode-btn" data-queue-filter="paused">Paused</button>
+                        <button type="button" class="mode-btn" data-queue-filter="completed">Completed</button>
+                        <button type="button" class="mode-btn" data-queue-filter="error">Errors</button>
+                    </div>
+                    <input type="text" id="queueFilterInput" class="search-input"
+                           placeholder="Filter queue by filename, console, or archive ID...">
+                </div>
+
+                <div id="queueList" class="stack-list">
+                    <div class="empty-box"><p>Your download queue is empty. Select files in Discover or ask the AI to add games.</p></div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 3: UNIFIED LIBRARY ==================== -->
+        <section id="viewLibrary" class="view-section" style="display: none;">
+            <div class="panel">
+                <div class="panel-header-row">
+                    <div>
+                        <h2>Installed Library</h2>
+                        <p class="subtitle" id="libTargetSummary">Xbox 360 GOD, Original Xbox &amp; Salvia ROMs</p>
+                    </div>
+                    <div class="btn-row">
+                        <span class="space-chip" id="libCoverStatusChip"></span>
+                        <span class="space-chip" id="libSpaceChip"></span>
+                        <button type="button" class="btn btn-sm btn-outline" id="aiSortLibraryBtn" style="display: none;" title="Sort Downloads and LargeFiles into your library">Sort Unsorted</button>
+                        <button type="button" class="btn btn-sm btn-outline" id="reloadCoversBtn" title="Clear cover cache &amp; re-fetch boxart for all games">Reload Covers</button>
+                        <button type="button" class="btn btn-sm btn-primary" id="refreshLibraryBtn">Refresh</button>
+                    </div>
+                </div>
+
+                <div class="toolbar-row">
+                    <input type="text" id="libSearchInput" class="search-input"
+                           placeholder="Filter library by title, Title ID, or console...">
+                    <select id="libCategoryFilter" class="console-filter">
+                        <option value="all">All Systems</option>
+                        <option value="xbox360">Xbox 360 (GOD)</option>
+                        <option value="xbla">Xbox Live Arcade</option>
+                        <option value="xbox_og">Xbox Original</option>
+                        <option value="salvia">All Retro (Salvia)</option>
+                        {% for key, config in consoles.items() %}
+                        {% if config.group == 'salvia' %}
+                        <option value="console:{{ key }}">{{ config.name }}</option>
+                        {% endif %}
+                        {% endfor %}
+                    </select>
+                </div>
+
+                <div id="libSortNotice" class="inline-status-banner" style="display: none;"></div>
+                <div id="libraryGrid" class="library-grid"></div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 3: IMPORT / DEPLOY ==================== -->
+        <section id="viewImport" class="view-section" style="display: none;">
+            <div class="panel">
+                <div class="panel-header-row">
+                    <div>
+                        <h2>Import &amp; Convert Local Games</h2>
+                        <p class="subtitle">Xbox 360 ISOs convert automatically to GOD in <code>Games Xbox360</code>. Xbox OG ISOs extract to <code>Games Xbox</code>. XBLA/DLC/TU route to <code>Content</code>.</p>
+                    </div>
+                </div>
+
+                <div class="search-box">
+                    <input type="text" id="importPathInput" class="search-input"
+                           placeholder="Paste path to .iso, .iso.gz, .zip, .7z, GOD folder, Xbox OG folder, XBLA, DLC, or TU...">
+                    <button type="button" class="btn btn-outline" id="importAddPathBtn">Add</button>
+                    <button type="button" class="btn btn-outline" id="importPickFilesBtn">Pick Files</button>
+                    <button type="button" class="btn btn-outline" id="importPickFolderBtn">Pick Folder</button>
+                </div>
+
+                <div class="results-header">
+                    <div class="results-info">
+                        <strong>Queue (<span id="importQueueCount">0</span>)</strong>
+                    </div>
+                    <div class="btn-row">
+                        <button type="button" class="btn btn-sm btn-outline" id="importClearBtn">Clear</button>
+                        <button type="button" class="btn btn-sm btn-primary" id="importDeployBtn" disabled>Convert &amp; Install</button>
+                    </div>
+                </div>
+
+                <div id="importQueueList" class="stack-list">
+                    <div class="empty-box"><p>Queue is empty. Pick local files or folders above.</p></div>
+                </div>
+
+                <div id="importProgressBox" class="sub-card" style="display: none;">
+                    <div class="panel-header-row">
+                        <h4>Install Progress</h4>
+                        <button type="button" class="btn btn-sm btn-danger" id="importCancelBtn" style="display: none;">Cancel</button>
+                    </div>
+                    <div class="progress-bar-container">
+                        <div class="progress-bar"><div class="progress-fill" id="importFill"></div></div>
+                        <span class="progress-text" id="importCountText">0 / 0</span>
+                    </div>
+                    <div class="download-status" id="importStatusText">Preparing...</div>
+                    <div class="download-current-file" id="importStageText"></div>
+                    <div class="download-errors" id="importErrors" style="display: none;">
+                        <h4>Errors</h4>
+                        <ul id="importErrorList"></ul>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 4: DRIVE BUILDER ==================== -->
+        <section id="viewBuilder" class="view-section" style="display: none;">
+            <div class="builder-grid">
+                <!-- Card 1: Playable Drive Formatter + BadBuilder + Aurora + Salvia -->
+                <div class="panel">
+                    <div class="panel-header-row">
+                        <div>
+                            <h2>Playable Drive Builder</h2>
+                            <p class="subtitle">Format USB/HDD to FAT32, install BadBuilder exploit + <code>Apps/Aurora</code> + <code>Apps/Salvia</code>, and create all drive &amp; ROM folders.</p>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="drvPath">Target USB / External HDD</label>
+                        <div class="inline-field">
+                            <input type="text" id="drvPath" placeholder="e.g. E:\ or /media/usb">
+                            <button type="button" class="btn btn-sm btn-outline" id="drvBrowseBtn">Browse</button>
+                            <button type="button" class="btn btn-sm btn-outline" id="drvInspectBtn">Inspect</button>
+                        </div>
+                        <div id="drvInspectResult" class="hint-line"></div>
+                        <div id="drvDetectedVolumes" class="detected-volumes-row" style="display: none;"></div>
+                    </div>
+
+                    <div class="two-col">
+                        <div class="form-group">
+                            <label for="drvExploit">Exploit (BadBuilder)</label>
+                            <select id="drvExploit">
+                                <option value="abadavatar">ABadAvatar 1.3 (Recommended)</option>
+                                <option value="badupdate">Xbox360BadUpdate</option>
+                                <option value="none">None (RGH / Already Exploited)</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label for="drvBootstrap">Post-Exploit Bootstrap</label>
+                            <select id="drvBootstrap">
+                                <option value="xeunshackle">XeUnshackle</option>
+                                <option value="freemyxe">FreeMyXe</option>
+                                <option value="none">None</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="two-col">
+                        <div class="form-group">
+                            <label for="drvDefaultBoot">Default Boot (launch.ini)</label>
+                            <select id="drvDefaultBoot">
+                                <option value="aurora">Aurora Dashboard</option>
+                                <option value="salvia">Salvia 360</option>
+                                <option value="xexmenu">XeXMenu</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label for="drvLabel">FAT32 Volume Label</label>
+                            <input type="text" id="drvLabel" value="XBOX360" maxlength="11">
+                        </div>
+                    </div>
+
+                    <div class="checks-grid">
+                        <label class="check-label"><input type="checkbox" id="drvIncAurora" checked> Aurora Dashboard (<code>Apps/Aurora</code>)</label>
+                        <label class="check-label"><input type="checkbox" id="drvIncSalvia" checked> Salvia 360 (<code>Apps/Salvia/roms</code>)</label>
+                        <label class="check-label"><input type="checkbox" id="drvIncXexMenu" checked> XeXMenu 1.2</label>
+                        <label class="check-label"><input type="checkbox" id="drvIncNandFlasher"> Simple 360 NAND Flasher</label>
+                        <label class="check-label"><input type="checkbox" id="drvAutoMap" checked> Auto-map all 360Central paths</label>
+                    </div>
+
+                    <!-- Format Drive Toggle (Protected — highlights only when armed) -->
+                    <div class="format-toggle-box" id="drvFormatBox">
+                        <label class="check-label">
+                            <input type="checkbox" id="drvFormatFirst">
+                            <span>Format selected drive to FAT32 first (erases all data on drive)</span>
+                        </label>
+                        <div id="drvFormatConfirmWrap" style="display: none; margin-top: 10px;">
+                            <input type="text" id="drvFormatConfirmInput" class="search-input" style="width: 100%;"
+                                   placeholder="Type FORMAT to confirm wiping the selected drive">
+                        </div>
+                    </div>
+
+                    <!-- Optional Local Zip Overrides -->
+                    <details class="overrides-details">
+                        <summary>Optional Local .zip Overrides (Offline / Custom Homebrew / 17559 Update)</summary>
+                        <div class="overrides-body">
+                            <div class="form-group">
+                                <label for="ovExploit">Exploit .zip</label>
+                                <div class="inline-field">
+                                    <input type="text" id="ovExploit" placeholder="Auto-download latest release">
+                                    <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ovExploit">Pick</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="ovBootstrap">Bootstrap .zip</label>
+                                <div class="inline-field">
+                                    <input type="text" id="ovBootstrap" placeholder="Auto-download latest release">
+                                    <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ovBootstrap">Pick</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="ovAurora">Aurora .zip</label>
+                                <div class="inline-field">
+                                    <input type="text" id="ovAurora" placeholder="Auto-download latest release">
+                                    <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ovAurora">Pick</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="ovSalvia">Salvia 360 .zip</label>
+                                <div class="inline-field">
+                                    <input type="text" id="ovSalvia" placeholder="Auto-download latest release">
+                                    <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ovSalvia">Pick</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="ovXexMenu">XeXMenu .zip</label>
+                                <div class="inline-field">
+                                    <input type="text" id="ovXexMenu" placeholder="Auto-download latest release">
+                                    <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ovXexMenu">Pick</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="ovNandFlasher">Simple 360 NAND Flasher .zip</label>
+                                <div class="inline-field">
+                                    <input type="text" id="ovNandFlasher" placeholder="Auto-download latest release">
+                                    <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ovNandFlasher">Pick</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="ovSysUpdate">2.0.17559.0 $SystemUpdate .zip</label>
+                                <div class="inline-field">
+                                    <input type="text" id="ovSysUpdate" placeholder="Optional dashboard update">
+                                    <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ovSysUpdate">Pick</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="ovCustomHb">Custom Homebrew .zip</label>
+                                <div class="inline-field">
+                                    <input type="text" id="ovCustomHb" placeholder="Optional extra homebrew">
+                                    <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ovCustomHb">Pick</button>
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+
+                    <button type="button" class="btn btn-primary btn-full" id="drvBuildBtn">Build Playable Drive</button>
+                    <div id="drvBuildOutput" class="result-output"></div>
+                </div>
+
+                <!-- Card 2: Original Xbox HddX Compatibility & Maintenance -->
+                <div class="panel">
+                    <div class="panel-header-row">
+                        <div>
+                            <h2>Original Xbox (HddX) Setup</h2>
+                            <p class="subtitle">Detect the 256MB <code>HddX</code> compatibility partition and deploy hacked Original Xbox emulator files.</p>
+                        </div>
+                        <button type="button" class="btn btn-sm btn-outline" id="ogCheckStatusBtn">Check Drive</button>
+                    </div>
+
+                    <div id="ogStatusBox" class="sub-card">
+                        <p class="subtitle">Click <strong>Check Drive</strong> to inspect your active USB/HDD or Aurora FTP target for the <code>HddX</code> partition.</p>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="ogCompatZip">Hacked Xbox OG Compatibility Pack (.zip)</label>
+                        <div class="inline-field">
+                            <input type="text" id="ogCompatZip" placeholder="Select hacked Compatibility .zip">
+                            <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ogCompatZip">Pick</button>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="ogFixerZip">HddCompatPartitionFixer (.zip — creates HddX on non-OEM HDD)</label>
+                        <div class="inline-field">
+                            <input type="text" id="ogFixerZip" placeholder="Optional partition fixer .zip">
+                            <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ogFixerZip">Pick</button>
+                        </div>
+                    </div>
+
+                    <div class="btn-row">
+                        <button type="button" class="btn btn-primary" id="ogDeployCompatBtn">Install Compatibility</button>
+                        <button type="button" class="btn btn-outline" id="drvCleanSuBtn">Strip $SystemUpdate</button>
+                    </div>
+                    <div id="ogCompatOutput" class="result-output"></div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <!-- Side-Docked Floating Download Action (Discover) -->
+    <aside class="floating-download-dock is-empty" id="floatingDownloadDock" aria-label="Download selected files">
+        <button type="button" id="downloadBtn" class="floating-download-btn" disabled title="Choose destination console or Auto-Sort and start download">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span>Download</span>
+            <span class="floating-download-count" id="floatingDownloadCount" style="display: none;">0</span>
+        </button>
+        <button type="button" id="floatingClearBtn" class="floating-clear-btn" style="display: none;" title="Clear selected files">Clear</button>
+    </aside>
+
+    <!-- Modal: Download Console / Auto-Sort Picker -->
+    <div class="modal" id="downloadConfirmModal">
+        <div class="modal-content modal-sm" style="max-width: 600px;">
+            <div class="modal-header">
+                <h3>Download Destination</h3>
+                <button type="button" class="modal-close" data-close-modal="downloadConfirmModal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="form-group" style="margin-bottom: 12px;">
+                    <label for="dlTargetSelect">What console / game type is this download for?</label>
+                    <select id="dlTargetSelect" class="console-filter" style="width: 100%;">
+                        <option value="auto">Auto-Sort (Smart Detect — inspects headers, folders &amp; zips)</option>
+                        <option value="downloads">Save Directly to Downloads (No Auto-Sort)</option>
+                        {% for key, config in consoles.items() %}
+                        <option value="{{ key }}">{{ config.name }}</option>
+                        {% endfor %}
+                    </select>
+                    <div id="dlTargetHint" class="hint-line"></div>
+                </div>
+                <div class="detail-section" style="margin-top: 8px;">
+                    <h4>Selected Files (<span id="dlConfirmCount">0</span>)</h4>
+                    <div id="dlConfirmFileList" class="file-list" style="max-height: 240px;"></div>
+                </div>
+            </div>
+            <div class="modal-footer modal-footer-between">
+                <span class="modal-summary" id="dlConfirmDestPreview"></span>
+                <div class="btn-row">
+                    <button type="button" class="btn btn-outline btn-sm" data-close-modal="downloadConfirmModal">Cancel</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="confirmStartDownloadBtn">Start Download</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Acknowledgements Footer -->
+    <footer class="site-footer">
+        <div class="footer-content">
+            <div class="footer-title">Acknowledgements</div>
+            <div class="footer-links">
+                <a href="https://archive.org" target="_blank" rel="noopener">Internet Archive</a>
+                <a href="https://github.com/jeanmatthieud/TinyXbox360BackupManager" target="_blank" rel="noopener">TinyXbox360BackupManager</a>
+                <a href="https://github.com/Pdawg-bytes/BadBuilder" target="_blank" rel="noopener">BadBuilder</a>
+                <a href="https://github.com/danibiker/Salvia" target="_blank" rel="noopener">Salvia 360</a>
+                <a href="https://consolemods.org/wiki/Xbox_360:Aurora" target="_blank" rel="noopener">Aurora Dashboard</a>
+                <a href="https://github.com/grimdoomer/Xbox360BadUpdate" target="_blank" rel="noopener">BadUpdate</a>
+                <a href="https://github.com/Bibarub/ABadAvatar" target="_blank" rel="noopener">ABadAvatar</a>
+                <a href="https://github.com/Byrom90/XeUnshackle" target="_blank" rel="noopener">XeUnshackle</a>
+                <a href="https://github.com/InvoxiPlayGames/FreeMyXe" target="_blank" rel="noopener">FreeMyXe</a>
+                <a href="https://github.com/iliazeus/iso2god-rs" target="_blank" rel="noopener">iso2god-rs</a>
+                <a href="https://xboxunity.net" target="_blank" rel="noopener">XboxUnity</a>
+                <a href="https://thumbnails.libretro.com" target="_blank" rel="noopener">Libretro Thumbnails</a>
+            </div>
+        </div>
+    </footer>
+
+    <!-- Modal: Internet Archive Item Files -->
+    <div class="modal" id="itemModal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3 id="modalTitle">Files</h3>
+                <button type="button" class="modal-close" data-close-modal="itemModal">&times;</button>
+            </div>
+            <div class="modal-body" id="modalBody"></div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline" data-close-modal="itemModal">Close</button>
+                <button type="button" class="btn btn-primary" id="modalDownloadBtn" disabled>Download</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Unified Library Game & Assets Inspector -->
+    <div class="modal" id="libraryItemModal">
+        <div class="modal-content modal-lg">
+            <div class="modal-header">
+                <h3 id="libModalTitle">Game Details</h3>
+                <button type="button" class="modal-close" data-close-modal="libraryItemModal">&times;</button>
+            </div>
+            <div class="modal-body" id="libModalBody"></div>
+            <div class="modal-footer modal-footer-between">
+                <button type="button" class="btn btn-danger btn-sm" id="libModalDeleteAllBtn">Delete Game</button>
+                <button type="button" class="btn btn-outline btn-sm" data-close-modal="libraryItemModal">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Validation / Conversion Notice Popup -->
+    <div class="modal" id="noticeModal">
+        <div class="modal-content modal-sm">
+            <div class="modal-header">
+                <h3 id="noticeModalTitle">Download Notice</h3>
+                <button type="button" class="modal-close" data-close-modal="noticeModal">&times;</button>
+            </div>
+            <div class="modal-body" id="noticeModalBody"></div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-primary btn-sm" data-close-modal="noticeModal">OK</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Download History -->
+    <div class="modal" id="historyModal">
+        <div class="modal-content modal-lg">
+            <div class="modal-header">
+                <h3>Download History</h3>
+                <button type="button" class="modal-close" data-close-modal="historyModal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="toolbar-row">
+                    <input type="text" id="historyFilterInput" class="search-input"
+                           placeholder="Filter by file, console, or archive ID...">
+                    <select id="historyStatusFilter" class="console-filter" style="min-width: 130px;">
+                        <option value="all">All</option>
+                        <option value="completed">Completed</option>
+                        <option value="error">Failed</option>
+                        <option value="cancelled">Cancelled</option>
+                    </select>
+                    <button type="button" class="btn btn-sm btn-outline" id="refreshHistoryBtn">Refresh</button>
+                    <button type="button" class="btn btn-sm btn-danger" id="clearHistoryBtn">Clear</button>
+                </div>
+                <div id="historyList" class="stack-list"></div>
+            </div>
+            <div class="modal-footer modal-footer-between">
+                <span class="modal-summary" id="historySummary">0 entries</span>
+                <button type="button" class="btn btn-outline btn-sm" data-close-modal="historyModal">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: Paths & Target Settings -->
+    <div class="modal" id="pathsModal">
+        <div class="modal-content modal-lg">
+            <div class="modal-header">
+                <h3>Paths &amp; Target Settings</h3>
+                <button type="button" class="modal-close" data-close-modal="pathsModal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <!-- Target Connection -->
+                <div class="sub-card">
+                    <div class="panel-header-row">
+                        <h4>Active Target (USB / HDD or Aurora FTP)</h4>
+                        <div class="btn-row">
+                            <button type="button" class="mode-btn active" data-target-mode="local">Local / USB / HDD</button>
+                            <button type="button" class="mode-btn" data-target-mode="ftp">Aurora FTP</button>
+                        </div>
+                    </div>
+
+                    <div id="targetLocalRow" class="inline-field">
+                        <input type="text" id="targetLocalPath" placeholder="Plugged-in HDD / USB root (e.g. /Volumes/XBOX360 or E:\)">
+                        <button type="button" class="btn btn-sm btn-outline" id="targetBrowseBtn">Browse</button>
+                        <button type="button" class="btn btn-sm btn-primary" id="targetMapAllBtn" title="Create drive folders & map Apps/Aurora, Apps/Salvia/roms/*, Games Xbox360, Games Xbox, BadUpdatePayload, Emulators, Homebrew, Downloads & Content to this drive">Auto-Map All</button>
+                        <button type="button" class="btn btn-sm btn-outline" id="targetConnectBtn">Connect</button>
+                    </div>
+                    <div id="targetDetectedVolumes" class="detected-volumes-row" style="display: none;"></div>
+
+                    <div id="targetFtpGrid" class="ftp-grid" style="display: none;">
+                        <input type="text" id="ftpHost" placeholder="Console IP (192.168.1.100)">
+                        <input type="number" id="ftpPort" value="21" placeholder="Port">
+                        <input type="text" id="ftpUser" value="xboxftp" placeholder="Username">
+                        <input type="password" id="ftpPass" value="xboxftp" placeholder="Password">
+                        <input type="text" id="ftpDevice" value="Hdd1" placeholder="Device (Hdd1/Usb0)">
+                        <div class="btn-row">
+                            <label class="check-label"><input type="checkbox" id="ftpPassive" checked> Passive</label>
+                            <button type="button" class="btn btn-sm btn-primary" id="ftpConnectBtn">Connect</button>
+                        </div>
+                    </div>
+
+                    <div class="target-options-row">
+                        <label class="check-label"><input type="checkbox" id="optAutoValidate" checked> Auto-extract, convert 360 to GOD &amp; delete invalid files</label>
+                        <label class="check-label"><input type="checkbox" id="optAutoSortAll" checked> Auto-sort "All Consoles" downloads (unspecified &rarr; <code>Downloads</code>)</label>
+                        <label class="check-label"><input type="checkbox" id="optStripSU" checked> Strip <code>$SystemUpdate</code></label>
+                        <select id="optCoverSource" class="console-filter" style="min-width: 170px; padding: 5px 10px;">
+                            <option value="xboxunity">Covers: XboxUnity</option>
+                            <option value="libretro">Covers: Libretro</option>
+                        </select>
+                        <button type="button" class="btn btn-sm btn-outline" id="saveTargetOptsBtn">Save Options</button>
+                    </div>
+                    <div id="targetFeedback" class="hint-line"></div>
+                </div>
+
+                <!-- Individual Download & System Paths -->
+                <div class="toolbar-row" style="margin-top: 14px;">
+                    <input type="text" id="settingsFilterInput" class="search-input"
+                           placeholder="Filter paths (All Consoles, Aurora, Salvia, Xbox 360, SNES...)...">
+                </div>
+                <div class="settings-grid" id="settingsGrid"></div>
+            </div>
+            <div class="modal-footer modal-footer-between">
+                <span class="modal-summary" id="capsSummary"></span>
+                <button type="button" class="btn btn-outline btn-sm" data-close-modal="pathsModal">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal: AI Settings (Under Profile Menu — Toggled OFF by Default) -->
+    <div class="modal" id="aiSettingsModal">
+        <div class="modal-content" style="max-width: 680px;">
+            <div class="modal-header">
+                <h3>AI Settings</h3>
+                <button type="button" class="modal-close" data-close-modal="aiSettingsModal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <!-- Master Lever Switch -->
+                <div class="sub-card ai-master-card">
+                    <div class="ai-lever-row">
+                        <div>
+                            <h4>Enable AI Assistant</h4>
+                            <p class="subtitle">Attach an LM Studio or OpenAI-compatible model to search, budget-download, and sort Downloads &amp; LargeFiles into your library.</p>
+                        </div>
+                        <label class="lever-switch" title="Toggle AI Assistant ON or OFF">
+                            <input type="checkbox" id="aiEnabledToggle">
+                            <span class="lever-track"></span>
+                        </label>
+                    </div>
+                </div>
+
+                <!-- Server Connection -->
+                <div class="sub-card">
+                    <div class="panel-header-row" style="margin-bottom: 10px;">
+                        <h4>Model Server (OpenAI-Compatible)</h4>
+                        <div class="btn-row">
+                            <button type="button" class="hint-btn" data-ai-preset="lmstudio">LM Studio Local</button>
+                            <button type="button" class="hint-btn" data-ai-preset="ollama">Ollama Local</button>
+                            <button type="button" class="hint-btn" data-ai-preset="openai_compat">Custom / LAN</button>
+                        </div>
+                    </div>
+
+                    <div class="form-group" style="margin-bottom: 10px;">
+                        <label for="aiBaseUrl">Server Base URL (e.g. LM Studio <code>http://127.0.0.1:1234/v1</code> or Tailscale/LAN IP)</label>
+                        <div class="inline-field">
+                            <input type="text" id="aiBaseUrl" placeholder="http://127.0.0.1:1234/v1">
+                            <button type="button" class="btn btn-sm btn-primary" id="aiTestModelsBtn">Test &amp; Load Models</button>
+                        </div>
+                    </div>
+
+                    <div class="two-col" style="margin-bottom: 10px;">
+                        <div class="form-group">
+                            <label for="aiModelSelect">Detected Models</label>
+                            <select id="aiModelSelect">
+                                <option value="">Click "Test &amp; Load Models" or enter manually</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label for="aiModelInput">Active Model ID</label>
+                            <input type="text" id="aiModelInput" placeholder="e.g. qwen/qwen3.6-35b-a3b">
+                        </div>
+                    </div>
+
+                    <label class="check-label" style="margin-bottom: 10px;">
+                        <input type="checkbox" id="aiAutoSortFallback" checked>
+                        Use AI as an Auto-Sort tiebreaker for ambiguous files
+                    </label>
+
+                    <details class="overrides-details">
+                        <summary>Advanced (API Key, Temperature &amp; Step Limit)</summary>
+                        <div style="margin-top: 10px; display: flex; flex-direction: column; gap: 10px;">
+                            <div class="form-group">
+                                <label for="aiApiKey">API Key / Bearer Token (Optional for local LM Studio)</label>
+                                <input type="password" id="aiApiKey" placeholder="Leave blank if authentication is disabled">
+                            </div>
+                            <div class="two-col">
+                                <div class="form-group">
+                                    <label for="aiTempInput">Temperature (0.0 – 1.5)</label>
+                                    <input type="number" id="aiTempInput" value="0.2" min="0" max="1.5" step="0.1">
+                                </div>
+                                <div class="form-group">
+                                    <label for="aiMaxStepsInput">Max Tool Steps (1 – 20)</label>
+                                    <input type="number" id="aiMaxStepsInput" value="8" min="1" max="20" step="1">
+                                </div>
+                            </div>
+                        </div>
+                    </details>
+                    <div id="aiSettingsFeedback" class="hint-line" style="margin-top: 8px;"></div>
+                </div>
+            </div>
+            <div class="modal-footer modal-footer-between">
+                <span class="modal-summary" id="aiModalSummary">AI is currently OFF</span>
+                <div class="btn-row">
+                    <button type="button" class="btn btn-outline btn-sm" data-close-modal="aiSettingsModal">Close</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="saveAiSettingsBtn">Save AI Settings</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        window.CONSOLE_CONFIG = {{ consoles | tojson }};
+    </script>
+    <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
