@@ -12,84 +12,17 @@
 <body>
     <!-- Header -->
     <header class="header">
-        <div class="header-content">
+        <div class="header-top">
             <div class="header-left">
-                <!-- App Brand & Workspace Switcher Dropdown -->
-                <div class="app-nav-menu" id="appNavMenu">
-                    <button type="button" class="app-nav-trigger" id="appNavTrigger"
-                            aria-haspopup="true" aria-expanded="false" title="Switch workspace (Discover, Queue, Library, Import, Drive Builder)">
-                        <span class="brand-logo-wrap">
-                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <circle cx="12" cy="12" r="10"/>
-                                <path d="M7 7l10 10M17 7L7 17"/>
-                            </svg>
-                            <span class="brand-title">360Central</span>
-                        </span>
-                        <span class="brand-sep" aria-hidden="true">/</span>
-                        <span class="active-view-label" id="activeViewLabel">Discover</span>
-                        <svg class="brand-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <polyline points="6 9 12 15 18 9"/>
+                <button type="button" class="brand-home-btn" id="brandHomeBtn" title="360Central — Go to Discover">
+                    <span class="brand-logo-wrap">
+                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <circle cx="12" cy="12" r="10"/>
+                            <path d="M7 7l10 10M17 7L7 17"/>
                         </svg>
-                    </button>
-
-                    <nav class="app-nav-dropdown" aria-label="Main Workspaces" role="menu">
-                        <button type="button" class="app-nav-item nav-tab active" data-view="discover" role="menuitem">
-                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
-                            </svg>
-                            <span class="app-nav-item-text">
-                                <strong>Discover</strong>
-                                <small>Search Internet Archive &amp; Ask AI</small>
-                            </span>
-                        </button>
-
-                        <button type="button" class="app-nav-item nav-tab" data-view="queue" role="menuitem">
-                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                                <polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
-                            </svg>
-                            <span class="app-nav-item-text">
-                                <strong>Queue</strong>
-                                <small>Active downloads, pause &amp; resume</small>
-                            </span>
-                            <span class="menu-badge" id="queueCountBadge" style="display: none;">0</span>
-                        </button>
-
-                        <button type="button" class="app-nav-item nav-tab" data-view="library" role="menuitem">
-                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
-                                <rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>
-                            </svg>
-                            <span class="app-nav-item-text">
-                                <strong>Library</strong>
-                                <small>Installed Xbox &amp; Salvia games</small>
-                            </span>
-                            <span class="menu-badge" id="libraryCountBadge" style="display: none;">0</span>
-                        </button>
-
-                        <button type="button" class="app-nav-item nav-tab" data-view="import" role="menuitem">
-                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                                <polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
-                            </svg>
-                            <span class="app-nav-item-text">
-                                <strong>Import</strong>
-                                <small>Convert &amp; install local ISOs/STFS</small>
-                            </span>
-                            <span class="menu-badge" id="importQueueBadge" style="display: none;">0</span>
-                        </button>
-
-                        <button type="button" class="app-nav-item nav-tab" data-view="builder" role="menuitem">
-                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                <rect x="2" y="6" width="20" height="12" rx="2"/><line x1="6" y1="12" x2="6.01" y2="12"/><line x1="10" y1="12" x2="10.01" y2="12"/>
-                            </svg>
-                            <span class="app-nav-item-text">
-                                <strong>Drive Builder</strong>
-                                <small>FAT32, BadBuilder, Aurora &amp; Salvia</small>
-                            </span>
-                        </button>
-                    </nav>
-                </div>
+                        <span class="brand-title">360Central</span>
+                    </span>
+                </button>
             </div>
 
             <div class="header-actions">
@@ -162,24 +95,72 @@
                 </div>
             </div>
         </div>
+
+        <!-- Workspace Tab Bar -->
+        <div class="workspace-nav-bar">
+            <nav class="workspace-tabs" aria-label="Main Workspaces" role="tablist">
+                <button type="button" class="workspace-tab nav-tab active" data-view="discover" role="tab" aria-selected="true">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                    </svg>
+                    <span>Discover</span>
+                </button>
+
+                <button type="button" class="workspace-tab nav-tab" data-view="ai" role="tab" aria-selected="false">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                    </svg>
+                    <span>AI Chat</span>
+                    <span class="tab-status-dot" id="aiNavDot" title="AI Assistant status"></span>
+                </button>
+
+                <button type="button" class="workspace-tab nav-tab" data-view="queue" role="tab" aria-selected="false">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                        <polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+                    </svg>
+                    <span>Queue</span>
+                    <span class="tab-badge" id="queueCountBadge" style="display: none;">0</span>
+                </button>
+
+                <button type="button" class="workspace-tab nav-tab" data-view="library" role="tab" aria-selected="false">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/>
+                        <rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/>
+                    </svg>
+                    <span>Library</span>
+                    <span class="tab-badge tab-badge-muted" id="libraryCountBadge" style="display: none;">0</span>
+                </button>
+
+                <button type="button" class="workspace-tab nav-tab" data-view="import" role="tab" aria-selected="false">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                        <polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
+                    </svg>
+                    <span>Import</span>
+                    <span class="tab-badge" id="importQueueBadge" style="display: none;">0</span>
+                </button>
+
+                <button type="button" class="workspace-tab nav-tab" data-view="builder" role="tab" aria-selected="false">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <rect x="2" y="6" width="20" height="12" rx="2"/><line x1="6" y1="12" x2="6.01" y2="12"/><line x1="10" y1="12" x2="10.01" y2="12"/>
+                    </svg>
+                    <span>Drive Builder</span>
+                </button>
+            </nav>
+        </div>
     </header>
 
     <main class="main">
         <!-- ==================== TAB 1: DISCOVER ==================== -->
         <section id="viewDiscover" class="view-section">
             <div class="panel discover-card">
-                <!-- Unified Top Bar: Segmented Mode Control (left) + Subtle Destination / AI Meta (right) -->
+                <!-- Unified Top Bar: Segmented Mode Control (left) + Destination Meta (right) -->
                 <div class="discover-top-bar">
                     <div class="segmented-tabs search-mode-tabs" role="tablist">
                         <button type="button" class="mode-btn active" data-mode="all">All</button>
                         <button type="button" class="mode-btn" data-mode="games">Games</button>
                         <button type="button" class="mode-btn" data-mode="packs">Packs</button>
-                        <button type="button" class="mode-btn ai-mode-btn" id="aiModeTab" data-mode="ai" style="display: none;">
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                                <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
-                            </svg>
-                            <span>Ask AI</span>
-                        </button>
                     </div>
 
                     <!-- Standard Search Meta -->
@@ -195,15 +176,6 @@
                             <strong id="activeDestText">Auto</strong>
                             <button type="button" class="link-btn" id="quickPathsBtn">Edit</button>
                         </div>
-                    </div>
-
-                    <!-- Subtle AI Meta (shown only when Ask AI mode is selected) -->
-                    <div class="discover-ai-meta" id="discoverAiMeta" style="display: none;">
-                        <button type="button" class="ghost-meta-btn" id="aiQuickSettingsBtn" title="Configure AI model &amp; server">
-                            <span class="ai-status-dot"></span>
-                            <span id="aiActiveModelBadge">No Model</span>
-                        </button>
-                        <button type="button" class="link-btn" id="aiClearChatBtn" style="display: none;">Clear</button>
                     </div>
                 </div>
 
@@ -230,33 +202,6 @@
                         <button type="button" class="chip-link hint-btn" data-console="n64">N64</button>
                         <button type="button" class="chip-link hint-btn" data-console="gba">GBA</button>
                         <button type="button" class="chip-link hint-btn" data-console="nes">NES</button>
-                    </div>
-                </div>
-
-                <!-- Integrated Ask AI Bar (only visible when user selects the Ask AI tab) -->
-                <div id="aiSearchBlock" style="display: none;">
-                    <div class="search-box">
-                        <input type="text" id="aiPromptInput" class="search-input"
-                               placeholder="Ask AI to search, budget-download, or sort (e.g. 'find 100GB of popular n64 games and add them to my library')...">
-                        <button type="button" id="aiRunBtn" class="btn btn-primary">Ask</button>
-                        <button type="button" id="aiCancelBtn" class="btn btn-danger" style="display: none;">Stop</button>
-                    </div>
-
-                    <div class="quick-chips-row" id="aiQuickChips">
-                        <span class="quick-chips-label">Try:</span>
-                        <button type="button" class="chip-link ai-chip-btn" data-ai-prompt="Find 100GB of popular N64 games and add them to my library">100GB popular N64</button>
-                        <button type="button" class="chip-link ai-chip-btn" data-ai-prompt="Sort my Downloads and LargeFiles (too large) folders into my library">Sort Downloads &amp; LargeFiles</button>
-                        <button type="button" class="chip-link ai-chip-btn" data-ai-prompt="Check my console folders for duplicates, wrong files, or stray subfolders and clean them up">Clean Duplicates &amp; Wrong Files</button>
-                        <button type="button" class="chip-link ai-chip-btn" data-ai-prompt="Find popular GBA games under 2GB and add them to my library">Popular GBA (&lt;2GB)</button>
-                    </div>
-
-                    <div id="aiResponseBox" class="ai-response-box" style="display: none;">
-                        <div id="aiStageBar" class="ai-stage-bar" style="display: none;"></div>
-                        <details id="aiStepsDetails" class="ai-steps-details" style="display: none;">
-                            <summary id="aiStepsSummary">Activity</summary>
-                            <div id="aiStepsList" class="ai-steps-list"></div>
-                        </details>
-                        <div id="aiReplyContent" class="ai-reply-content"></div>
                     </div>
                 </div>
             </div>
@@ -301,6 +246,90 @@
             </div>
         </section>
 
+        <!-- ==================== TAB 2: AI CHAT ==================== -->
+        <section id="viewAiChat" class="view-section" style="display: none;">
+            <div class="panel ai-chat-shell">
+                <div class="ai-chat-header">
+                    <div class="ai-chat-title-group">
+                        <h2>AI Chat</h2>
+                        <p class="subtitle">Ask questions or let the assistant search, budget-download, sort, and clean your library.</p>
+                    </div>
+                    <div class="ai-chat-header-actions">
+                        <button type="button" class="ghost-meta-btn" id="aiQuickSettingsBtn" title="Configure AI model &amp; server">
+                            <span class="ai-status-dot" id="aiModelStatusDot"></span>
+                            <span id="aiActiveModelBadge">AI Off</span>
+                        </button>
+                        <button type="button" class="btn btn-sm btn-outline" id="aiClearChatBtn" style="display: none;">New Chat</button>
+                    </div>
+                </div>
+
+                <!-- Setup state shown when AI Assistant is disabled or has no model configured -->
+                <div id="aiChatSetupCard" class="ai-chat-setup" style="display: none;">
+                    <div class="ai-chat-setup-icon" aria-hidden="true">
+                        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                            <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                        </svg>
+                    </div>
+                    <h3 id="aiSetupTitle">AI Assistant is turned off</h3>
+                    <p id="aiSetupDesc" class="subtitle">Connect a local LM Studio, Ollama, or OpenAI-compatible model to chat, ask Xbox 360 &amp; retro questions, and run library tools.</p>
+                    <button type="button" class="btn btn-primary" id="aiSetupOpenSettingsBtn">Open AI Settings</button>
+                </div>
+
+                <!-- Scrollable Conversation Viewport -->
+                <div id="aiChatMessages" class="ai-chat-messages" role="log" aria-live="polite">
+                    <div id="aiChatWelcome" class="ai-chat-welcome">
+                        <div class="ai-welcome-badge" aria-hidden="true">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                                <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                            </svg>
+                        </div>
+                        <h3>How can I help with 360Central?</h3>
+                        <p class="subtitle">Chat freely about Xbox 360, Aurora, Salvia 360, or game recommendations — or ask me to use tools to search, download, sort, and audit your library.</p>
+                        <div class="ai-starter-grid" id="aiQuickChips">
+                            <button type="button" class="ai-starter-card ai-chip-btn" data-ai-prompt="What ROM formats work best for PS1 and N64 in Salvia 360?">
+                                <strong>Ask a question</strong>
+                                <span>Best ROM formats for PS1 &amp; N64 in Salvia 360</span>
+                            </button>
+                            <button type="button" class="ai-starter-card ai-chip-btn" data-ai-prompt="Find 100GB of popular N64 games and add them to my library">
+                                <strong>Budget download</strong>
+                                <span>Find 100GB of popular N64 games and queue them</span>
+                            </button>
+                            <button type="button" class="ai-starter-card ai-chip-btn" data-ai-prompt="Sort my Downloads and LargeFiles (too large) folders into my library">
+                                <strong>Sort folders</strong>
+                                <span>Organize Downloads &amp; LargeFiles into your library</span>
+                            </button>
+                            <button type="button" class="ai-starter-card ai-chip-btn" data-ai-prompt="Check my console folders for duplicates, wrong files, or stray subfolders and clean them up">
+                                <strong>Audit &amp; clean</strong>
+                                <span>Find duplicates, wrong files, or stray subfolders</span>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Pinned Composer Bar -->
+                <div id="aiChatComposer" class="ai-chat-composer">
+                    <div class="ai-composer-box">
+                        <textarea id="aiPromptInput" class="ai-composer-input" rows="1"
+                                  placeholder="Ask a question or tell AI to search, download, sort, or clean your library..."></textarea>
+                        <div class="ai-composer-actions">
+                            <button type="button" id="aiCancelBtn" class="btn btn-sm btn-danger" style="display: none;">Stop</button>
+                            <button type="button" id="aiRunBtn" class="btn btn-sm btn-primary ai-send-btn" title="Send message (Enter)">
+                                <span>Send</span>
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                                    <line x1="22" y1="2" x2="11" y2="13"/>
+                                    <polygon points="22 2 15 22 11 13 2 9 22 2"/>
+                                </svg>
+                            </button>
+                        </div>
+                    </div>
+                    <div class="ai-composer-hint">
+                        <span><code>Enter</code> to send &middot; <code>Shift+Enter</code> for a new line</span>
+                        <span id="aiComposerStatus"></span>
+                    </div>
+                </div>
+            </div>
+        </section>
+
         <!-- ==================== TAB 2: DOWNLOAD QUEUE ==================== -->
         <section id="viewQueue" class="view-section" style="display: none;">
             <div class="panel">
@@ -329,7 +358,7 @@
                 </div>
 
                 <div id="queueList" class="stack-list">
-                    <div class="empty-box"><p>Your download queue is empty. Select files in Discover or ask the AI to add games.</p></div>
+                    <div class="empty-box"><p>Your download queue is empty. Select files in Discover or use AI Chat to add games.</p></div>
                 </div>
             </div>
         </section>
@@ -828,7 +857,7 @@
                     <div class="ai-lever-row">
                         <div>
                             <h4>Enable AI Assistant</h4>
-                            <p class="subtitle">Attach an LM Studio or OpenAI-compatible model to search, budget-download, and sort Downloads &amp; LargeFiles into your library.</p>
+                            <p class="subtitle">Attach an LM Studio, Ollama, or OpenAI-compatible model to chat in the AI Chat tab, search &amp; budget-download games, and sort Downloads &amp; LargeFiles.</p>
                         </div>
                         <label class="lever-switch" title="Toggle AI Assistant ON or OFF">
                             <input type="checkbox" id="aiEnabledToggle">

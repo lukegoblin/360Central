@@ -43,7 +43,8 @@ class Central360 {
         this.aiRunId = null;
         this.aiPollTimer = null;
         this.aiChatHistory = [];
-        this.aiModeActive = false;
+        this.aiChatMessages = [];
+        this._activeAiMsgId = null;
 
         // Unified Download Queue state
         this.queueItems = [];
@@ -85,18 +86,12 @@ class Central360 {
     }
 
     bindEvents() {
-        // App Brand Dropdown Navigation
-        const appNavMenu = document.getElementById('appNavMenu');
-        const appNavTrigger = document.getElementById('appNavTrigger');
-        appNavTrigger?.addEventListener('click', (e) => {
-            e.stopPropagation();
-            this.closeProfileMenu();
-            const isOpen = appNavMenu.classList.toggle('open');
-            appNavTrigger.setAttribute('aria-expanded', String(isOpen));
+        // Brand Home & Workspace Tab Navigation
+        document.getElementById('brandHomeBtn')?.addEventListener('click', () => {
+            this.switchView('discover');
         });
         document.querySelectorAll('.nav-tab').forEach(btn => {
             btn.addEventListener('click', () => {
-                this.closeAppNavMenu();
                 this.switchView(btn.dataset.view);
             });
         });
@@ -124,13 +119,11 @@ class Central360 {
         const profileTrigger = document.getElementById('profileTrigger');
         profileTrigger.addEventListener('click', (e) => {
             e.stopPropagation();
-            this.closeAppNavMenu();
             const isOpen = profileMenu.classList.toggle('open');
             profileTrigger.setAttribute('aria-expanded', String(isOpen));
         });
         document.addEventListener('click', (e) => {
             if (!profileMenu.contains(e.target)) this.closeProfileMenu();
-            if (appNavMenu && !appNavMenu.contains(e.target)) this.closeAppNavMenu();
         });
         document.getElementById('openHistoryBtn').addEventListener('click', () => {
             this.closeProfileMenu();
@@ -146,6 +139,7 @@ class Central360 {
         });
         document.getElementById('headerTargetChip')?.addEventListener('click', () => this.openPathsModal());
         document.getElementById('aiQuickSettingsBtn')?.addEventListener('click', () => this.openAiSettingsModal());
+        document.getElementById('aiSetupOpenSettingsBtn')?.addEventListener('click', () => this.openAiSettingsModal());
 
         // AI Settings modal controls
         document.getElementById('aiEnabledToggle')?.addEventListener('change', (e) => {
@@ -160,19 +154,30 @@ class Central360 {
         });
         document.getElementById('saveAiSettingsBtn')?.addEventListener('click', () => this.saveAiSettings());
 
-        // AI Assistant command bar & Library shortcut
+        // AI Chat composer, starter cards, action links & Library shortcut
         document.getElementById('aiRunBtn')?.addEventListener('click', () => this.runAiPrompt());
-        document.getElementById('aiPromptInput')?.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') this.runAiPrompt();
-        });
+        const aiInput = document.getElementById('aiPromptInput');
+        if (aiInput) {
+            aiInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    this.runAiPrompt();
+                }
+            });
+            aiInput.addEventListener('input', () => this.autoResizeAiInput());
+        }
         document.getElementById('aiCancelBtn')?.addEventListener('click', () => this.cancelAiRun());
         document.getElementById('aiClearChatBtn')?.addEventListener('click', () => this.clearAiChat());
-        document.querySelectorAll('.ai-chip-btn[data-ai-prompt]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                const inp = document.getElementById('aiPromptInput');
-                if (inp) inp.value = btn.dataset.aiPrompt;
-                this.runAiPrompt(btn.dataset.aiPrompt);
-            });
+        document.getElementById('aiChatMessages')?.addEventListener('click', (e) => {
+            const chip = e.target.closest('.ai-chip-btn[data-ai-prompt]');
+            if (chip) {
+                this.runAiPrompt(chip.dataset.aiPrompt);
+                return;
+            }
+            const gotoBtn = e.target.closest('[data-goto-view]');
+            if (gotoBtn) {
+                this.switchView(gotoBtn.dataset.gotoView);
+            }
         });
         document.getElementById('aiSortLibraryBtn')?.addEventListener('click', () => this.runInlineLibrarySort());
         document.getElementById('quickPathsBtn').addEventListener('click', () => this.openPathsModal());
@@ -218,13 +223,11 @@ class Central360 {
 
         document.querySelectorAll('.search-mode-tabs .mode-btn').forEach(btn => {
             btn.addEventListener('click', () => {
-                const mode = btn.dataset.mode;
-                if (mode === 'ai') {
-                    this.setDiscoverAiMode(true);
-                    document.getElementById('aiPromptInput')?.focus();
-                    return;
-                }
-                this.setDiscoverAiMode(false, mode);
+                const mode = btn.dataset.mode || 'all';
+                this.searchType = mode;
+                document.querySelectorAll('.search-mode-tabs .mode-btn').forEach(b => {
+                    b.classList.toggle('active', b.dataset.mode === mode);
+                });
                 const q = document.getElementById('searchInput').value.trim();
                 const c = document.getElementById('consoleFilter').value;
                 if (q || c !== 'all') this.performSearch(1);
@@ -391,7 +394,6 @@ class Central360 {
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') {
                 this.closeProfileMenu();
-                this.closeAppNavMenu();
                 document.querySelectorAll('.modal.active').forEach(m => m.classList.remove('active'));
             }
         });
@@ -399,23 +401,19 @@ class Central360 {
 
     switchView(viewName) {
         this.activeView = viewName;
-        document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.view === viewName));
+        document.querySelectorAll('.nav-tab').forEach(b => {
+            const isActive = b.dataset.view === viewName;
+            b.classList.toggle('active', isActive);
+            b.setAttribute('aria-selected', String(isActive));
+        });
         const map = {
             discover: 'viewDiscover',
+            ai: 'viewAiChat',
             queue: 'viewQueue',
             library: 'viewLibrary',
             import: 'viewImport',
             builder: 'viewBuilder',
         };
-        const labels = {
-            discover: 'Discover',
-            queue: 'Queue',
-            library: 'Library',
-            import: 'Import',
-            builder: 'Drive Builder',
-        };
-        const labelEl = document.getElementById('activeViewLabel');
-        if (labelEl) labelEl.textContent = labels[viewName] || 'Discover';
 
         Object.entries(map).forEach(([k, id]) => {
             const el = document.getElementById(id);
@@ -423,6 +421,14 @@ class Central360 {
         });
         const dock = document.getElementById('floatingDownloadDock');
         if (dock) dock.style.display = viewName === 'discover' ? 'flex' : 'none';
+        if (viewName === 'ai') {
+            this.applyAiUiState();
+            const inp = document.getElementById('aiPromptInput');
+            if (inp && this.aiSettings?.enabled && this.aiSettings?.model) {
+                setTimeout(() => inp.focus(), 40);
+            }
+            this.scrollAiChatToBottom(false);
+        }
         if (viewName === 'queue') {
             this.loadQueue();
         }
@@ -432,11 +438,6 @@ class Central360 {
             this.stopAssetPoll();
         }
         if (viewName === 'builder') this.loadDetectedDrives();
-    }
-
-    closeAppNavMenu() {
-        document.getElementById('appNavMenu')?.classList.remove('open');
-        document.getElementById('appNavTrigger')?.setAttribute('aria-expanded', 'false');
     }
 
     closeProfileMenu() {
@@ -1224,6 +1225,7 @@ class Central360 {
         if (badge) {
             badge.textContent = pendingOrPaused > 99 ? '99+' : String(pendingOrPaused);
             badge.style.display = pendingOrPaused > 0 ? 'inline-flex' : 'none';
+            badge.classList.toggle('paused', this.queuePaused && counts.active === 0);
         }
         const hdrChip = document.getElementById('headerQueueChip');
         if (hdrChip) {
@@ -2661,30 +2663,11 @@ class Central360 {
         }
     }
 
-    /** Switch Discover's single search card smoothly between Internet Archive search and Ask AI mode. */
-    setDiscoverAiMode(isAi, standardMode = null) {
-        this.aiModeActive = Boolean(isAi && this.aiSettings?.enabled);
-        if (!this.aiModeActive && standardMode) {
-            this.searchType = standardMode;
-        }
-        const activeMode = this.aiModeActive ? 'ai' : (this.searchType || 'all');
-        document.querySelectorAll('.search-mode-tabs .mode-btn').forEach(b => {
-            b.classList.toggle('active', b.dataset.mode === activeMode);
-        });
-        const stdBlock = document.getElementById('standardSearchBlock');
-        const aiBlock = document.getElementById('aiSearchBlock');
-        const stdMeta = document.getElementById('discoverSearchMeta');
-        const aiMeta = document.getElementById('discoverAiMeta');
-        if (stdBlock) stdBlock.style.display = this.aiModeActive ? 'none' : 'block';
-        if (aiBlock) aiBlock.style.display = this.aiModeActive ? 'block' : 'none';
-        if (stdMeta) stdMeta.style.display = this.aiModeActive ? 'none' : 'flex';
-        if (aiMeta) aiMeta.style.display = this.aiModeActive ? 'flex' : 'none';
-    }
-
-    /** Quietly show or hide AI affordances based on the master `enabled` lever. */
+    /** Update AI status badges, nav indicator, and AI Chat setup vs. active view. */
     applyAiUiState() {
         const enabled = Boolean(this.aiSettings && this.aiSettings.enabled);
         const modelName = (this.aiSettings && this.aiSettings.model) || '';
+        const ready = enabled && Boolean(modelName);
 
         const menuPill = document.getElementById('aiMenuStatusPill');
         if (menuPill) {
@@ -2692,21 +2675,62 @@ class Central360 {
             menuPill.classList.toggle('on', enabled);
         }
 
-        const aiTab = document.getElementById('aiModeTab');
-        if (aiTab) aiTab.style.display = enabled ? 'inline-flex' : 'none';
+        const navDot = document.getElementById('aiNavDot');
+        if (navDot) {
+            navDot.classList.toggle('on', ready);
+            navDot.title = ready
+                ? `AI Chat ready (${modelName})`
+                : (enabled ? 'AI enabled — select a model in AI Settings' : 'AI Assistant is OFF');
+        }
+
+        const statusDot = document.getElementById('aiModelStatusDot');
+        if (statusDot) {
+            statusDot.classList.toggle('off', !ready);
+        }
 
         const libSortBtn = document.getElementById('aiSortLibraryBtn');
         if (libSortBtn) libSortBtn.style.display = enabled ? 'inline-flex' : 'none';
 
         const modelBadge = document.getElementById('aiActiveModelBadge');
         if (modelBadge) {
-            const shortModel = modelName ? modelName.split('/').pop() : 'Set Model';
+            const shortModel = !enabled
+                ? 'AI Off'
+                : (modelName ? modelName.split('/').pop() : 'Select Model');
             modelBadge.textContent = shortModel;
-            modelBadge.title = modelName || 'Open AI Settings to attach a model';
+            modelBadge.title = ready
+                ? `Active model: ${modelName} (click to configure)`
+                : 'Open AI Settings to enable and select a model';
         }
 
-        if (!enabled && this.aiModeActive) {
-            this.setDiscoverAiMode(false, this.searchType || 'all');
+        const setupCard = document.getElementById('aiChatSetupCard');
+        const setupTitle = document.getElementById('aiSetupTitle');
+        const setupDesc = document.getElementById('aiSetupDesc');
+        const messagesEl = document.getElementById('aiChatMessages');
+        const composerEl = document.getElementById('aiChatComposer');
+        const clearBtn = document.getElementById('aiClearChatBtn');
+
+        if (setupCard && messagesEl && composerEl) {
+            if (!ready) {
+                setupCard.style.display = 'flex';
+                messagesEl.style.display = 'none';
+                composerEl.style.display = 'none';
+                if (clearBtn) clearBtn.style.display = 'none';
+                if (setupTitle) {
+                    setupTitle.textContent = enabled ? 'No AI model selected' : 'AI Assistant is turned off';
+                }
+                if (setupDesc) {
+                    setupDesc.textContent = enabled
+                        ? 'Open AI Settings, click "Test & Load Models", pick a model, and save to start chatting.'
+                        : 'Connect a local LM Studio, Ollama, or OpenAI-compatible model to chat, ask Xbox 360 & retro questions, and run library tools.';
+                }
+            } else {
+                setupCard.style.display = 'none';
+                messagesEl.style.display = 'flex';
+                composerEl.style.display = 'block';
+                if (clearBtn) {
+                    clearBtn.style.display = this.aiChatMessages.length > 0 ? 'inline-flex' : 'none';
+                }
+            }
         }
     }
 
@@ -2826,7 +2850,7 @@ class Central360 {
             this.updateAiModalSummary(this.aiSettings.enabled);
             if (fb) {
                 fb.textContent = this.aiSettings.enabled
-                    ? 'Saved · "Ask AI" is now available in Discover.'
+                    ? (this.aiSettings.model ? 'Saved · AI Chat is ready.' : 'Saved · Select a model to start chatting.')
                     : 'Saved · AI Assistant is turned off.';
                 fb.className = 'hint-line success';
             }
@@ -2880,16 +2904,268 @@ class Central360 {
         }
     }
 
-    clearAiChat() {
+    autoResizeAiInput() {
+        const inp = document.getElementById('aiPromptInput');
+        if (!inp) return;
+        inp.style.height = 'auto';
+        inp.style.height = `${Math.min(inp.scrollHeight, 160)}px`;
+    }
+
+    scrollAiChatToBottom(smooth = true) {
+        const box = document.getElementById('aiChatMessages');
+        if (!box) return;
+        box.scrollTo({
+            top: box.scrollHeight,
+            behavior: smooth ? 'smooth' : 'auto',
+        });
+    }
+
+    formatAiMarkdown(rawText) {
+        const text = String(rawText || '');
+        if (!text.trim()) return '';
+
+        const codeBlocks = [];
+        let working = text.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+            const idx = codeBlocks.length;
+            codeBlocks.push(`<pre><code>${this.escapeHtml(code.replace(/\n$/, ''))}</code></pre>`);
+            return `\u0000CODEBLOCK_${idx}\u0000`;
+        });
+
+        const renderInline = (str) => {
+            let out = this.escapeHtml(str);
+            out = out.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+            out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+            out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+            return out;
+        };
+
+        const lines = working.split(/\r?\n/);
+        const htmlParts = [];
+        let i = 0;
+
+        while (i < lines.length) {
+            const line = lines[i];
+            const trimmed = line.trim();
+
+            if (!trimmed) {
+                i++;
+                continue;
+            }
+
+            const cbMatch = trimmed.match(/^\u0000CODEBLOCK_(\d+)\u0000$/);
+            if (cbMatch) {
+                htmlParts.push(codeBlocks[Number(cbMatch[1])]);
+                i++;
+                continue;
+            }
+
+            const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+            if (headingMatch) {
+                const tag = headingMatch[1].length <= 2 ? 'h3' : 'h4';
+                htmlParts.push(`<${tag}>${renderInline(headingMatch[2])}</${tag}>`);
+                i++;
+                continue;
+            }
+
+            if (trimmed.startsWith('> ')) {
+                const quoteLines = [];
+                while (i < lines.length && lines[i].trim().startsWith('> ')) {
+                    quoteLines.push(renderInline(lines[i].trim().slice(2)));
+                    i++;
+                }
+                htmlParts.push(`<blockquote>${quoteLines.join('<br>')}</blockquote>`);
+                continue;
+            }
+
+            if (/^[-*•]\s+/.test(trimmed)) {
+                const items = [];
+                while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+                    items.push(`<li>${renderInline(lines[i].trim().replace(/^[-*•]\s+/, ''))}</li>`);
+                    i++;
+                }
+                htmlParts.push(`<ul>${items.join('')}</ul>`);
+                continue;
+            }
+
+            if (/^\d+\.\s+/.test(trimmed)) {
+                const items = [];
+                while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+                    items.push(`<li>${renderInline(lines[i].trim().replace(/^\d+\.\s+/, ''))}</li>`);
+                    i++;
+                }
+                htmlParts.push(`<ol>${items.join('')}</ol>`);
+                continue;
+            }
+
+            const paraLines = [];
+            while (
+                i < lines.length
+                && lines[i].trim()
+                && !/^\u0000CODEBLOCK_(\d+)\u0000$/.test(lines[i].trim())
+                && !/^(#{1,4})\s+/.test(lines[i].trim())
+                && !lines[i].trim().startsWith('> ')
+                && !/^[-*•]\s+/.test(lines[i].trim())
+                && !/^\d+\.\s+/.test(lines[i].trim())
+            ) {
+                paraLines.push(renderInline(lines[i]));
+                i++;
+            }
+            if (paraLines.length > 0) {
+                htmlParts.push(`<p>${paraLines.join('<br>')}</p>`);
+            }
+        }
+
+        let rendered = htmlParts.join('');
+        rendered = rendered.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_, idx) => codeBlocks[Number(idx)] || '');
+        return rendered;
+    }
+
+    _buildAiStepsHtml(steps, openByDefault = false) {
+        if (!steps || steps.length === 0) return '';
+        const count = steps.length;
+        const rows = steps.map(s => {
+            const ms = Number(s.elapsed_ms);
+            const timeLabel = ms > 0 ? (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`) : '';
+            return `
+                <div class="ai-step-row ${s.ok ? '' : 'err'}">
+                    <span class="step-dot"></span>
+                    <span><strong>${this.escapeHtml(s.tool)}</strong> — ${this.escapeHtml(s.summary)}</span>
+                    ${timeLabel ? `<span class="ai-step-time">${timeLabel}</span>` : ''}
+                </div>
+            `;
+        }).join('');
+        return `
+            <details class="ai-steps-details"${openByDefault ? ' open' : ''}>
+                <summary>Used ${count} tool${count === 1 ? '' : 's'}</summary>
+                <div class="ai-steps-list">${rows}</div>
+            </details>
+        `;
+    }
+
+    _renderAiMessageElement(msg) {
+        const timeStr = msg.timestamp
+            ? new Date(msg.timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+            : '';
+
+        if (msg.role === 'user') {
+            return `
+                <div class="ai-msg ai-msg-user" data-msg-id="${this.escapeHtml(msg.id)}">
+                    <div class="ai-msg-bubble">${this.escapeHtml(msg.content)}</div>
+                    ${timeStr ? `<span class="ai-msg-meta">${this.escapeHtml(timeStr)}</span>` : ''}
+                </div>
+            `;
+        }
+
+        const isRunning = msg.status === 'running' || msg.status === 'cancelling';
+        const stageHtml = isRunning
+            ? `<div class="ai-stage-bar"><span class="spinner"></span><span>${this.escapeHtml(msg.stage || 'Thinking...')}</span></div>`
+            : '';
+        const stepsHtml = this._buildAiStepsHtml(msg.steps, isRunning);
+
+        let bodyHtml = '';
+        if (msg.status === 'error') {
+            bodyHtml = `<div class="ai-reply-content"><span class="error-text">${this.escapeHtml(msg.error || 'Unknown AI error')}</span></div>`;
+        } else if (msg.content) {
+            bodyHtml = `<div class="ai-reply-content">${this.formatAiMarkdown(msg.content)}</div>`;
+        }
+
+        const actionPills = [];
+        if (msg.download_task_ids && msg.download_task_ids.length > 0) {
+            actionPills.push(`<button type="button" class="ai-msg-action-pill" data-goto-view="queue">View Download Queue &rarr;</button>`);
+        }
+        if (msg.library_changed || (msg.sorted_count && msg.sorted_count > 0)) {
+            actionPills.push(`<button type="button" class="ai-msg-action-pill success" data-goto-view="library">Open Library &rarr;</button>`);
+        }
+        const actionsHtml = actionPills.length > 0 ? `<div class="ai-msg-actions">${actionPills.join('')}</div>` : '';
+
+        return `
+            <div class="ai-msg ai-msg-assistant" data-msg-id="${this.escapeHtml(msg.id)}">
+                <div class="ai-msg-avatar" aria-hidden="true">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+                    </svg>
+                </div>
+                <div class="ai-msg-assistant-wrap">
+                    <div class="ai-msg-bubble">
+                        ${stageHtml}
+                        ${stepsHtml}
+                        ${bodyHtml}
+                        ${actionsHtml}
+                    </div>
+                    ${timeStr && !isRunning ? `<span class="ai-msg-meta">${this.escapeHtml(timeStr)}</span>` : ''}
+                </div>
+            </div>
+        `;
+    }
+
+    renderAiChatMessages(scroll = true) {
+        const container = document.getElementById('aiChatMessages');
+        const clearBtn = document.getElementById('aiClearChatBtn');
+        if (!container) return;
+
+        const hasMessages = this.aiChatMessages.length > 0;
+        if (clearBtn) {
+            const ready = Boolean(this.aiSettings?.enabled && this.aiSettings?.model);
+            clearBtn.style.display = (ready && hasMessages) ? 'inline-flex' : 'none';
+        }
+
+        let welcomeEl = document.getElementById('aiChatWelcome');
+        container.querySelectorAll('.ai-msg').forEach(el => el.remove());
+
+        if (!hasMessages) {
+            if (welcomeEl) welcomeEl.style.display = 'flex';
+            return;
+        }
+
+        if (welcomeEl) welcomeEl.style.display = 'none';
+        const html = this.aiChatMessages.map(m => this._renderAiMessageElement(m)).join('');
+        container.insertAdjacentHTML('beforeend', html);
+
+        if (scroll) this.scrollAiChatToBottom(true);
+    }
+
+    _updateAiMessageInDom(msg) {
+        const container = document.getElementById('aiChatMessages');
+        if (!container) return;
+        const existing = container.querySelector(`.ai-msg[data-msg-id="${msg.id}"]`);
+        const wasNearBottom = (container.scrollHeight - container.scrollTop - container.clientHeight) < 120;
+        const prevDetailsOpen = existing?.querySelector('.ai-steps-details')?.open;
+
+        const temp = document.createElement('div');
+        temp.innerHTML = this._renderAiMessageElement(msg).trim();
+        const nextEl = temp.firstElementChild;
+        if (prevDetailsOpen !== undefined && nextEl) {
+            const det = nextEl.querySelector('.ai-steps-details');
+            if (det && msg.status === 'running') det.open = prevDetailsOpen;
+        }
+
+        if (existing && nextEl) {
+            existing.replaceWith(nextEl);
+        } else if (nextEl) {
+            container.appendChild(nextEl);
+        }
+
+        if (wasNearBottom) this.scrollAiChatToBottom(false);
+    }
+
+    async clearAiChat() {
+        if (this.aiPollTimer) {
+            await this.cancelAiRun();
+            clearInterval(this.aiPollTimer);
+            this.aiPollTimer = null;
+        }
+        this.aiRunId = null;
+        this._activeAiMsgId = null;
         this.aiChatHistory = [];
-        document.getElementById('aiResponseBox').style.display = 'none';
-        const det = document.getElementById('aiStepsDetails');
-        if (det) { det.style.display = 'none'; det.open = false; }
-        document.getElementById('aiStepsList').innerHTML = '';
-        document.getElementById('aiReplyContent').textContent = '';
-        document.getElementById('aiClearChatBtn').style.display = 'none';
-        const chips = document.getElementById('aiQuickChips');
-        if (chips) chips.style.display = 'flex';
+        this.aiChatMessages = [];
+        const runBtn = document.getElementById('aiRunBtn');
+        const cancelBtn = document.getElementById('aiCancelBtn');
+        const statusEl = document.getElementById('aiComposerStatus');
+        if (runBtn) runBtn.disabled = false;
+        if (cancelBtn) cancelBtn.style.display = 'none';
+        if (statusEl) statusEl.textContent = '';
+        this.renderAiChatMessages(false);
+        document.getElementById('aiPromptInput')?.focus();
     }
 
     async runAiPrompt(overridePrompt = null) {
@@ -2907,7 +3183,7 @@ class Central360 {
         const prompt = (overridePrompt !== null ? overridePrompt : (inp?.value || '')).trim();
         if (!prompt) return;
 
-        if (!this.aiModeActive) this.setDiscoverAiMode(true);
+        if (this.activeView !== 'ai') this.switchView('ai');
 
         if (this.aiPollTimer) {
             await this.cancelAiRun();
@@ -2915,27 +3191,45 @@ class Central360 {
             this.aiPollTimer = null;
         }
 
-        const respBox = document.getElementById('aiResponseBox');
-        const stageBar = document.getElementById('aiStageBar');
-        const stepsDet = document.getElementById('aiStepsDetails');
-        const stepsList = document.getElementById('aiStepsList');
-        const replyEl = document.getElementById('aiReplyContent');
+        if (inp) {
+            inp.value = '';
+            this.autoResizeAiInput();
+        }
+
+        const nowIso = new Date().toISOString();
+        const userMsg = {
+            id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            role: 'user',
+            content: prompt,
+            timestamp: nowIso,
+        };
+        const assistantMsg = {
+            id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            role: 'assistant',
+            content: '',
+            status: 'running',
+            stage: 'Connecting to AI model...',
+            steps: [],
+            error: '',
+            download_task_ids: [],
+            sorted_count: 0,
+            library_changed: false,
+            timestamp: nowIso,
+        };
+
+        this.aiChatMessages.push(userMsg, assistantMsg);
+        this._activeAiMsgId = assistantMsg.id;
+        this.renderAiChatMessages(true);
+
         const runBtn = document.getElementById('aiRunBtn');
         const cancelBtn = document.getElementById('aiCancelBtn');
-        const clearBtn = document.getElementById('aiClearChatBtn');
-        const chips = document.getElementById('aiQuickChips');
-
-        respBox.style.display = 'flex';
-        stageBar.style.display = 'flex';
-        stageBar.innerHTML = '<span class="spinner"></span><span>Connecting to AI model...</span>';
-        if (stepsDet) { stepsDet.style.display = 'none'; stepsDet.open = false; }
-        stepsList.innerHTML = '';
-        replyEl.textContent = '';
-        runBtn.disabled = true;
-        cancelBtn.style.display = 'inline-flex';
-        cancelBtn.disabled = false;
-        clearBtn.style.display = 'inline-flex';
-        if (chips) chips.style.display = 'none';
+        const statusEl = document.getElementById('aiComposerStatus');
+        if (runBtn) runBtn.disabled = true;
+        if (cancelBtn) {
+            cancelBtn.style.display = 'inline-flex';
+            cancelBtn.disabled = false;
+        }
+        if (statusEl) statusEl.textContent = 'Responding...';
 
         try {
             const res = await fetch('/api/ai/run', {
@@ -2949,10 +3243,13 @@ class Central360 {
             this._lastAiPrompt = prompt;
             this.pollAiRun();
         } catch (err) {
-            stageBar.style.display = 'none';
-            replyEl.innerHTML = `<span class="error-text">${this.escapeHtml(err.message)}</span>`;
-            runBtn.disabled = false;
-            cancelBtn.style.display = 'none';
+            assistantMsg.status = 'error';
+            assistantMsg.error = err.message;
+            assistantMsg.timestamp = new Date().toISOString();
+            this._updateAiMessageInDom(assistantMsg);
+            if (runBtn) runBtn.disabled = false;
+            if (cancelBtn) cancelBtn.style.display = 'none';
+            if (statusEl) statusEl.textContent = '';
         }
     }
 
@@ -2965,59 +3262,83 @@ class Central360 {
 
     pollAiRun() {
         if (!this.aiRunId) return;
+        const targetMsgId = this._activeAiMsgId;
         const poll = async () => {
             try {
                 const res = await fetch(`/api/ai/status/${encodeURIComponent(this.aiRunId)}`);
-                if (!res.ok) { clearInterval(this.aiPollTimer); this.aiPollTimer = null; return; }
+                if (!res.ok) {
+                    clearInterval(this.aiPollTimer);
+                    this.aiPollTimer = null;
+                    this.aiRunId = null;
+                    const runBtn = document.getElementById('aiRunBtn');
+                    const cancelBtn = document.getElementById('aiCancelBtn');
+                    const statusEl = document.getElementById('aiComposerStatus');
+                    if (runBtn) runBtn.disabled = false;
+                    if (cancelBtn) cancelBtn.style.display = 'none';
+                    if (statusEl) statusEl.textContent = '';
+                    const lostMsg = this.aiChatMessages.find(m => m.id === targetMsgId);
+                    if (lostMsg && (lostMsg.status === 'running' || lostMsg.status === 'cancelling')) {
+                        lostMsg.status = 'error';
+                        lostMsg.error = 'Lost connection to AI run.';
+                        this._updateAiMessageInDom(lostMsg);
+                    }
+                    return;
+                }
                 const data = await res.json();
 
-                const stageBar = document.getElementById('aiStageBar');
-                const stepsDet = document.getElementById('aiStepsDetails');
-                const stepsSummary = document.getElementById('aiStepsSummary');
-                const stepsList = document.getElementById('aiStepsList');
-                const replyEl = document.getElementById('aiReplyContent');
-
-                if (data.steps && data.steps.length > 0) {
-                    if (stepsDet) stepsDet.style.display = 'block';
-                    if (stepsSummary) stepsSummary.textContent = `${data.steps.length} action${data.steps.length === 1 ? '' : 's'} completed`;
-                    stepsList.innerHTML = data.steps.map(s => `
-                        <div class="ai-step-row ${s.ok ? '' : 'err'}">
-                            <span class="step-dot"></span>
-                            <span><strong>${this.escapeHtml(s.tool)}</strong> — ${this.escapeHtml(s.summary)}</span>
-                        </div>
-                    `).join('');
+                const msg = this.aiChatMessages.find(m => m.id === targetMsgId);
+                if (!msg) {
+                    clearInterval(this.aiPollTimer);
+                    this.aiPollTimer = null;
+                    return;
                 }
 
+                msg.steps = Array.isArray(data.steps) ? data.steps : [];
+                msg.stage = data.stage || 'Working...';
+                msg.status = data.status;
+
                 if (data.status === 'running' || data.status === 'cancelling') {
-                    stageBar.style.display = 'flex';
-                    stageBar.innerHTML = `<span class="spinner"></span><span>${this.escapeHtml(data.stage || 'Working...')}</span>`;
+                    this._updateAiMessageInDom(msg);
                     return;
                 }
 
                 clearInterval(this.aiPollTimer);
                 this.aiPollTimer = null;
-                stageBar.style.display = 'none';
-                document.getElementById('aiRunBtn').disabled = false;
-                document.getElementById('aiCancelBtn').style.display = 'none';
+                this.aiRunId = null;
+
+                const runBtn = document.getElementById('aiRunBtn');
+                const cancelBtn = document.getElementById('aiCancelBtn');
+                const statusEl = document.getElementById('aiComposerStatus');
+                if (runBtn) runBtn.disabled = false;
+                if (cancelBtn) cancelBtn.style.display = 'none';
+                if (statusEl) statusEl.textContent = '';
+
+                msg.timestamp = new Date().toISOString();
+                msg.download_task_ids = Array.isArray(data.download_task_ids) ? data.download_task_ids : [];
+                msg.sorted_count = data.sorted_count || 0;
+                msg.library_changed = Boolean(data.library_changed);
 
                 if (data.status === 'error') {
-                    replyEl.innerHTML = `<span class="error-text">${this.escapeHtml(data.error || 'Unknown AI error')}</span>`;
+                    msg.error = data.error || 'Unknown AI error';
+                    this._updateAiMessageInDom(msg);
                     return;
                 }
 
                 const replyText = data.reply || 'Done.';
-                replyEl.textContent = replyText;
+                msg.content = replyText;
+                this._updateAiMessageInDom(msg);
 
                 if (data.status === 'completed' && this._lastAiPrompt) {
                     this.aiChatHistory.push({ role: 'user', content: this._lastAiPrompt });
                     this.aiChatHistory.push({ role: 'assistant', content: replyText });
-                    if (this.aiChatHistory.length > 10) this.aiChatHistory = this.aiChatHistory.slice(-10);
+                    if (this.aiChatHistory.length > 24) this.aiChatHistory = this.aiChatHistory.slice(-24);
                 }
 
-                if (data.download_task_ids && data.download_task_ids.length > 0) {
-                    this.attachToDownloadTask(data.download_task_ids[data.download_task_ids.length - 1]);
+                if (msg.download_task_ids.length > 0) {
+                    this.loadQueue();
+                    this.attachToDownloadTask(msg.download_task_ids[msg.download_task_ids.length - 1]);
                 }
-                if (data.library_changed || data.sorted_count > 0) {
+                if (msg.library_changed || msg.sorted_count > 0) {
                     this.loadLibrary();
                 }
             } catch (err) {
@@ -3025,7 +3346,7 @@ class Central360 {
             }
         };
         poll();
-        this.aiPollTimer = setInterval(poll, 900);
+        this.aiPollTimer = setInterval(poll, 800);
     }
 
     // ============ PICKERS & UTILS ============

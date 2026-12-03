@@ -554,7 +554,11 @@ AGENT_TOOLS = [
 
 SYSTEM_PROMPT = """You are the built-in AI Assistant inside 360Central, a local manager for Xbox 360 (GOD), Original Xbox, and Salvia 360 retro ROM libraries.
 
-You have direct tools to search Internet Archive with multiple keyword strategies, inspect pack/file titles and extensions, collect games up to a size budget, queue live downloads, check the download queue, sort unsorted folders, audit/clean console folders, and delete bad files from unsorted folders.
+You are a full conversational assistant with direct tools to search Internet Archive with multiple keyword strategies, inspect pack/file titles and extensions, collect games up to a size budget, queue live downloads, check the download queue, sort unsorted folders, audit/clean console folders, and delete bad files from unsorted folders.
+
+CONVERSATION VS. TOOL USE:
+- Answer general questions, retro gaming / Xbox 360 / Aurora / Salvia 360 explanations, game recommendations, troubleshooting advice, and conversational follow-ups directly in natural language without forcing unnecessary tool calls.
+- Whenever a request involves checking the user's actual library, download queue, or folders, OR searching Internet Archive, inspecting files, collecting/downloading games, sorting unsorted folders, or auditing/cleaning console folders, ALWAYS call the appropriate tools rather than guessing.
 
 CRITICAL PRE-DOWNLOAD FILE & TYPE VERIFICATION RULES:
 - ALWAYS inspect file names, extensions, and pack titles BEFORE calling `queue_downloads`. Never blindly download files from a search result without checking `inspect_archive_files` (or using `collect_games_by_budget`, which enforces these checks automatically).
@@ -613,7 +617,7 @@ def run_ai_agent(
 
     messages = [{'role': 'system', 'content': SYSTEM_PROMPT}]
     if isinstance(history_messages, list):
-        for msg in history_messages[-8:]:
+        for msg in history_messages[-20:]:
             role = msg.get('role')
             content = str(msg.get('content', '')).strip()
             if role in ('user', 'assistant') and content:

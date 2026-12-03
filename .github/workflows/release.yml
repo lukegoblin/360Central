@@ -85,18 +85,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          cat <<EOF > release_notes.md
-          Native desktop builds of **360Central ${RELEASE_TAG}** for Windows and macOS:
+          RELEASE_TITLE="360Central $(echo "$RELEASE_TAG" | sed -E 's/-(beta|BETA)$/ BETA/; s/-(alpha|ALPHA)$/ ALPHA/; s/-(rc|RC)([0-9]*)$/ RC\2/')"
+          TAG_NOTES="$(git tag -l --format='%(contents)' "$RELEASE_TAG" | sed '/^[[:space:]]*$/d')"
+          {
+            if [ -n "$TAG_NOTES" ]; then
+              echo "$TAG_NOTES"
+              echo ""
+              echo "---"
+              echo ""
+            fi
+            cat <<EOF
+          Native desktop builds of **${RELEASE_TITLE}** for Windows and macOS:
 
           - **Windows (\`360Central.exe\`)**: Standalone native dark Windows desktop app (embedded Microsoft Edge WebView2, 360Central title-bar/taskbar/tray icon, native Explorer pickers, portable mode, and one-click Administrator restart for FAT32 Drive Builder).
           - **macOS (\`360Central.dmg\`)**: Native Cocoa + \`WKWebView\` \`.app\` bundle (drag **360Central** to **Applications**; on first launch right-click → **Open** if Gatekeeper prompts).
           EOF
+          } > release_notes.md
+
+          PRERELEASE_FLAG=""
+          if echo "$RELEASE_TAG" | grep -qiE '(alpha|beta|rc)'; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" release-assets/360Central.exe release-assets/360Central.dmg --clobber
           else
             gh release create "$RELEASE_TAG" \
               release-assets/360Central.exe \
               release-assets/360Central.dmg \
-              --title "360Central $RELEASE_TAG" \
-              --notes-file release_notes.md
+              --title "$RELEASE_TITLE" \
+              --notes-file release_notes.md \
+              $PRERELEASE_FLAG
           fi
