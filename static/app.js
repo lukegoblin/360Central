@@ -21,14 +21,16 @@ class Central360 {
         this.libraryItems = [];
         this.selectedLibraryItem = null;
 
-        this.selectedItems = new Map(); // identifier -> Map(filename -> { console, searchConsole })
+        this.selectedItems = new Map(); // identifier -> Map(filename -> { console, searchConsole, size })
         this.loadedItemFiles = new Map();
+        this.loadedArchiveContents = new Map(); // `${identifier}::${archive}` -> state
         this.currentModalIdentifier = null;
         this.currentDownloadTask = null;
         this.pollInterval = null;
         this._startingDownload = false;
         this._uniqueExtMap = null;
         this._filterTimers = {};
+        this._archiveFilterTimers = {};
         this._modalFilterTimer = null;
         this._searchRequestSeq = 0;
         this.assetCacheBust = 0;
@@ -42,6 +44,7 @@ class Central360 {
         this.aiSettings = { enabled: false, provider: 'lmstudio', base_url: 'http://127.0.0.1:1234/v1', api_key: '', model: '', temperature: 0.2, max_steps: 8, auto_sort_fallback: true };
         this.aiRunId = null;
         this.aiPollTimer = null;
+        this.aiEventSource = null;
         this.aiChatHistory = [];
         this.aiChatMessages = [];
         this._activeAiMsgId = null;
@@ -192,6 +195,7 @@ class Central360 {
             this.lastSearchConsole = newConsole;
             this.deselectAll();
             this.loadedItemFiles.clear();
+            this.loadedArchiveContents.clear();
             document.querySelectorAll('#resultsContainer .result-files').forEach(div => {
                 div.style.display = 'none';
                 div.innerHTML = '';
@@ -669,6 +673,231 @@ class Central360 {
         }
     }
 
+    _archiveCacheKey(identifier, archiveName) {
+        return `${identifier}::${archiveName}`;
+    }
+
+    _splitArchivePath(filename) {
+        const norm = String(filename || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!norm.includes('/')) return { archive: '', inner: norm };
+        const parts = norm.split('/');
+        const exts = ['.tar.gz', '.tgz', '.zip', '.7z', '.rar', '.tar'];
+        for (let i = 0; i < parts.length - 1; i++) {
+            const low = parts[i].toLowerCase();
+            if (exts.some(ext => low.endsWith(ext))) {
+                return {
+                    archive: parts.slice(0, i + 1).join('/'),
+                    inner: parts.slice(i + 1).join('/'),
+                };
+            }
+        }
+        return { archive: '', inner: norm };
+    }
+
+    async loadArchiveContents(identifier, archiveName, opts = {}) {
+        const key = this._archiveCacheKey(identifier, archiveName);
+        const prev = this.loadedArchiveContents.get(key) || {};
+        const showAll = opts.showAll !== undefined ? opts.showAll : Boolean(prev.showAll);
+        const filter = opts.filter !== undefined ? opts.filter : (prev.filter || '');
+        const consoleVal = this.getActiveSearchConsole();
+        const params = new URLSearchParams({
+            archive: archiveName,
+            console: consoleVal,
+            game_only: showAll ? 'false' : 'true',
+            limit: '500',
+        });
+        if (filter) params.set('q', filter);
+
+        const res = await fetch(`/api/item/${encodeURIComponent(identifier)}/archive-contents?${params.toString()}`);
+        const data = await res.json();
+        if (!res.ok && res.status !== 403) {
+            throw new Error(data.error || 'Failed to browse archive contents');
+        }
+        const nextState = {
+            archive: archiveName,
+            open: opts.open !== undefined ? opts.open : true,
+            loading: false,
+            supported: Boolean(data.supported),
+            restricted: Boolean(data.restricted),
+            error: data.error || '',
+            files: data.files || [],
+            totalEntries: data.total_entries || 0,
+            matchedCount: data.matched_count || 0,
+            truncated: Boolean(data.truncated),
+            showAll,
+            filter,
+        };
+        this.loadedArchiveContents.set(key, nextState);
+        return nextState;
+    }
+
+    async toggleArchivePackBrowse(identifier, archiveName, context = 'inline') {
+        const key = this._archiveCacheKey(identifier, archiveName);
+        const existing = this.loadedArchiveContents.get(key);
+        const rerender = () => {
+            if (context === 'modal') this.renderModalFiles(identifier);
+            else this.renderItemFilesPanel(identifier);
+        };
+
+        if (existing && !existing.loading) {
+            existing.open = !existing.open;
+            rerender();
+            return;
+        }
+
+        this.loadedArchiveContents.set(key, {
+            archive: archiveName,
+            open: true,
+            loading: true,
+            supported: true,
+            restricted: false,
+            error: '',
+            files: [],
+            totalEntries: 0,
+            matchedCount: 0,
+            truncated: false,
+            showAll: false,
+            filter: '',
+        });
+        rerender();
+
+        try {
+            await this.loadArchiveContents(identifier, archiveName, { open: true, showAll: false, filter: '' });
+        } catch (err) {
+            this.loadedArchiveContents.set(key, {
+                archive: archiveName,
+                open: true,
+                loading: false,
+                supported: false,
+                restricted: false,
+                error: err.message,
+                files: [],
+                totalEntries: 0,
+                matchedCount: 0,
+                truncated: false,
+                showAll: false,
+                filter: '',
+            });
+        }
+        rerender();
+    }
+
+    async reloadArchiveContents(identifier, archiveName, opts, context = 'inline') {
+        const key = this._archiveCacheKey(identifier, archiveName);
+        const rerender = () => {
+            if (context === 'modal') this.renderModalFiles(identifier);
+            else this.renderItemFilesPanel(identifier);
+        };
+        try {
+            await this.loadArchiveContents(identifier, archiveName, { ...opts, open: true });
+        } catch (err) {
+            const st = this.loadedArchiveContents.get(key);
+            if (st) {
+                st.loading = false;
+                st.supported = false;
+                st.error = err.message;
+            }
+        }
+        rerender();
+    }
+
+    _renderArchivePackDrawerHtml(identifier, archiveName, context = 'inline') {
+        const key = this._archiveCacheKey(identifier, archiveName);
+        const st = this.loadedArchiveContents.get(key);
+        if (!st || !st.open) return '';
+
+        const idAttr = this.escapeHtml(identifier);
+        const archAttr = this.escapeHtml(archiveName);
+        const ctxAttr = this.escapeHtml(context);
+        const archBase = this.escapeHtml(archiveName.replace(/\\/g, '/').split('/').pop() || archiveName);
+
+        if (st.loading) {
+            return `
+                <div class="archive-pack-drawer" data-pack-key="${this.escapeHtml(key)}">
+                    <div class="loading-inline"><span class="spinner"></span> Opening ${archBase} on Internet Archive...</div>
+                </div>
+            `;
+        }
+
+        if (!st.supported) {
+            return `
+                <div class="archive-pack-drawer" data-pack-key="${this.escapeHtml(key)}">
+                    <div class="pack-unsupported-note">${this.escapeHtml(st.error || 'Remote browsing is not available for this archive.')}</div>
+                </div>
+            `;
+        }
+
+        const innerListHtml = st.files.length === 0
+            ? `<div class="empty-inline">No matching games inside ${archBase}. ${!st.showAll ? `<button type="button" class="btn btn-sm btn-outline" data-action="pack-show-all" data-identifier="${idAttr}" data-archive="${archAttr}" data-context="${ctxAttr}">Show All (${st.totalEntries})</button>` : ''}</div>`
+            : st.files.map(inf => {
+                const dlName = this.escapeHtml(inf.name);
+                const innerLabel = this.escapeHtml(inf.inner_path || inf.display_name || inf.name);
+                const det = this.detectConsole(inf.inner_path || inf.name);
+                const sz = Number(inf.size) || 0;
+                return `
+                    <div class="file-item pack-member-item">
+                        <input type="checkbox" class="file-checkbox pack-member-checkbox"
+                               data-identifier="${idAttr}" data-filename="${dlName}" data-console="${this.escapeHtml(det)}"
+                               data-size="${sz}" data-parent-archive="${archAttr}"
+                               ${this.isFileSelected(identifier, inf.name) ? 'checked' : ''}>
+                        <span class="file-name" title="${dlName}">${innerLabel}</span>
+                        <span class="file-size">${this.formatSize(sz)}</span>
+                        ${inf.extension ? `<span class="file-console">.${this.escapeHtml(inf.extension)}</span>` : ''}
+                    </div>
+                `;
+            }).join('');
+
+        return `
+            <div class="archive-pack-drawer" data-pack-key="${this.escapeHtml(key)}">
+                <div class="pack-drawer-toolbar">
+                    <span class="files-summary">Inside <strong>${archBase}</strong> &middot; ${st.files.length}${st.truncated ? ` / ${st.matchedCount}` : ''} shown (${st.totalEntries} total)</span>
+                    <div class="item-files-controls">
+                        <input type="text" class="item-file-filter pack-file-filter"
+                               placeholder="Filter games in pack..."
+                               value="${this.escapeHtml(st.filter)}"
+                               data-identifier="${idAttr}" data-archive="${archAttr}" data-context="${ctxAttr}">
+                        <label class="check-label">
+                            <input type="checkbox" class="pack-toggle-all"
+                                   data-identifier="${idAttr}" data-archive="${archAttr}" data-context="${ctxAttr}"
+                                   ${st.showAll ? 'checked' : ''}> All types
+                        </label>
+                        <button type="button" class="btn btn-sm btn-outline"
+                                data-action="select-pack-files"
+                                data-identifier="${idAttr}" data-archive="${archAttr}" data-context="${ctxAttr}">Select Shown</button>
+                    </div>
+                </div>
+                <div class="pack-file-list">${innerListHtml}</div>
+            </div>
+        `;
+    }
+
+    _renderFileRowHtml(identifier, file, context = 'inline') {
+        const idAttr = this.escapeHtml(identifier);
+        const fn = this.escapeHtml(file.name);
+        const detected = this.detectConsole(file.name);
+        const sz = Number(file.size) || 0;
+        const packState = file.browsable ? this.loadedArchiveContents.get(this._archiveCacheKey(identifier, file.name)) : null;
+        const isPackOpen = Boolean(packState && packState.open);
+        const browseBtn = file.browsable
+            ? `<button type="button" class="btn-browse-pack ${isPackOpen ? 'is-open' : ''}" data-action="browse-archive" data-identifier="${idAttr}" data-archive="${fn}" data-context="${this.escapeHtml(context)}" title="Open this ROM pack to pick & download individual games inside">${isPackOpen ? 'Hide Pack' : 'Open Pack'}</button>`
+            : '';
+        const drawerHtml = file.browsable ? this._renderArchivePackDrawerHtml(identifier, file.name, context) : '';
+        return `
+            <div class="file-row-wrap">
+                <div class="file-item">
+                    <input type="checkbox" class="file-checkbox"
+                           data-identifier="${idAttr}" data-filename="${fn}" data-console="${this.escapeHtml(detected)}" data-size="${sz}"
+                           ${this.isFileSelected(identifier, file.name) ? 'checked' : ''}>
+                    <span class="file-name" title="${fn}">${fn}</span>
+                    ${browseBtn}
+                    <span class="file-size">${this.formatSize(sz)}</span>
+                    ${file.extension ? `<span class="file-console">.${this.escapeHtml(file.extension)}</span>` : ''}
+                </div>
+                ${drawerHtml}
+            </div>
+        `;
+    }
+
     renderItemFilesPanel(identifier) {
         const filesDiv = document.getElementById(`files-${identifier}`);
         const state = this.loadedItemFiles.get(identifier);
@@ -682,20 +911,7 @@ class Central360 {
 
         const listHtml = files.length === 0
             ? `<div class="empty-inline">No matching files. ${!state.showAll ? `<button type="button" class="btn btn-sm btn-outline" data-action="show-all-files" data-identifier="${idAttr}">Show All (${state.totalItemFiles})</button>` : ''}</div>`
-            : files.map(file => {
-                const fn = this.escapeHtml(file.name);
-                const detected = this.detectConsole(file.name);
-                return `
-                    <div class="file-item">
-                        <input type="checkbox" class="file-checkbox"
-                               data-identifier="${idAttr}" data-filename="${fn}" data-console="${this.escapeHtml(detected)}"
-                               ${this.isFileSelected(identifier, file.name) ? 'checked' : ''}>
-                        <span class="file-name" title="${fn}">${fn}</span>
-                        <span class="file-size">${this.formatSize(file.size)}</span>
-                        ${file.extension ? `<span class="file-console">.${this.escapeHtml(file.extension)}</span>` : ''}
-                    </div>
-                `;
-            }).join('');
+            : files.map(file => this._renderFileRowHtml(identifier, file, 'inline')).join('');
 
         filesDiv.innerHTML = `
             ${restrictedBanner}
@@ -715,7 +931,7 @@ class Central360 {
         if (e.target.matches('input, label') || e.target.closest('[data-external-link]')) return;
         const actionEl = e.target.closest('[data-action]');
         if (!actionEl) return;
-        const { action, identifier } = actionEl.dataset;
+        const { action, identifier, archive, context } = actionEl.dataset;
         if (action === 'open-modal') {
             e.stopPropagation();
             this.openItemModal(identifier);
@@ -727,6 +943,15 @@ class Central360 {
         } else if (action === 'show-all-files') {
             e.stopPropagation();
             await this.reloadItemFiles(identifier, { showAll: true });
+        } else if (action === 'browse-archive') {
+            e.stopPropagation();
+            await this.toggleArchivePackBrowse(identifier, archive, context || 'inline');
+        } else if (action === 'select-pack-files') {
+            e.stopPropagation();
+            this.selectAllFilesInArchive(identifier, archive, context || 'inline');
+        } else if (action === 'pack-show-all') {
+            e.stopPropagation();
+            await this.reloadArchiveContents(identifier, archive, { showAll: true }, context || 'inline');
         }
     }
 
@@ -744,21 +969,43 @@ class Central360 {
                 this.updateModalDownloadButton();
             }
         } else if (target.classList.contains('file-checkbox')) {
-            this.toggleFile(target.dataset.identifier, target.dataset.filename, target.dataset.console, target.checked);
+            this.toggleFile(
+                target.dataset.identifier,
+                target.dataset.filename,
+                target.dataset.console,
+                target.checked,
+                target.dataset.size
+            );
         } else if (target.classList.contains('toggle-all-files')) {
             const id = target.dataset.identifier;
             await this.reloadItemFiles(id, { showAll: target.checked, filter: this.loadedItemFiles.get(id)?.filter || '' });
+        } else if (target.classList.contains('pack-toggle-all')) {
+            const { identifier, archive, context } = target.dataset;
+            await this.reloadArchiveContents(identifier, archive, { showAll: target.checked }, context || 'inline');
         }
     }
 
     handleResultsInput(e) {
+        if (e.target.classList.contains('pack-file-filter')) {
+            const { identifier, archive, context } = e.target.dataset;
+            const filterText = e.target.value;
+            const key = this._archiveCacheKey(identifier, archive);
+            clearTimeout(this._archiveFilterTimers[key]);
+            this._archiveFilterTimers[key] = setTimeout(async () => {
+                await this.reloadArchiveContents(identifier, archive, { filter: filterText }, context || 'inline');
+                const root = context === 'modal' ? document.getElementById('modalBody') : document.getElementById(`files-${identifier}`);
+                const inp = root?.querySelector(`.archive-pack-drawer[data-pack-key="${CSS.escape(key)}"] .pack-file-filter`);
+                if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+            }, 250);
+            return;
+        }
         if (!e.target.classList.contains('item-file-filter')) return;
         const id = e.target.dataset.identifier;
         const filterText = e.target.value;
         clearTimeout(this._filterTimers[id]);
         this._filterTimers[id] = setTimeout(async () => {
             await this.reloadItemFiles(id, { showAll: this.loadedItemFiles.get(id)?.showAll || false, filter: filterText });
-            const inp = document.getElementById(`files-${id}`)?.querySelector('.item-file-filter');
+            const inp = document.getElementById(`files-${id}`)?.querySelector('.item-file-filter:not(.pack-file-filter)');
             if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
         }, 300);
     }
@@ -780,13 +1027,22 @@ class Central360 {
         return null;
     }
 
-    toggleFile(id, filename, consoleKey, checked) {
+    toggleFile(id, filename, consoleKey, checked, size = 0) {
         if (!this.selectedItems.has(id)) this.selectedItems.set(id, new Map());
         const map = this.selectedItems.get(id);
         const searchConsole = this.getActiveSearchConsole();
         const effectiveConsole = searchConsole !== 'all' ? searchConsole : (consoleKey || this.detectConsole(filename));
-        if (checked) map.set(filename, { console: effectiveConsole, searchConsole });
-        else {
+        if (checked) {
+            // If selecting an individual game inside a pack, uncheck the outer archive so we don't download both
+            const split = this._splitArchivePath(filename);
+            if (split.archive && map.has(split.archive)) {
+                map.delete(split.archive);
+                document.querySelectorAll('.file-checkbox').forEach(cb => {
+                    if (cb.dataset.identifier === id && cb.dataset.filename === split.archive) cb.checked = false;
+                });
+            }
+            map.set(filename, { console: effectiveConsole, searchConsole, size: Number(size) || 0 });
+        } else {
             map.delete(filename);
             if (map.size === 0) this.selectedItems.delete(id);
         }
@@ -805,14 +1061,14 @@ class Central360 {
 
     selectAllFilesInItem(id) {
         const container = document.getElementById(`files-${id}`);
-        const cbs = container ? container.querySelectorAll('.file-checkbox') : [];
+        const cbs = container ? container.querySelectorAll('.file-checkbox:not(.pack-member-checkbox)') : [];
         const searchConsole = this.getActiveSearchConsole();
         if (!this.selectedItems.has(id)) this.selectedItems.set(id, new Map());
         const map = this.selectedItems.get(id);
         cbs.forEach(cb => {
             cb.checked = true;
             const effectiveConsole = searchConsole !== 'all' ? searchConsole : (cb.dataset.console || this.detectConsole(cb.dataset.filename));
-            map.set(cb.dataset.filename, { console: effectiveConsole, searchConsole });
+            map.set(cb.dataset.filename, { console: effectiveConsole, searchConsole, size: Number(cb.dataset.size) || 0 });
         });
         if (map.size === 0) this.selectedItems.delete(id);
         const parentCb = this.findResultCheckbox(id);
@@ -821,8 +1077,38 @@ class Central360 {
         this.updateModalDownloadButton();
     }
 
+    selectAllFilesInArchive(identifier, archiveName, context = 'inline') {
+        const key = this._archiveCacheKey(identifier, archiveName);
+        const root = context === 'modal' ? document.getElementById('modalBody') : document.getElementById(`files-${identifier}`);
+        const drawer = root?.querySelector(`.archive-pack-drawer[data-pack-key="${CSS.escape(key)}"]`);
+        const cbs = drawer ? drawer.querySelectorAll('.pack-member-checkbox') : [];
+        if (cbs.length === 0) return;
+
+        const searchConsole = this.getActiveSearchConsole();
+        if (!this.selectedItems.has(identifier)) this.selectedItems.set(identifier, new Map());
+        const map = this.selectedItems.get(identifier);
+        if (map.has(archiveName)) {
+            map.delete(archiveName);
+            document.querySelectorAll('.file-checkbox').forEach(cb => {
+                if (cb.dataset.identifier === identifier && cb.dataset.filename === archiveName) cb.checked = false;
+            });
+        }
+        cbs.forEach(cb => {
+            cb.checked = true;
+            const effectiveConsole = searchConsole !== 'all' ? searchConsole : (cb.dataset.console || this.detectConsole(cb.dataset.filename));
+            map.set(cb.dataset.filename, { console: effectiveConsole, searchConsole, size: Number(cb.dataset.size) || 0 });
+            document.querySelectorAll('.file-checkbox').forEach(other => {
+                if (other.dataset.identifier === identifier && other.dataset.filename === cb.dataset.filename) other.checked = true;
+            });
+        });
+        const parentCb = this.findResultCheckbox(identifier);
+        if (parentCb) parentCb.checked = map.size > 0;
+        this.updateDownloadButton();
+        this.updateModalDownloadButton();
+    }
+
     selectAllLoaded() {
-        const cbs = document.querySelectorAll('#resultsContainer .file-checkbox');
+        const cbs = document.querySelectorAll('#resultsContainer .file-checkbox:not(.pack-member-checkbox)');
         if (cbs.length === 0) {
             this.showNoticePopup('No Files Loaded', ['Expand a result first to load its files.']);
             return;
@@ -833,7 +1119,7 @@ class Central360 {
             const id = cb.dataset.identifier;
             if (!this.selectedItems.has(id)) this.selectedItems.set(id, new Map());
             const effectiveConsole = searchConsole !== 'all' ? searchConsole : (cb.dataset.console || this.detectConsole(cb.dataset.filename));
-            this.selectedItems.get(id).set(cb.dataset.filename, { console: effectiveConsole, searchConsole });
+            this.selectedItems.get(id).set(cb.dataset.filename, { console: effectiveConsole, searchConsole, size: Number(cb.dataset.size) || 0 });
         });
         document.querySelectorAll('.result-item').forEach(el => {
             const cb = el.querySelector('.result-checkbox');
@@ -916,19 +1202,7 @@ class Central360 {
         const idAttr = this.escapeHtml(identifier);
         const filesHtml = state.files.length === 0
             ? '<div class="empty-inline">No matching files.</div>'
-            : state.files.map(file => {
-                const fn = this.escapeHtml(file.name);
-                const det = this.detectConsole(file.name);
-                return `
-                    <div class="file-item">
-                        <input type="checkbox" class="file-checkbox" data-identifier="${idAttr}" data-filename="${fn}" data-console="${this.escapeHtml(det)}"
-                               ${this.isFileSelected(identifier, file.name) ? 'checked' : ''}>
-                        <span class="file-name" title="${fn}">${fn}</span>
-                        <span class="file-size">${this.formatSize(file.size)}</span>
-                        ${file.extension ? `<span class="file-console">.${this.escapeHtml(file.extension)}</span>` : ''}
-                    </div>
-                `;
-            }).join('');
+            : state.files.map(file => this._renderFileRowHtml(identifier, file, 'modal')).join('');
 
         document.getElementById('modalBody').innerHTML = `
             ${state.restricted ? '<div class="restricted-notice">Login-restricted archive: requires Internet Archive sign-in.</div>' : ''}
@@ -946,15 +1220,36 @@ class Central360 {
 
     async handleModalChange(e) {
         if (e.target.classList.contains('file-checkbox')) {
-            this.toggleFile(e.target.dataset.identifier, e.target.dataset.filename, e.target.dataset.console, e.target.checked);
+            this.toggleFile(
+                e.target.dataset.identifier,
+                e.target.dataset.filename,
+                e.target.dataset.console,
+                e.target.checked,
+                e.target.dataset.size
+            );
         } else if (e.target.classList.contains('modal-toggle-all')) {
             const id = e.target.dataset.identifier;
             await this.loadItemFiles(id, { showAll: e.target.checked, filter: this.loadedItemFiles.get(id)?.filter || '' });
             this.renderModalFiles(id);
+        } else if (e.target.classList.contains('pack-toggle-all')) {
+            const { identifier, archive } = e.target.dataset;
+            await this.reloadArchiveContents(identifier, archive, { showAll: e.target.checked }, 'modal');
         }
     }
 
     handleModalInput(e) {
+        if (e.target.classList.contains('pack-file-filter')) {
+            const { identifier, archive } = e.target.dataset;
+            const filterText = e.target.value;
+            const key = this._archiveCacheKey(identifier, archive);
+            clearTimeout(this._archiveFilterTimers[key]);
+            this._archiveFilterTimers[key] = setTimeout(async () => {
+                await this.reloadArchiveContents(identifier, archive, { filter: filterText }, 'modal');
+                const inp = document.querySelector(`#modalBody .archive-pack-drawer[data-pack-key="${CSS.escape(key)}"] .pack-file-filter`);
+                if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+            }, 250);
+            return;
+        }
         if (!e.target.classList.contains('modal-file-filter')) return;
         const id = e.target.dataset.identifier;
         const filterText = e.target.value;
@@ -967,17 +1262,35 @@ class Central360 {
         }, 300);
     }
 
-    handleModalClick(e) {
-        const btn = e.target.closest('[data-action="modal-select-all"]');
-        if (!btn) return;
-        const id = btn.dataset.identifier;
+    async handleModalClick(e) {
+        if (e.target.matches('input, label')) return;
+        const actionEl = e.target.closest('[data-action]');
+        if (!actionEl) return;
+        const { action, identifier, archive } = actionEl.dataset;
+        if (action === 'browse-archive') {
+            e.stopPropagation();
+            await this.toggleArchivePackBrowse(identifier, archive, 'modal');
+            return;
+        }
+        if (action === 'select-pack-files') {
+            e.stopPropagation();
+            this.selectAllFilesInArchive(identifier, archive, 'modal');
+            return;
+        }
+        if (action === 'pack-show-all') {
+            e.stopPropagation();
+            await this.reloadArchiveContents(identifier, archive, { showAll: true }, 'modal');
+            return;
+        }
+        if (action !== 'modal-select-all') return;
+        const id = identifier;
         const searchConsole = this.getActiveSearchConsole();
         if (!this.selectedItems.has(id)) this.selectedItems.set(id, new Map());
         const map = this.selectedItems.get(id);
-        document.querySelectorAll('#modalBody .file-checkbox').forEach(cb => {
+        document.querySelectorAll('#modalBody .file-checkbox:not(.pack-member-checkbox)').forEach(cb => {
             cb.checked = true;
             const effectiveConsole = searchConsole !== 'all' ? searchConsole : (cb.dataset.console || this.detectConsole(cb.dataset.filename));
-            map.set(cb.dataset.filename, { console: effectiveConsole, searchConsole });
+            map.set(cb.dataset.filename, { console: effectiveConsole, searchConsole, size: Number(cb.dataset.size) || 0 });
         });
         const parentCb = this.findResultCheckbox(id);
         if (parentCb) parentCb.checked = map.size > 0;
@@ -1004,6 +1317,7 @@ class Central360 {
                     identifier,
                     filename,
                     item_title: itemTitle,
+                    size: meta.size || 0,
                     console: meta.console,
                     search_console: meta.searchConsole,
                 });
@@ -1033,7 +1347,11 @@ class Central360 {
         document.getElementById('dlConfirmCount').textContent = String(list.length);
         const listEl = document.getElementById('dlConfirmFileList');
         listEl.innerHTML = list.slice(0, 60).map(item => {
+            const split = this._splitArchivePath(item.filename);
             const bn = item.filename.replace(/\\/g, '/').split('/').pop() || item.filename;
+            const packTag = split.archive
+                ? `<span class="pack-source-tag" title="Extracted from ${this.escapeHtml(split.archive)}">from ${this.escapeHtml(split.archive.split('/').pop())}</span>`
+                : '';
             const hint = this.detectConsole(item.filename);
             const hintLabel = (hint && hint !== 'unspecified' && this.consoleConfig[hint])
                 ? this.consoleConfig[hint].name
@@ -1041,6 +1359,7 @@ class Central360 {
             return `
                 <div class="file-item">
                     <span class="file-name" title="${this.escapeHtml(item.filename)}">${this.escapeHtml(bn)}</span>
+                    ${packTag}
                     <span class="file-console">${this.escapeHtml(hintLabel)}</span>
                 </div>
             `;
@@ -1437,6 +1756,7 @@ class Central360 {
                         <div class="list-row-top">
                             <span class="status-pill status-${this.escapeHtml(it.status)}">${this.escapeHtml(statusLabels[it.status] || it.status)}</span>
                             <span class="history-filename" title="${this.escapeHtml(it.filename)}">${this.escapeHtml(it.display_name)}</span>
+                            ${it.archive_source ? `<span class="pack-source-tag" title="Extracted from ${this.escapeHtml(it.archive_source)}">from ${this.escapeHtml(it.archive_source)}</span>` : ''}
                             <span class="file-console">${this.escapeHtml(it.console_name || 'Auto')}</span>
                         </div>
                         ${showBar ? `
@@ -3020,6 +3340,21 @@ class Central360 {
         return rendered;
     }
 
+    _buildAiThinkingHtml(reasoning, isRunning, hasReply) {
+        if (!reasoning || !reasoning.trim()) return '';
+        const activelyThinking = isRunning && !hasReply;
+        const label = activelyThinking ? 'Thinking...' : 'Thought process';
+        return `
+            <details class="ai-thinking-details${activelyThinking ? ' is-live' : ''}"${activelyThinking ? ' open' : ''}>
+                <summary>
+                    <span class="ai-thinking-dot"></span>
+                    <span>${label}</span>
+                </summary>
+                <div class="ai-thinking-body">${this.escapeHtml(reasoning)}</div>
+            </details>
+        `;
+    }
+
     _buildAiStepsHtml(steps, openByDefault = false) {
         if (!steps || steps.length === 0) return '';
         const count = steps.length;
@@ -3057,16 +3392,19 @@ class Central360 {
         }
 
         const isRunning = msg.status === 'running' || msg.status === 'cancelling';
-        const stageHtml = isRunning
+        const hasReply = Boolean(msg.content && msg.content.trim());
+        const showStage = isRunning && !hasReply;
+        const stageHtml = showStage
             ? `<div class="ai-stage-bar"><span class="spinner"></span><span>${this.escapeHtml(msg.stage || 'Thinking...')}</span></div>`
             : '';
+        const thinkingHtml = this._buildAiThinkingHtml(msg.reasoning, isRunning, hasReply);
         const stepsHtml = this._buildAiStepsHtml(msg.steps, isRunning);
 
         let bodyHtml = '';
         if (msg.status === 'error') {
             bodyHtml = `<div class="ai-reply-content"><span class="error-text">${this.escapeHtml(msg.error || 'Unknown AI error')}</span></div>`;
-        } else if (msg.content) {
-            bodyHtml = `<div class="ai-reply-content">${this.formatAiMarkdown(msg.content)}</div>`;
+        } else if (hasReply) {
+            bodyHtml = `<div class="ai-reply-content${isRunning ? ' is-streaming' : ''}">${this.formatAiMarkdown(msg.content)}</div>`;
         }
 
         const actionPills = [];
@@ -3088,6 +3426,7 @@ class Central360 {
                 <div class="ai-msg-assistant-wrap">
                     <div class="ai-msg-bubble">
                         ${stageHtml}
+                        ${thinkingHtml}
                         ${stepsHtml}
                         ${bodyHtml}
                         ${actionsHtml}
@@ -3128,15 +3467,34 @@ class Central360 {
         const container = document.getElementById('aiChatMessages');
         if (!container) return;
         const existing = container.querySelector(`.ai-msg[data-msg-id="${msg.id}"]`);
-        const wasNearBottom = (container.scrollHeight - container.scrollTop - container.clientHeight) < 120;
-        const prevDetailsOpen = existing?.querySelector('.ai-steps-details')?.open;
+        const wasNearBottom = (container.scrollHeight - container.scrollTop - container.clientHeight) < 140;
+        const prevStepsOpen = existing?.querySelector('.ai-steps-details')?.open;
+        const prevThinkDet = existing?.querySelector('.ai-thinking-details');
+        const prevThinkOpen = prevThinkDet ? prevThinkDet.open : undefined;
+        const wasActivelyThinking = prevThinkDet ? prevThinkDet.classList.contains('is-live') : false;
 
         const temp = document.createElement('div');
         temp.innerHTML = this._renderAiMessageElement(msg).trim();
         const nextEl = temp.firstElementChild;
-        if (prevDetailsOpen !== undefined && nextEl) {
-            const det = nextEl.querySelector('.ai-steps-details');
-            if (det && msg.status === 'running') det.open = prevDetailsOpen;
+        const isRunning = msg.status === 'running' || msg.status === 'cancelling';
+
+        if (nextEl) {
+            const nextSteps = nextEl.querySelector('.ai-steps-details');
+            if (nextSteps && prevStepsOpen !== undefined && isRunning) {
+                nextSteps.open = prevStepsOpen;
+            }
+            const nextThink = nextEl.querySelector('.ai-thinking-details');
+            if (nextThink) {
+                const nowActivelyThinking = nextThink.classList.contains('is-live');
+                // Keep user's toggle state while actively thinking; auto-collapse when transitioning into final answer
+                if (prevThinkOpen !== undefined && nowActivelyThinking === wasActivelyThinking && isRunning) {
+                    nextThink.open = prevThinkOpen;
+                }
+                if (nowActivelyThinking && nextThink.open) {
+                    const body = nextThink.querySelector('.ai-thinking-body');
+                    if (body) setTimeout(() => { body.scrollTop = body.scrollHeight; }, 0);
+                }
+            }
         }
 
         if (existing && nextEl) {
@@ -3148,12 +3506,22 @@ class Central360 {
         if (wasNearBottom) this.scrollAiChatToBottom(false);
     }
 
-    async clearAiChat() {
+    _stopAiListeners() {
+        if (this.aiEventSource) {
+            try { this.aiEventSource.close(); } catch (_) {}
+            this.aiEventSource = null;
+        }
         if (this.aiPollTimer) {
-            await this.cancelAiRun();
             clearInterval(this.aiPollTimer);
             this.aiPollTimer = null;
         }
+    }
+
+    async clearAiChat() {
+        if (this.aiRunId) {
+            await this.cancelAiRun();
+        }
+        this._stopAiListeners();
         this.aiRunId = null;
         this._activeAiMsgId = null;
         this.aiChatHistory = [];
@@ -3185,10 +3553,9 @@ class Central360 {
 
         if (this.activeView !== 'ai') this.switchView('ai');
 
-        if (this.aiPollTimer) {
+        if (this.aiRunId || this.aiEventSource || this.aiPollTimer) {
             await this.cancelAiRun();
-            clearInterval(this.aiPollTimer);
-            this.aiPollTimer = null;
+            this._stopAiListeners();
         }
 
         if (inp) {
@@ -3207,6 +3574,7 @@ class Central360 {
             id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             role: 'assistant',
             content: '',
+            reasoning: '',
             status: 'running',
             stage: 'Connecting to AI model...',
             steps: [],
@@ -3229,7 +3597,7 @@ class Central360 {
             cancelBtn.style.display = 'inline-flex';
             cancelBtn.disabled = false;
         }
-        if (statusEl) statusEl.textContent = 'Responding...';
+        if (statusEl) statusEl.textContent = 'Streaming...';
 
         try {
             const res = await fetch('/api/ai/run', {
@@ -3241,7 +3609,7 @@ class Central360 {
             if (!res.ok) throw new Error(data.error || 'AI request failed');
             this.aiRunId = data.run_id;
             this._lastAiPrompt = prompt;
-            this.pollAiRun();
+            this.streamAiRun();
         } catch (err) {
             assistantMsg.status = 'error';
             assistantMsg.error = err.message;
@@ -3257,7 +3625,106 @@ class Central360 {
         if (!this.aiRunId) return;
         const btn = document.getElementById('aiCancelBtn');
         if (btn) btn.disabled = true;
-        await fetch(`/api/ai/cancel/${encodeURIComponent(this.aiRunId)}`, { method: 'POST' });
+        try {
+            await fetch(`/api/ai/cancel/${encodeURIComponent(this.aiRunId)}`, { method: 'POST' });
+        } catch (_) {}
+    }
+
+    _applyAiRunSnapshot(targetMsgId, data) {
+        const msg = this.aiChatMessages.find(m => m.id === targetMsgId);
+        if (!msg) {
+            this._stopAiListeners();
+            return true;
+        }
+
+        msg.steps = Array.isArray(data.steps) ? data.steps : [];
+        msg.stage = data.stage || 'Working...';
+        msg.status = data.status;
+        if (typeof data.reasoning === 'string') msg.reasoning = data.reasoning;
+        if (typeof data.reply === 'string') msg.content = data.reply;
+
+        const statusEl = document.getElementById('aiComposerStatus');
+        if (data.status === 'running' || data.status === 'cancelling') {
+            if (statusEl) statusEl.textContent = msg.content ? 'Streaming reply...' : (msg.stage || 'Working...');
+            this._updateAiMessageInDom(msg);
+            return false;
+        }
+
+        this._stopAiListeners();
+        this.aiRunId = null;
+
+        const runBtn = document.getElementById('aiRunBtn');
+        const cancelBtn = document.getElementById('aiCancelBtn');
+        if (runBtn) runBtn.disabled = false;
+        if (cancelBtn) cancelBtn.style.display = 'none';
+        if (statusEl) statusEl.textContent = '';
+
+        msg.timestamp = new Date().toISOString();
+        msg.download_task_ids = Array.isArray(data.download_task_ids) ? data.download_task_ids : [];
+        msg.sorted_count = data.sorted_count || 0;
+        msg.library_changed = Boolean(data.library_changed);
+
+        if (data.status === 'error') {
+            msg.error = data.error || 'Unknown AI error';
+            this._updateAiMessageInDom(msg);
+            return true;
+        }
+
+        const replyText = data.reply || 'Done.';
+        msg.content = replyText;
+        this._updateAiMessageInDom(msg);
+
+        if (data.status === 'completed' && this._lastAiPrompt) {
+            this.aiChatHistory.push({ role: 'user', content: this._lastAiPrompt });
+            this.aiChatHistory.push({ role: 'assistant', content: replyText });
+            if (this.aiChatHistory.length > 24) this.aiChatHistory = this.aiChatHistory.slice(-24);
+        }
+
+        if (msg.download_task_ids.length > 0) {
+            this.loadQueue();
+            this.attachToDownloadTask(msg.download_task_ids[msg.download_task_ids.length - 1]);
+        }
+        if (msg.library_changed || msg.sorted_count > 0) {
+            this.loadLibrary();
+        }
+        return true;
+    }
+
+    streamAiRun() {
+        if (!this.aiRunId) return;
+        this._stopAiListeners();
+
+        if (typeof EventSource === 'undefined') {
+            this.pollAiRun();
+            return;
+        }
+
+        const runId = this.aiRunId;
+        const targetMsgId = this._activeAiMsgId;
+        const es = new EventSource(`/api/ai/stream/${encodeURIComponent(runId)}`);
+        this.aiEventSource = es;
+
+        es.onmessage = (evt) => {
+            if (!evt.data) return;
+            try {
+                const data = JSON.parse(evt.data);
+                const done = this._applyAiRunSnapshot(targetMsgId, data);
+                if (done) {
+                    try { es.close(); } catch (_) {}
+                }
+            } catch (err) {
+                console.error('AI stream parse error:', err);
+            }
+        };
+
+        es.onerror = () => {
+            try { es.close(); } catch (_) {}
+            if (this.aiEventSource === es) this.aiEventSource = null;
+            // Seamlessly fall back to polling if the run is still active
+            if (this.aiRunId === runId && !this.aiPollTimer) {
+                this.pollAiRun();
+            }
+        };
     }
 
     pollAiRun() {
@@ -3265,10 +3732,13 @@ class Central360 {
         const targetMsgId = this._activeAiMsgId;
         const poll = async () => {
             try {
+                if (!this.aiRunId) {
+                    this._stopAiListeners();
+                    return;
+                }
                 const res = await fetch(`/api/ai/status/${encodeURIComponent(this.aiRunId)}`);
                 if (!res.ok) {
-                    clearInterval(this.aiPollTimer);
-                    this.aiPollTimer = null;
+                    this._stopAiListeners();
                     this.aiRunId = null;
                     const runBtn = document.getElementById('aiRunBtn');
                     const cancelBtn = document.getElementById('aiCancelBtn');
@@ -3285,68 +3755,13 @@ class Central360 {
                     return;
                 }
                 const data = await res.json();
-
-                const msg = this.aiChatMessages.find(m => m.id === targetMsgId);
-                if (!msg) {
-                    clearInterval(this.aiPollTimer);
-                    this.aiPollTimer = null;
-                    return;
-                }
-
-                msg.steps = Array.isArray(data.steps) ? data.steps : [];
-                msg.stage = data.stage || 'Working...';
-                msg.status = data.status;
-
-                if (data.status === 'running' || data.status === 'cancelling') {
-                    this._updateAiMessageInDom(msg);
-                    return;
-                }
-
-                clearInterval(this.aiPollTimer);
-                this.aiPollTimer = null;
-                this.aiRunId = null;
-
-                const runBtn = document.getElementById('aiRunBtn');
-                const cancelBtn = document.getElementById('aiCancelBtn');
-                const statusEl = document.getElementById('aiComposerStatus');
-                if (runBtn) runBtn.disabled = false;
-                if (cancelBtn) cancelBtn.style.display = 'none';
-                if (statusEl) statusEl.textContent = '';
-
-                msg.timestamp = new Date().toISOString();
-                msg.download_task_ids = Array.isArray(data.download_task_ids) ? data.download_task_ids : [];
-                msg.sorted_count = data.sorted_count || 0;
-                msg.library_changed = Boolean(data.library_changed);
-
-                if (data.status === 'error') {
-                    msg.error = data.error || 'Unknown AI error';
-                    this._updateAiMessageInDom(msg);
-                    return;
-                }
-
-                const replyText = data.reply || 'Done.';
-                msg.content = replyText;
-                this._updateAiMessageInDom(msg);
-
-                if (data.status === 'completed' && this._lastAiPrompt) {
-                    this.aiChatHistory.push({ role: 'user', content: this._lastAiPrompt });
-                    this.aiChatHistory.push({ role: 'assistant', content: replyText });
-                    if (this.aiChatHistory.length > 24) this.aiChatHistory = this.aiChatHistory.slice(-24);
-                }
-
-                if (msg.download_task_ids.length > 0) {
-                    this.loadQueue();
-                    this.attachToDownloadTask(msg.download_task_ids[msg.download_task_ids.length - 1]);
-                }
-                if (msg.library_changed || msg.sorted_count > 0) {
-                    this.loadLibrary();
-                }
+                this._applyAiRunSnapshot(targetMsgId, data);
             } catch (err) {
                 console.error('AI status poll error:', err);
             }
         };
         poll();
-        this.aiPollTimer = setInterval(poll, 800);
+        this.aiPollTimer = setInterval(poll, 700);
     }
 
     // ============ PICKERS & UTILS ============

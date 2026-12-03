@@ -17,6 +17,7 @@ import os
 import re
 import io
 import sys
+import stat
 import json
 import gzip
 import time
@@ -2719,6 +2720,71 @@ def inspect_local_input(input_path):
 
 # ============ Storage Backends (Local / USB / HDD & Aurora FTP) ============
 
+def _clear_windows_file_attrs(path):
+    """Strip Hidden / System / Read-Only attributes on Windows before overwriting a file.
+    macOS automatically sets the FAT32 HIDDEN attribute on dotfiles like `.txbm`, which causes
+    Windows `open(path, 'w')` (`CREATE_ALWAYS`) to fail with `[Errno 13] Permission denied`."""
+    if os.name != 'nt' or not path or not os.path.exists(path):
+        return
+    try:
+        import ctypes
+        FILE_ATTRIBUTE_NORMAL = 0x80
+        ctypes.windll.kernel32.SetFileAttributesW(str(path), FILE_ATTRIBUTE_NORMAL)
+    except Exception:
+        pass
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+
+
+def _write_drive_text_file(path, text):
+    """Safely write a UTF-8 text file onto a local/removable drive, handling Windows
+    Hidden/Read-Only FAT32 dotfiles (such as `.txbm` created on macOS)."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+    if os.path.exists(path):
+        _clear_windows_file_attrs(path)
+    try:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+        return
+    except PermissionError:
+        pass
+
+    # Fallback 1: Windows allows OPEN_EXISTING ('r+') on hidden files even if CREATE_ALWAYS ('w') was blocked
+    if os.path.isfile(path):
+        try:
+            with open(path, 'r+', encoding='utf-8') as f:
+                f.seek(0)
+                f.write(text)
+                f.truncate()
+            return
+        except PermissionError:
+            pass
+
+    # Fallback 2: Atomic temp file + remove/replace
+    fd, tmp_path = tempfile.mkstemp(prefix='.tmp_c360_', dir=parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(text)
+        if os.path.exists(path):
+            _clear_windows_file_attrs(path)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 class LocalTarget:
     """Local folder or plugged-in USB/HDD target with .txbm config persistence."""
 
@@ -2746,9 +2812,9 @@ class LocalTarget:
                 logger.warning(f"Could not read .txbm at {self.txbm_path}: {e}")
 
     def save_txbm(self):
-        os.makedirs(self.root_path, exist_ok=True)
-        with open(self.txbm_path, 'w', encoding='utf-8') as f:
-            json.dump(self.config, f, indent=2)
+        if not os.path.isdir(self.root_path):
+            os.makedirs(self.root_path, exist_ok=True)
+        _write_drive_text_file(self.txbm_path, json.dumps(self.config, indent=2))
 
     def init_structure(self, salvia_console_folders=None):
         salvia_base = self.config.get('salvia_path', 'Apps/Salvia')
@@ -5085,8 +5151,7 @@ def build_playable_drive(
         "liveblock = true",
         "",
     ]
-    with open(os.path.join(drive_abs, 'launch.ini'), 'w', encoding='utf-8') as f:
-        f.write('\n'.join(launch_lines))
+    _write_drive_text_file(os.path.join(drive_abs, 'launch.ini'), '\n'.join(launch_lines))
     steps_log.append(f'Wrote launch.ini (Default = Usb:\\{default_xex})')
 
     return {'success': True, 'drive_root': drive_abs, 'steps': steps_log, 'warnings': warnings}

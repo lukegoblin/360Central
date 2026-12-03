@@ -26,7 +26,7 @@ import threading
 import subprocess
 import logging
 from datetime import datetime
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import zipfile
 import xbox360_manager as x360
@@ -1446,6 +1446,7 @@ def get_item_files(identifier):
                 'name': name,
                 'size': safe_int(f.get('size', 0)),
                 'extension': ext,
+                'browsable': is_browsable_ia_archive(name),
             })
 
         matched_files.sort(key=lambda x: x['name'].lower())
@@ -1460,6 +1461,523 @@ def get_item_files(identifier):
         })
     except Exception as e:
         logger.exception(f"Error fetching files for {identifier}")
+        return jsonify({'error': str(e)}), 500
+
+
+# ============ Remote Internet Archive Pack ("View Contents") Browsing ============
+
+BROWSABLE_ARCHIVE_EXTS = ('.tar.gz', '.tgz', '.zip', '.7z', '.rar', '.tar')
+_ia_archive_cache = {}          # (identifier, archive_filename) -> {'ts': float, 'entries': list, 'supported': bool, 'error': str}
+_ia_archive_cache_lock = threading.Lock()
+_IA_ARCHIVE_CACHE_TTL = 900     # 15 minutes
+_IA_ARCHIVE_CACHE_MAX = 40
+
+
+def is_browsable_ia_archive(filename):
+    low = str(filename or '').strip().lower()
+    return any(low.endswith(ext) for ext in BROWSABLE_ARCHIVE_EXTS)
+
+
+def split_ia_archive_member_path(filename):
+    """If `filename` addresses a file inside an IA archive (e.g. 'roms/n64.zip/USA/Mario.z64'),
+    return `(archive_path, inner_path)`. Otherwise return `(None, normalized_filename)`."""
+    norm = str(filename or '').replace('\\', '/').strip('/')
+    if '/' not in norm:
+        return None, norm
+    parts = norm.split('/')
+    for idx in range(len(parts) - 1):
+        seg_low = parts[idx].lower()
+        if any(seg_low.endswith(ext) for ext in BROWSABLE_ARCHIVE_EXTS):
+            archive_path = '/'.join(parts[:idx + 1])
+            inner_path = '/'.join(parts[idx + 1:])
+            if inner_path:
+                return archive_path, inner_path
+    return None, norm
+
+
+def build_ia_download_url(identifier, filename):
+    """Construct the canonical Internet Archive download URL for either a top-level file
+    or an individual file inside a browsable ROM pack archive."""
+    archive_path, inner_path = split_ia_archive_member_path(filename)
+    if archive_path and inner_path:
+        return (
+            f"https://archive.org/download/{quote(identifier)}/"
+            f"{quote(archive_path, safe='/')}/{quote(inner_path, safe='')}"
+        )
+    return f"https://archive.org/download/{quote(identifier)}/{quote(str(filename or '').strip('/'), safe='/')}"
+
+
+def _parse_ia_size_cell(raw):
+    s = str(raw or '').strip().replace(',', '')
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    m = re.match(r'^(\d+(?:\.\d+)?)\s*([KMGTP]?)(?:i?B)?$', s, flags=re.IGNORECASE)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    mult = {'': 1, 'K': 1024, 'M': 1024 ** 2, 'G': 1024 ** 3, 'T': 1024 ** 4, 'P': 1024 ** 5}.get(unit, 1)
+    return int(val * mult)
+
+
+def fetch_ia_archive_entries(identifier, archive_filename, ia_session=None, timeout=25):
+    """Fetch and parse Internet Archive's remote 'View Contents' listing for an archive file
+    (e.g. a `.zip` ROM pack) without downloading the archive itself. Results are cached briefly."""
+    ident = str(identifier or '').strip()
+    archive = str(archive_filename or '').replace('\\', '/').strip('/')
+    if not ident or not archive:
+        return {'supported': False, 'entries': [], 'error': 'Identifier and archive filename are required.'}
+    if not is_browsable_ia_archive(archive):
+        return {'supported': False, 'entries': [], 'error': f'"{archive}" is not a browsable archive type.'}
+
+    cache_key = (ident, archive)
+    now = time.monotonic()
+    with _ia_archive_cache_lock:
+        cached = _ia_archive_cache.get(cache_key)
+        if cached and (now - cached['ts']) < _IA_ARCHIVE_CACHE_TTL:
+            return {
+                'supported': cached['supported'],
+                'entries': list(cached['entries']),
+                'error': cached.get('error', ''),
+                'restricted': cached.get('restricted', False),
+            }
+
+    sess = ia_session or get_current_ia_session()
+    view_url = f"https://archive.org/download/{quote(ident)}/{quote(archive, safe='/')}/"
+    try:
+        resp = sess.get(view_url, timeout=timeout, allow_redirects=True)
+    except Exception as exc:
+        return {'supported': False, 'entries': [], 'error': f'Could not reach Internet Archive: {exc}'}
+
+    if resp.status_code in (401, 403):
+        return {
+            'supported': False,
+            'restricted': True,
+            'entries': [],
+            'error': 'Login-restricted archive: sign in with an Internet Archive account to browse its contents.',
+        }
+    if resp.status_code != 200 or 'text/html' not in (resp.headers.get('Content-Type') or '').lower():
+        res_obj = {
+            'supported': False,
+            'entries': [],
+            'error': 'Internet Archive does not support remote browsing for this archive (select the archive itself to download & extract).',
+        }
+        with _ia_archive_cache_lock:
+            if len(_ia_archive_cache) >= _IA_ARCHIVE_CACHE_MAX:
+                _ia_archive_cache.pop(next(iter(_ia_archive_cache)), None)
+            _ia_archive_cache[cache_key] = {'ts': now, **res_obj}
+        return res_obj
+
+    body = resp.text or ''
+    entries = []
+    seen_inner = set()
+    quoted_archive_marker = f"/{quote(archive, safe='/')}/"
+    raw_archive_marker = f"/{archive}/"
+
+    for row in re.findall(r'<tr[^>]*>.*?</tr>', body, flags=re.DOTALL | re.IGNORECASE):
+        link_m = re.search(r'<a\s+[^>]*href="([^"]+)"[^>]*>(.*?)</a>', row, flags=re.DOTALL | re.IGNORECASE)
+        if not link_m:
+            continue
+        href = html.unescape(link_m.group(1)).strip()
+        label = html.unescape(re.sub(r'<[^>]+>', '', link_m.group(2))).strip()
+        if not href or '/download/' not in href:
+            continue
+
+        inner_path = ''
+        if quoted_archive_marker in href:
+            raw_after = href.split(quoted_archive_marker, 1)[1].split('?', 1)[0].split('#', 1)[0]
+            inner_path = unquote(raw_after).strip('/')
+        elif raw_archive_marker in href:
+            raw_after = href.split(raw_archive_marker, 1)[1].split('?', 1)[0].split('#', 1)[0]
+            inner_path = unquote(raw_after).strip('/')
+        elif label and not label.endswith('/'):
+            inner_path = label.replace('\\', '/').strip('/')
+
+        if not inner_path or inner_path.endswith('/'):
+            continue
+        inner_low = inner_path.lower()
+        if inner_low.startswith('__macosx/') or '/__macosx/' in inner_low or inner_low.endswith('/.ds_store') or inner_low == '.ds_store':
+            continue
+        if inner_path in seen_inner:
+            continue
+        seen_inner.add(inner_path)
+
+        size_m = re.search(r'<td[^>]*id=["\']?size["\']?[^>]*>([^<]*)', row, flags=re.IGNORECASE)
+        size_bytes = _parse_ia_size_cell(size_m.group(1)) if size_m else 0
+        entries.append({
+            'inner_path': inner_path,
+            'download_filename': f"{archive}/{inner_path}",
+            'display_name': os.path.basename(inner_path) or inner_path,
+            'size': size_bytes,
+        })
+
+    supported = len(entries) > 0
+    err_msg = '' if supported else 'No browsable files found inside this archive on Internet Archive.'
+    res_obj = {'supported': supported, 'entries': entries, 'error': err_msg, 'restricted': False}
+    with _ia_archive_cache_lock:
+        if len(_ia_archive_cache) >= _IA_ARCHIVE_CACHE_MAX:
+            _ia_archive_cache.pop(next(iter(_ia_archive_cache)), None)
+        _ia_archive_cache[cache_key] = {'ts': now, **res_obj}
+    return {'supported': supported, 'entries': list(entries), 'error': err_msg, 'restricted': False}
+
+
+_TITLE_STOP_WORDS = frozenset({'the', 'of', 'a', 'an', 'and', 'for', 'in', 'to', 'on'})
+_ROMAN_NUMERAL_MAP = {
+    'ii': '2', 'iii': '3', 'iv': '4', 'vi': '6',
+    'vii': '7', 'viii': '8', 'ix': '9', 'xi': '11', 'xii': '12',
+}
+_GENERIC_PACK_META_KWS = frozenset({
+    'usa', 'us', 'europe', 'eu', 'japan', 'jp', 'world', 'en', 'english',
+    'no-intro', 'nointro', 'redump', '1g1r', 'romset', 'roms', 'rom',
+    'popular', 'best', 'top', 'games', 'game', 'pack', 'collection', 'set', 'all',
+})
+_SEQUEL_DISTINGUISHER_TOKENS = frozenset({
+    '2', '3', '4', '5', '6', '7', '8', '9', '10', '64', 'dx', 'ds', '3d',
+    'advance', 'turbo', 'remix', 'gaiden', 'zero', 'returns', 'tooie',
+    'party', 'kart', 'tennis', 'golf', 'dr', 'paper', 'world', 'land',
+    'assets', 'hack', 'hacked', 'randomizer', 'amped', 'anywhere', 'recompiled',
+    'starship', 'redux', 'remake', 'demake', 'mod', 'patch', 'emulator', 'emulador',
+})
+_PACK_ZIP_HINTS = (
+    'romset', 'rom set', 'pack', 'collection', 'no-intro', 'nointro',
+    'redump', '1g1r', 'full set', 'complete', 'all games', 'best set',
+    'games', 'roms', 'usa', 'champion', 'htgdb', 'tosec',
+)
+_SKIP_PACK_ARCHIVE_TERMS = (
+    'hacked', 'romhack', 'rom hack', 'emulador', 'emulator', 'openemu',
+    'flycast', '.app.', 'recompiled', 'decompiled', 'proto', 'assets',
+    'soundtrack', 'manual', 'magazine', 'boxart', 'covers', 'bios',
+)
+
+
+def _normalize_match_text(text):
+    """Normalize a title or filename stem: fold Unicode accents (Pokémon -> pokemon), collapse apostrophes,
+    strip punctuation, and normalize Roman numerals."""
+    import unicodedata
+    s = unicodedata.normalize('NFKD', str(text or '')).encode('ascii', 'ignore').decode('ascii').lower()
+    s = re.sub(r"['’`]", '', s)
+    s = re.sub(r'[^a-z0-9]+', ' ', s).strip()
+    if not s:
+        return ''
+    tokens = [_ROMAN_NUMERAL_MAP.get(tok, tok) for tok in s.split()]
+    return ' '.join(tokens)
+
+
+def _strip_tags_for_title_match(filename):
+    """Extract the clean game title from a ROM filename (strip folder, extension, and (...) / [...] tags)."""
+    base = os.path.basename(str(filename or '').replace('\\', '/'))
+    stem = x360._strip_rom_extension(base)
+    # Remove trailing/embedded region, revision, disc, and dump tags
+    cleaned = re.sub(r'\s*[\(\[][^\)\]]*[\)\]]', ' ', stem)
+    return cleaned.strip() or stem
+
+
+def _score_rom_quality(filename, prefer_region='USA', console=''):
+    """Score a candidate ROM filename for region preference, clean retail dump, and optimal format."""
+    low = os.path.basename(str(filename or '').replace('\\', '/')).lower()
+    pref = str(prefer_region or 'USA').strip().lower()
+    score = 0
+
+    is_usa = any(t in low for t in ('(usa)', '(u)', '(usa,', ', usa)', '(na)', '(na,', ', na)', '(north america)'))
+    is_world = '(world)' in low
+    is_eur = any(t in low for t in ('(europe)', '(e)', '(europe,', ', europe)', '(uk)'))
+    is_en = '(en' in low or ',en' in low
+    is_jp = any(t in low for t in ('(japan)', '(j)', '(japan,'))
+
+    if pref in ('usa', 'us'):
+        if is_usa:
+            score += 75
+        elif is_world:
+            score += 60
+        elif is_eur:
+            score += 42
+        elif is_en:
+            score += 28
+        elif is_jp:
+            score += 5
+    elif pref in ('europe', 'eu', 'pal'):
+        if is_eur:
+            score += 75
+        elif is_world:
+            score += 60
+        elif is_usa:
+            score += 45
+        elif is_en:
+            score += 30
+        elif is_jp:
+            score += 5
+    elif pref in ('japan', 'jp'):
+        if is_jp:
+            score += 75
+        elif is_world:
+            score += 55
+        elif is_usa:
+            score += 35
+    else:
+        if is_world:
+            score += 70
+        elif is_usa:
+            score += 65
+        elif is_eur:
+            score += 45
+        elif is_en:
+            score += 28
+
+    # Prefer slightly newer official revisions
+    if any(r in low for r in ('(rev 2)', ', rev 2)', '(rev b)', '(v1.2)')):
+        score += 6
+    elif any(r in low for r in ('(rev 1)', ', rev 1)', '(rev a)', '(v1.1)')):
+        score += 4
+
+    # Format preference per console
+    if console == 'ps1':
+        if low.endswith('.chd'):
+            score += 24
+        elif low.endswith('.pbp'):
+            score += 14
+        elif low.endswith(('.cue', '.bin', '.iso')):
+            score += 8
+    elif console == 'n64':
+        if low.endswith('.z64'):
+            score += 14
+        elif low.endswith('.n64'):
+            score += 10
+        elif low.endswith('.zip'):
+            score += 5
+    elif console == 'xbox360':
+        if low.endswith('.iso'):
+            score += 12
+        elif low.endswith('.iso.gz'):
+            score += 8
+
+    # Penalize non-retail / broken / unwanted variants heavily so betas/demos/pirates never win over retail dumps
+    for bad in ('(beta', '(proto', '(demo', '(sample', '(kiosk', '(test', '(competition', '(virtual console', '(switch online'):
+        if bad in low:
+            score -= 180
+    for worse in ('(pirate', '(unl)', '(aftermarket', '[b', '[h', '[t', '[o', '[f', 'trainer', 'bios', 'soundtrack', 'ost', 'assets for', 'tag anywhere', 'amped up', 'randomizer', 'romhack', 'hacked'):
+        if worse in low:
+            score -= 220
+    if 'shindou' in low or 'not for resale' in low:
+        score -= 18
+    return score
+
+
+def _score_title_match(requested_title, filename, prefer_region='USA', console=''):
+    """Score how accurately `filename` matches `requested_title`. Returns None if not a match."""
+    req_norm = _normalize_match_text(requested_title)
+    if not req_norm:
+        return None
+    req_all = req_norm.split()
+    req_sig = [w for w in req_all if w not in _TITLE_STOP_WORDS] or req_all
+
+    cand_clean = _strip_tags_for_title_match(filename)
+    cand_norm = _normalize_match_text(cand_clean)
+    if not cand_norm:
+        return None
+    cand_all = cand_norm.split()
+    cand_sig = [w for w in cand_all if w not in _TITLE_STOP_WORDS] or cand_all
+    cand_set = set(cand_all)
+    req_set = set(req_sig)
+
+    title_score = None
+    if req_sig == cand_sig or (req_set == set(cand_sig) and len(req_sig) == len(cand_sig)):
+        title_score = 220
+    elif all((w in cand_set) or (len(w) >= 5 and w in cand_norm) for w in req_sig):
+        extra = [w for w in cand_sig if w not in req_set]
+        # Reject mismatched sequel/spinoff words not present in the requested title
+        # (e.g. "Resident Evil" must not match "Resident Evil 2", "Mario" must not match "Mario Party")
+        bad_extra = [w for w in extra if w in _SEQUEL_DISTINGUISHER_TOKENS]
+        if bad_extra:
+            return None
+        # Allow "Legend of Zelda" prefix when user just typed "Ocarina of Time" / "Majora's Mask"
+        title_score = 150 - (len(extra) * 11)
+        if req_norm in cand_norm:
+            title_score += 20
+        if title_score < 60:
+            return None
+    else:
+        # Allow minor typos via fuzzy ratio only when token counts are close and numbers match
+        req_nums = {w for w in req_sig if w.isdigit()}
+        cand_nums = {w for w in cand_sig if w.isdigit()}
+        if req_nums == cand_nums and abs(len(req_sig) - len(cand_sig)) <= 1:
+            import difflib
+            ratio = difflib.SequenceMatcher(None, ' '.join(req_sig), ' '.join(cand_sig)).ratio()
+            if ratio >= 0.87:
+                title_score = int(ratio * 155)
+    if title_score is None:
+        return None
+
+    quality = _score_rom_quality(filename, prefer_region=prefer_region, console=console)
+    if quality < -50:
+        return None
+    return title_score + quality
+
+
+def _dedupe_best_one_per_game(file_dicts, prefer_region='USA', console='', key_field='inner_path'):
+    """Collapse regional/revision duplicates of the same game into the single cleanest version (1G1R)."""
+    best_by_key = {}
+    for entry in file_dicts:
+        fname = entry.get(key_field) or entry.get('name') or ''
+        base = os.path.basename(str(fname).replace('\\', '/'))
+        nk = x360._normalize_title_key(base)
+        disc = x360._extract_disc_tag(base)
+        dedup_k = (nk, disc) if nk else (base.lower(), '')
+        q = _score_rom_quality(base, prefer_region=prefer_region, console=console)
+        prev = best_by_key.get(dedup_k)
+        if prev is None or q > prev[0]:
+            best_by_key[dedup_k] = (q, entry)
+    return [pair[1] for pair in best_by_key.values()]
+
+
+def _keyword_matches_filename(kw, name_low, norm_name=None, norm_tokens=None):
+    """Punctuation-tolerant title/keyword matcher so e.g. 'Zelda: Ocarina of Time' matches
+    'Legend of Zelda, The - Ocarina of Time (USA).z64' and '007 GoldenEye' matches '007 - GoldenEye (USA).zip'."""
+    kw_low = str(kw or '').strip().lower()
+    if not kw_low:
+        return True
+    if kw_low in name_low:
+        return True
+    if norm_name is None:
+        norm_name = _normalize_match_text(name_low)
+    norm_kw = _normalize_match_text(kw_low)
+    if not norm_kw:
+        return False
+    if norm_kw in norm_name:
+        return True
+    kw_words = norm_kw.split()
+    if len(kw_words) >= 2:
+        sig_words = [w for w in kw_words if w not in _TITLE_STOP_WORDS] or kw_words
+        if norm_tokens is None:
+            norm_tokens = set(norm_name.split())
+        if all((w in norm_tokens) or (len(w) >= 4 and w in norm_name) for w in sig_words):
+            return True
+    return False
+
+
+def _any_keyword_matches(keywords, name_low):
+    if not keywords:
+        return True
+    norm_name = _normalize_match_text(name_low)
+    norm_tokens = set(norm_name.split())
+    return any(_keyword_matches_filename(kw, name_low, norm_name, norm_tokens) for kw in keywords)
+
+
+def filter_ia_archive_entries(
+    entries,
+    console='all',
+    filter_q='',
+    keywords=None,
+    exclude_keywords=None,
+    game_only=True,
+    limit=500,
+    page=1,
+    one_per_game=False,
+    prefer_region='USA',
+):
+    """Filter parsed inner-archive entries by console extension, query, keywords, and exclusions with pagination."""
+    q_low = str(filter_q or '').strip().lower()
+    kws_low = [str(k).strip().lower() for k in (keywords or []) if str(k).strip()]
+    ex_low = [str(k).strip().lower() for k in (exclude_keywords or []) if str(k).strip()]
+    page = max(1, safe_int(page, 1))
+    limit = max(1, safe_int(limit, 500))
+
+    matched = []
+    for entry in entries:
+        inner = entry['inner_path']
+        inner_low = inner.lower()
+        if game_only and any(inner_low.endswith(s) for s in METADATA_SUFFIXES):
+            continue
+        ext, matched_cons = match_file_extension(inner, console=console)
+        if game_only and not matched_cons:
+            continue
+        if q_low and not _keyword_matches_filename(q_low, inner_low):
+            continue
+        if kws_low and not _any_keyword_matches(kws_low, inner_low):
+            continue
+        if ex_low and any(ex in inner_low for ex in ex_low):
+            continue
+        if not ext and '.' in inner:
+            ext = inner.rsplit('.', 1)[-1].lower()
+        matched.append({
+            'name': entry['download_filename'],
+            'inner_path': inner,
+            'display_name': entry['display_name'],
+            'size': entry['size'],
+            'extension': ext,
+        })
+
+    if one_per_game and matched:
+        matched = _dedupe_best_one_per_game(matched, prefer_region=prefer_region, console=console, key_field='inner_path')
+
+    matched.sort(key=lambda x: x['inner_path'].lower())
+    total_matched = len(matched)
+    total_pages = max(1, (total_matched + limit - 1) // limit)
+    eff_page = min(page, total_pages)
+    start = (eff_page - 1) * limit
+    end = start + limit
+    page_slice = matched[start:end]
+    return {
+        'total_entries': len(entries),
+        'matched_count': total_matched,
+        'page': eff_page,
+        'total_pages': total_pages,
+        'has_more': end < total_matched,
+        'showing_range': f"{start + 1}-{start + len(page_slice)}" if page_slice else '0-0',
+        'truncated': total_matched > len(page_slice),
+        'files': page_slice,
+    }
+
+
+@app.route('/api/item/<identifier>/archive-contents')
+def get_item_archive_contents(identifier):
+    """Browse individual files inside a ROM pack archive (e.g. .zip) hosted on Internet Archive."""
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+
+    archive = str(request.args.get('archive') or '').strip()
+    if not archive:
+        return jsonify({'error': 'archive parameter is required.'}), 400
+    console = request.args.get('console', 'all')
+    filter_q = request.args.get('q', '').strip()
+    game_only = request.args.get('game_only', 'true').lower() != 'false'
+    limit = min(2000, max(50, safe_int(request.args.get('limit', 500), 500)))
+
+    try:
+        ia_session = get_current_ia_session()
+        raw = fetch_ia_archive_entries(identifier, archive, ia_session=ia_session)
+        if not raw.get('supported'):
+            status_code = 403 if raw.get('restricted') else 200
+            return jsonify({
+                'identifier': identifier,
+                'archive': archive,
+                'supported': False,
+                'restricted': bool(raw.get('restricted')),
+                'error': raw.get('error') or 'Archive cannot be browsed remotely.',
+                'total_entries': 0,
+                'matched_count': 0,
+                'truncated': False,
+                'files': [],
+            }), status_code
+
+        filtered = filter_ia_archive_entries(
+            raw['entries'],
+            console=console,
+            filter_q=filter_q,
+            game_only=game_only,
+            limit=limit,
+        )
+        return jsonify({
+            'identifier': identifier,
+            'archive': archive,
+            'supported': True,
+            'restricted': False,
+            **filtered,
+        })
+    except Exception as e:
+        logger.exception(f"Error browsing archive contents for {identifier}/{archive}")
         return jsonify({'error': str(e)}), 500
 
 
@@ -1515,12 +2033,14 @@ def _serialize_queue_item(item):
         else ('Downloads' if con_key in ('all', 'unspecified', 'downloads')
               else CONSOLE_CONFIG.get(con_key, {}).get('name', con_key))
     )
+    archive_src, _ = split_ia_archive_member_path(item['filename'])
     return {
         'id': item['id'],
         'batch_id': item['batch_id'],
         'identifier': item['identifier'],
         'filename': item['filename'],
         'display_name': os.path.basename(item['filename'].replace('\\', '/')),
+        'archive_source': os.path.basename(archive_src) if archive_src else '',
         'item_title': item.get('item_title', ''),
         'console': con_key,
         'console_name': con_name,
@@ -1595,7 +2115,8 @@ def _start_download_task(downloads, auth_config=None, auto_sort_all=None):
                 'status': 'queued',
                 'stage': 'Queued',
                 'bytes_done': 0,
-                'bytes_total': 0,
+                'bytes_total': safe_int(dl.get('size', 0)),
+                'expected_size': safe_int(dl.get('size', 0)),
                 'destination': '',
                 'downloaded': [],
                 'warnings': [],
@@ -1770,7 +2291,7 @@ def _run_single_queue_item(item, cancel_event):
                 item['bytes_done'] = 0
                 item['stage'] = 'Downloading'
 
-        url = f"https://archive.org/download/{quote(identifier)}/{quote(filename, safe='/')}"
+        url = build_ia_download_url(identifier, filename)
         req_headers = {'Range': f'bytes={bytes_written}-'} if bytes_written > 0 else {}
 
         with ia_session.get(url, stream=True, timeout=(15, 180), allow_redirects=True, headers=req_headers) as resp:
@@ -1787,7 +2308,7 @@ def _run_single_queue_item(item, cancel_event):
                     open_mode = 'ab'
                 else:
                     bytes_written = 0
-                    total_bytes = safe_int(resp.headers.get('Content-Length', 0))
+                    total_bytes = safe_int(resp.headers.get('Content-Length', 0)) or safe_int(item.get('expected_size', 0))
                     open_mode = 'wb'
 
                 with queue_lock:
@@ -3213,6 +3734,7 @@ def api_clean_system_updates():
 ai_runs = {}
 ai_cancel_events = {}
 ai_runs_lock = threading.Lock()
+ai_runs_cond = threading.Condition(ai_runs_lock)
 ai_plans = {}          # Persisted across multi-turn AI follow-ups (bounded to 30 entries)
 ai_plans_lock = threading.Lock()
 
@@ -4216,8 +4738,15 @@ def _build_ai_tool_handlers(auth_config):
         )
         if status != 200:
             return res
-        compact = [
-            {
+        q_and_kws = f"{query} {' '.join(keywords) if isinstance(keywords, list) else (keywords or '')}".lower()
+        wants_non_game = any(t in q_and_kws for t in ('soundtrack', 'ost', 'manual', 'magazine', 'guide', 'artbook'))
+        compact = []
+        for it in res.get('items', []):
+            if not wants_non_game:
+                t_low = f" {it.get('title', '').lower()} {it.get('description', '').lower()} "
+                if any(ng in t_low for ng in _NON_GAME_PACK_TERMS):
+                    continue
+            compact.append({
                 'identifier': it['identifier'],
                 'title': it['title'],
                 'description': it.get('description', ''),
@@ -4227,9 +4756,7 @@ def _build_ai_tool_handlers(auth_config):
                 'downloads': it['downloads'],
                 'file_count': it['file_count'],
                 'is_pack': it['is_pack'],
-            }
-            for it in res.get('items', [])
-        ]
+            })
         return {'total': res.get('total', 0), 'page': page, 'sort_by': sort_by, 'items': compact}
 
     def _h_inspect_files(args, _ctx):
@@ -4246,6 +4773,9 @@ def _build_ai_tool_handlers(auth_config):
         if isinstance(raw_ex, str):
             raw_ex = [k.strip() for k in re.split(r'[,;]+', raw_ex) if k.strip()]
         ex_low = [str(k).strip().lower() for k in raw_ex if str(k).strip()]
+        browse_packs = bool(args.get('browse_packs', False))
+        prefer_region = str(args.get('prefer_region') or 'USA').strip()
+        one_per_game = bool(args.get('one_per_game', bool(kws_low)))
         limit = min(100, max(1, safe_int(args.get('limit', 40), 40)))
 
         item = ia_session.get_item(identifier)
@@ -4259,6 +4789,7 @@ def _build_ai_tool_handlers(auth_config):
             str(f.get('private', '')).lower() == 'true' for f in raw_files
         )
         matched = []
+        browsable_packs = []
         total_bytes = 0
         for f in raw_files:
             name = f.get('name', '')
@@ -4267,29 +4798,77 @@ def _build_ai_tool_handlers(auth_config):
             ext, matched_cons = match_file_extension(name, console=console)
             if not matched_cons:
                 continue
+            sz = safe_int(f.get('size', 0))
+            can_browse = is_browsable_ia_archive(name)
+            if can_browse:
+                browsable_packs.append({'archive': name, 'size': sz, 'size_human': _format_bytes_human(sz)})
             name_low = name.lower()
-            if filter_q and filter_q not in name_low:
+            if filter_q and not _keyword_matches_filename(filter_q, name_low):
                 continue
-            if kws_low and not any(kw in name_low for kw in kws_low):
+            if kws_low and not _any_keyword_matches(kws_low, name_low):
                 continue
             if ex_low and any(ex in name_low for ex in ex_low):
                 continue
-            sz = safe_int(f.get('size', 0))
             total_bytes += sz
             base_name = os.path.basename(name.replace('\\', '/'))
             is_compat, compat_note = _check_file_compatibility_pre_download(name, console, pack_title=title)
-            matched.append({
+            entry_obj = {
                 'name': name,
                 'display_title': x360._strip_rom_extension(base_name),
                 'size': sz,
                 'size_human': _format_bytes_human(sz),
                 'ext': ext,
+                'browsable_pack': can_browse,
                 'compatible': is_compat,
-                'compatibility_note': '' if is_compat else compat_note,
-            })
-        matched.sort(key=lambda x: (not x['compatible'], x['name'].lower()))
+            }
+            if not is_compat and compat_note:
+                entry_obj['compatibility_note'] = compat_note
+            matched.append(entry_obj)
+
+        if one_per_game and matched:
+            matched = _dedupe_best_one_per_game(matched, prefer_region=prefer_region, console=console, key_field='name')
+
+        # Auto-peek inside large browsable packs if explicitly requested OR if a game filter had 0 top-level matches
+        inner_matches = []
+        browsable_packs.sort(key=lambda x: -x['size'])
+        should_peek = browse_packs or ((filter_q or kws_low) and len(matched) == 0 and len(browsable_packs) > 0)
+        if should_peek and browsable_packs:
+            packs_to_peek = [p for p in browsable_packs if p['size'] >= 5 * 1024 * 1024][:2] or browsable_packs[:1]
+            for pk in packs_to_peek:
+                raw_inner = fetch_ia_archive_entries(identifier, pk['archive'], ia_session=ia_session)
+                if not raw_inner.get('supported'):
+                    continue
+                filt = filter_ia_archive_entries(
+                    raw_inner['entries'],
+                    console=console,
+                    filter_q=filter_q,
+                    keywords=kws_low,
+                    exclude_keywords=ex_low,
+                    game_only=True,
+                    limit=limit,
+                    one_per_game=one_per_game,
+                    prefer_region=prefer_region,
+                )
+                for inf in filt['files']:
+                    is_compat, compat_note = _check_file_compatibility_pre_download(inf['name'], console, pack_title=title)
+                    in_obj = {
+                        'name': inf['name'],
+                        'display_title': x360._strip_rom_extension(inf['display_name']),
+                        'inside_archive': pk['archive'],
+                        'size': inf['size'],
+                        'size_human': _format_bytes_human(inf['size']),
+                        'ext': inf['extension'],
+                        'compatible': is_compat,
+                    }
+                    if not is_compat and compat_note:
+                        in_obj['compatibility_note'] = compat_note
+                    inner_matches.append(in_obj)
+
+        matched.sort(key=lambda x: (not x['compatible'], -_score_rom_quality(x['name'], prefer_region, console), x['name'].lower()))
+        inner_matches.sort(key=lambda x: (not x['compatible'], -_score_rom_quality(x['name'], prefer_region, console), x['name'].lower()))
+        combined_files = (inner_matches + matched)[:limit] if (should_peek and inner_matches and len(matched) == 0) else matched[:limit]
         con_readable = CONSOLE_CONFIG[console].get('readable_extensions', []) if console in CONSOLE_CONFIG else []
-        return {
+        out = {
             'identifier': identifier,
             'pack_title': title,
             'description': desc,
@@ -4297,11 +4876,520 @@ def _build_ai_tool_handlers(auth_config):
             'console': console,
             'console_readable_extensions': con_readable,
             'total_item_files': len(raw_files),
-            'matched_count': len(matched),
-            'compatible_count': sum(1 for x in matched if x['compatible']),
+            'matched_count': len(matched) if len(matched) > 0 else len(inner_matches),
+            'compatible_count': sum(1 for x in (matched or inner_matches) if x['compatible']),
             'total_size_human': _format_bytes_human(total_bytes),
-            'files': matched[:limit],
+            'browsable_packs': browsable_packs[:10],
+            'files': combined_files,
         }
+        if inner_matches:
+            out['inner_pack_matches'] = len(inner_matches)
+            if len(matched) > 0:
+                out['inner_pack_files'] = inner_matches[:limit]
+        return out
+
+    def _h_browse_archive_pack(args, _ctx):
+        identifier = str(args.get('identifier') or '').strip()
+        archive = str(args.get('archive') or '').strip()
+        if not identifier or not archive:
+            return {'error': 'Both identifier and archive filename are required.'}
+        console = resolve_ai_console_key(args.get('console') or 'all')
+        filter_q = str(args.get('filter_q') or '').strip().lower()
+        raw_kws = args.get('keywords') or []
+        if isinstance(raw_kws, str):
+            raw_kws = [k.strip() for k in re.split(r'[,;]+', raw_kws) if k.strip()]
+        kws_low = [str(k).strip().lower() for k in raw_kws if str(k).strip()]
+        raw_ex = args.get('exclude_keywords') or []
+        if isinstance(raw_ex, str):
+            raw_ex = [k.strip() for k in re.split(r'[,;]+', raw_ex) if k.strip()]
+        ex_low = [str(k).strip().lower() for k in raw_ex if str(k).strip()]
+        page = max(1, safe_int(args.get('page', 1), 1))
+        compact = bool(args.get('compact', False))
+        prefer_region = str(args.get('prefer_region') or 'USA').strip()
+        one_per_game = bool(args.get('one_per_game', compact or bool(kws_low)))
+        default_limit = 250 if compact else 60
+        max_limit = 300 if compact else 150
+        limit = min(max_limit, max(1, safe_int(args.get('limit', default_limit), default_limit)))
+
+        raw = fetch_ia_archive_entries(identifier, archive, ia_session=ia_session)
+        if not raw.get('supported'):
+            return {
+                'identifier': identifier,
+                'archive': archive,
+                'supported': False,
+                'restricted': bool(raw.get('restricted')),
+                'error': raw.get('error') or 'Archive contents cannot be browsed remotely on Internet Archive.',
+                'total_entries': 0,
+                'matched_count': 0,
+                'page': 1,
+                'total_pages': 1,
+                'has_more': False,
+                'files': [],
+            }
+
+        filt = filter_ia_archive_entries(
+            raw['entries'],
+            console=console,
+            filter_q=filter_q,
+            keywords=kws_low,
+            exclude_keywords=ex_low,
+            game_only=True,
+            limit=limit,
+            page=page,
+            one_per_game=one_per_game,
+            prefer_region=prefer_region,
+        )
+        con_readable = CONSOLE_CONFIG[console].get('readable_extensions', []) if console in CONSOLE_CONFIG else []
+        archive_prefix = f"{archive.strip('/')}/"
+
+        if compact:
+            compact_lines = []
+            compat_count = 0
+            total_matched_bytes = 0
+            for inf in filt['files']:
+                is_compat, _ = _check_file_compatibility_pre_download(inf['name'], console, pack_title=archive)
+                if is_compat:
+                    compat_count += 1
+                total_matched_bytes += inf['size']
+                sz_str = _format_bytes_human(inf['size']) if inf['size'] > 0 else '?'
+                tag = '' if is_compat else ' [incompatible]'
+                compact_lines.append(f"{inf['inner_path']} [{sz_str}]{tag}")
+            return {
+                'identifier': identifier,
+                'archive': archive,
+                'archive_prefix': archive_prefix,
+                'supported': True,
+                'compact': True,
+                'console': console,
+                'console_readable_extensions': con_readable,
+                'total_entries': filt['total_entries'],
+                'matched_count': filt['matched_count'],
+                'compatible_count': compat_count,
+                'page': filt['page'],
+                'total_pages': filt['total_pages'],
+                'has_more': filt['has_more'],
+                'showing_range': filt['showing_range'],
+                'shown_size_human': _format_bytes_human(total_matched_bytes),
+                'usage_note': f'Prefix any inner path below with "{archive_prefix}" when passing `filename` to `queue_downloads`.',
+                'files': compact_lines,
+            }
+
+        enriched = []
+        total_matched_bytes = 0
+        for inf in filt['files']:
+            is_compat, compat_note = _check_file_compatibility_pre_download(inf['name'], console, pack_title=archive)
+            total_matched_bytes += inf['size']
+            entry_obj = {
+                'name': inf['name'],
+                'inner_path': inf['inner_path'],
+                'display_title': x360._strip_rom_extension(inf['display_name']),
+                'size': inf['size'],
+                'size_human': _format_bytes_human(inf['size']),
+                'ext': inf['extension'],
+                'compatible': is_compat,
+            }
+            if not is_compat and compat_note:
+                entry_obj['compatibility_note'] = compat_note
+            enriched.append(entry_obj)
+        enriched.sort(key=lambda x: (not x['compatible'], x['inner_path'].lower()))
+        return {
+            'identifier': identifier,
+            'archive': archive,
+            'archive_prefix': archive_prefix,
+            'supported': True,
+            'compact': False,
+            'console': console,
+            'console_readable_extensions': con_readable,
+            'total_entries': filt['total_entries'],
+            'matched_count': filt['matched_count'],
+            'compatible_count': sum(1 for x in enriched if x['compatible']),
+            'page': filt['page'],
+            'total_pages': filt['total_pages'],
+            'has_more': filt['has_more'],
+            'showing_range': filt['showing_range'],
+            'truncated': filt['truncated'],
+            'shown_size_human': _format_bytes_human(total_matched_bytes),
+            'files': enriched,
+        }
+
+    def _h_find_specific_games(args, run_ctx):
+        """Precision game finder: locates ONLY the exact requested titles across Internet Archive ROM packs
+        (including opening browsable `.zip` packs via IA View Contents) and targeted individual-item fallback,
+        picks the single cleanest region/format copy per title (plus companion discs), skips already-installed
+        titles, stashes the plan under `plan_id`, and optionally queues downloads immediately."""
+        console = resolve_ai_console_key(args.get('console') or '')
+        if console not in CONSOLE_CONFIG:
+            return {'error': f'Unknown console key "{console}". Valid examples: n64, ps1, gba, snes, nes, xbox360, xbox_og.'}
+
+        raw_titles = args.get('titles') or []
+        if isinstance(raw_titles, str):
+            raw_titles = [t.strip() for t in re.split(r'[\n,;]+', raw_titles) if t.strip()]
+        req_titles = []
+        seen_req = set()
+        for t in raw_titles:
+            clean_t = str(t or '').strip()
+            nt = _normalize_match_text(clean_t)
+            if clean_t and nt and nt not in seen_req:
+                seen_req.add(nt)
+                req_titles.append(clean_t)
+        req_titles = req_titles[:60]
+        if not req_titles:
+            return {'error': 'Provide a non-empty list of specific game `titles` to find.'}
+
+        prefer_region = str(args.get('prefer_region') or 'USA').strip()
+        skip_installed = bool(args.get('skip_installed', True))
+        auto_queue = bool(args.get('auto_queue', False))
+        cancel_ev = run_ctx.get('cancel_event')
+        is_guest = not bool(auth_config)
+
+        # Phase 0: Check already-installed games for this console
+        already_installed = []
+        pending_titles = []
+        installed_titles = []
+        if skip_installed:
+            snap = _collect_library_snapshot()
+            for it in snap['items']:
+                if it.get('console_key') == console:
+                    installed_titles.append(it.get('title', '') or it.get('filename', ''))
+        for req_t in req_titles:
+            found_inst = None
+            for inst_t in installed_titles:
+                if _score_title_match(req_t, inst_t, prefer_region=prefer_region, console=console) is not None:
+                    found_inst = inst_t
+                    break
+            if found_inst:
+                already_installed.append({'requested': req_t, 'installed_title': found_inst})
+            else:
+                pending_titles.append(req_t)
+
+        # Best match state per requested title: title -> (score, candidate_dict, companion_list)
+        best_matches = {}
+        HIGH_CONF_SCORE = 230
+        scanned_items = set()
+        packs_checked = 0
+        skipped_restricted = 0
+
+        def _is_multi_game_pack_zip(fname, sz):
+            low = str(fname or '').lower()
+            if not low.endswith('.zip'):
+                return False
+            if any(bad in low for bad in _SKIP_PACK_ARCHIVE_TERMS):
+                return False
+            if sz >= 120 * 1024 * 1024:
+                return True
+            base_low = os.path.basename(low.replace('\\', '/'))
+            con_terms = [t.lower() for t in CONSOLE_CONFIG.get(console, {}).get('search_terms', [])]
+            con_folder = CONSOLE_CONFIG.get(console, {}).get('folder', '').lower()
+            if sz >= 25 * 1024 * 1024 and (
+                any(h in base_low for h in _PACK_ZIP_HINTS)
+                or any(ct in base_low for ct in con_terms)
+                or (con_folder and base_low in (f'{con_folder}.zip', f'{console}.zip'))
+            ):
+                return True
+            return False
+
+        def _extract_item_candidates(ident, pack_title):
+            """Yield playable candidate dicts from an IA item (top-level files + browsable multi-game `.zip` packs)."""
+            nonlocal skipped_restricted
+            ia_item = ia_session.get_item(ident)
+            if not getattr(ia_item, 'exists', True):
+                return [], False
+            meta = getattr(ia_item, 'metadata', {}) or {}
+            raw_files = ia_item.files if isinstance(ia_item.files, list) else []
+            restricted = bool(meta.get('access-restricted-item')) or any(
+                str(f.get('private', '')).lower() == 'true' for f in raw_files
+            )
+            if restricted and is_guest:
+                skipped_restricted += 1
+                return [], True
+
+            resolved_title = normalize_str(meta.get('title'), pack_title or ident)
+            top_playable = []
+            pack_zips = []
+            con_terms = [t.lower() for t in CONSOLE_CONFIG.get(console, {}).get('search_terms', [])]
+            con_name_low = CONSOLE_CONFIG.get(console, {}).get('name', '').lower()
+            con_folder = CONSOLE_CONFIG.get(console, {}).get('folder', '').lower()
+
+            for f in raw_files:
+                name = f.get('name', '')
+                if not name or f.get('source') == 'metadata' or any(name.lower().endswith(s) for s in METADATA_SUFFIXES):
+                    continue
+                _, mcons = match_file_extension(name, console=console)
+                if not mcons:
+                    continue
+                is_ok, _ = _check_file_compatibility_pre_download(name, console, pack_title=resolved_title)
+                if not is_ok:
+                    continue
+                sz = safe_int(f.get('size', 0))
+                if sz <= 0:
+                    continue
+                if _is_multi_game_pack_zip(name, sz):
+                    n_low = name.lower()
+                    # Prefer zips whose filename explicitly names the target console (for multi-console megasets)
+                    matches_con_name = (
+                        con_name_low in n_low
+                        or any(ct in n_low for ct in con_terms)
+                        or (con_folder and (f'{con_folder}.zip' in n_low or f'/{con_folder}/' in n_low))
+                    )
+                    pack_zips.append((matches_con_name, sz, name))
+                top_playable.append({
+                    'identifier': ident,
+                    'filename': name,
+                    'item_title': resolved_title,
+                    'size': sz,
+                    'inside_archive': '',
+                })
+
+            # Open multi-game .zip packs remotely:
+            # - If item has few outer files (<=12), open top 3 large pack zips
+            # - If item is a multi-console megaset (>12 files), ONLY open zips whose name specifically matches `console`!
+            zips_to_open = []
+            if pack_zips:
+                pack_zips.sort(key=lambda x: (not x[0], -x[1]))
+                if len(top_playable) <= 12:
+                    zips_to_open = [z[2] for z in pack_zips[:3]]
+                else:
+                    zips_to_open = [z[2] for z in pack_zips if z[0]][:2]
+
+            inner_candidates = []
+            for pk_name in zips_to_open:
+                if cancel_ev and cancel_ev.is_set():
+                    raise InterruptedError('Cancelled by user')
+                if run_ctx.get('emit'):
+                    run_ctx['emit']('tool', f"Browsing pack {os.path.basename(pk_name)}...")
+                raw_in = fetch_ia_archive_entries(ident, pk_name, ia_session=ia_session)
+                if not raw_in.get('supported') or len(raw_in.get('entries', [])) <= 2:
+                    continue
+                for entry in raw_in['entries']:
+                    dl_fn = entry['download_filename']
+                    _, mcons = match_file_extension(entry['inner_path'], console=console)
+                    if not mcons:
+                        continue
+                    ok_in, _ = _check_file_compatibility_pre_download(dl_fn, console, pack_title=resolved_title)
+                    if not ok_in or entry['size'] <= 0:
+                        continue
+                    inner_candidates.append({
+                        'identifier': ident,
+                        'filename': dl_fn,
+                        'item_title': resolved_title,
+                        'size': entry['size'],
+                        'inside_archive': pk_name,
+                    })
+
+            if inner_candidates and len(top_playable) <= 12:
+                return inner_candidates, False
+            return (inner_candidates + top_playable) if inner_candidates else top_playable, False
+
+        def _match_candidates_against_titles(candidates, target_titles):
+            if not candidates or not target_titles:
+                return
+            # Pre-group by normalized title key to collect multi-disc companions (e.g. PS1 Disc 1/2/3)
+            by_norm_title = {}
+            for cand in candidates:
+                bn = os.path.basename(cand['filename'].replace('\\', '/'))
+                nk = x360._normalize_title_key(bn)
+                if nk:
+                    by_norm_title.setdefault(nk, []).append(cand)
+
+            for req_t in target_titles:
+                cur = best_matches.get(req_t)
+                cur_score = cur[0] if cur else -9999
+                if cur_score >= HIGH_CONF_SCORE:
+                    continue
+                for cand in candidates:
+                    sc = _score_title_match(req_t, cand['filename'], prefer_region=prefer_region, console=console)
+                    if sc is None or sc <= cur_score:
+                        continue
+                    # Attach multi-disc companions from the same item/pack if this is Disc 1 / Disc N
+                    bn = os.path.basename(cand['filename'].replace('\\', '/'))
+                    disc_tag = x360._extract_disc_tag(bn)
+                    companions = []
+                    if disc_tag:
+                        nk = x360._normalize_title_key(bn)
+                        seen_discs = {disc_tag}
+                        for peer in by_norm_title.get(nk, []):
+                            p_bn = os.path.basename(peer['filename'].replace('\\', '/'))
+                            p_disc = x360._extract_disc_tag(p_bn)
+                            if p_disc and p_disc not in seen_discs:
+                                # Match same region / extension family
+                                if os.path.splitext(p_bn.lower())[1] == os.path.splitext(bn.lower())[1]:
+                                    seen_discs.add(p_disc)
+                                    companions.append(peer)
+                    cur_score = sc
+                    best_matches[req_t] = (sc, cand, companions)
+
+        # Phase A: Sweep top console-specific ROM packs first (fast & finds most cartridge/1G1R games in seconds)
+        if pending_titles:
+            pack_candidates = []
+            seen_pack_ids = set()
+            con_terms = [t.lower() for t in CONSOLE_CONFIG.get(console, {}).get('search_terms', [])]
+            primary_con_term = con_terms[0] if con_terms else console
+            for stype, q_hint, sort_m, lim in [
+                ('all', f'{primary_con_term} romset', 'downloads', 12),
+                ('packs', f'{primary_con_term} 1g1r', 'relevance', 10),
+                ('packs', '', 'downloads', 10),
+            ]:
+                if cancel_ev and cancel_ev.is_set():
+                    raise InterruptedError('Cancelled by user')
+                res, status = run_ia_search(q_hint, console=console, search_type=stype, sort_by=sort_m, page=1, limit=lim, ia_session=ia_session)
+                if status == 200:
+                    for it in res.get('items', []):
+                        t_low = f" {it.get('title', '').lower()} {it.get('description', '').lower()} "
+                        if any(ng in t_low for ng in _NON_GAME_PACK_TERMS):
+                            continue
+                        if any(bad in t_low for bad in _SKIP_PACK_ARCHIVE_TERMS):
+                            continue
+                        if it['identifier'] not in seen_pack_ids:
+                            seen_pack_ids.add(it['identifier'])
+                            pack_candidates.append(it)
+
+            # Prioritize single-console packs whose title explicitly mentions this console
+            def _pack_rank(doc):
+                tl = doc.get('title', '').lower()
+                is_console_specific = any(ct in tl for ct in con_terms)
+                is_1g1r_or_romset = any(k in tl for k in ('1g1r', 'romset', 'no-intro', 'redump', 'usa', 'collection'))
+                return (not is_console_specific, not is_1g1r_or_romset, -int(doc.get('downloads') or 0))
+
+            pack_candidates.sort(key=_pack_rank)
+
+            for item_doc in pack_candidates:
+                if cancel_ev and cancel_ev.is_set():
+                    raise InterruptedError('Cancelled by user')
+                remaining_need = [t for t in pending_titles if (t not in best_matches or best_matches[t][0] < HIGH_CONF_SCORE)]
+                if not remaining_need or packs_checked >= 6:
+                    break
+                ident = item_doc['identifier']
+                if ident in scanned_items:
+                    continue
+                scanned_items.add(ident)
+                if run_ctx.get('emit'):
+                    found_so_far = len(best_matches)
+                    run_ctx['emit']('tool', f"Scanning pack ({found_so_far}/{len(pending_titles)} found): {item_doc['title'][:48]}...")
+                try:
+                    cands, was_restricted = _extract_item_candidates(ident, item_doc['title'])
+                    if was_restricted or not cands:
+                        continue
+                    packs_checked += 1
+                    _match_candidates_against_titles(cands, remaining_need)
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    logger.debug(f'find_specific_games skipped pack {ident}: {exc}')
+
+        # Phase B: Targeted individual search for any titles still not found in packs
+        # Match every discovered item against ALL remaining missing titles so a single newly discovered pack solves multiple games!
+        still_missing = [t for t in pending_titles if t not in best_matches]
+        for req_t in still_missing[:16]:
+            if req_t in best_matches:
+                continue
+            if cancel_ev and cancel_ev.is_set():
+                raise InterruptedError('Cancelled by user')
+            if run_ctx.get('emit'):
+                run_ctx['emit']('tool', f"Searching specifically for \"{req_t}\" ({len(best_matches)}/{len(pending_titles)} found)...")
+            try:
+                res, status = run_ia_search(req_t, console=console, search_type='all', sort_by='relevance', page=1, limit=6, ia_session=ia_session)
+                if status != 200:
+                    continue
+                checked_for_title = 0
+                for item_doc in res.get('items', []):
+                    if checked_for_title >= 3 or (req_t in best_matches and best_matches[req_t][0] >= HIGH_CONF_SCORE):
+                        break
+                    t_low = f" {item_doc.get('title', '').lower()} {item_doc.get('description', '').lower()} "
+                    if any(ng in t_low for ng in _NON_GAME_PACK_TERMS) or any(bad in t_low for bad in _SKIP_PACK_ARCHIVE_TERMS):
+                        continue
+                    ident = item_doc['identifier']
+                    if ident in scanned_items:
+                        continue
+                    scanned_items.add(ident)
+                    cands, was_restricted = _extract_item_candidates(ident, item_doc['title'])
+                    if was_restricted or not cands:
+                        continue
+                    checked_for_title += 1
+                    all_still_need = [t for t in pending_titles if (t not in best_matches or best_matches[t][0] < HIGH_CONF_SCORE)]
+                    _match_candidates_against_titles(cands, all_still_need)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                logger.debug(f'find_specific_games fallback search failed for {req_t}: {exc}')
+
+        # Assemble final exact download list (deduplicated so no file is queued twice)
+        selected = []
+        matched_report = []
+        not_found = []
+        seen_dl_keys = set()
+        total_bytes = 0
+
+        for req_t in pending_titles:
+            hit = best_matches.get(req_t)
+            if not hit:
+                not_found.append(req_t)
+                continue
+            _, primary, companions = hit
+            all_files_for_title = [primary] + list(companions)
+            added_names = []
+            title_bytes = 0
+            for cand in all_files_for_title:
+                dl_key = (cand['identifier'], cand['filename'])
+                if dl_key in seen_dl_keys:
+                    continue
+                seen_dl_keys.add(dl_key)
+                selected.append({
+                    'identifier': cand['identifier'],
+                    'filename': cand['filename'],
+                    'item_title': cand['item_title'],
+                    'console': console,
+                    'search_console': console,
+                    'target_mode': console,
+                    'size': cand['size'],
+                })
+                total_bytes += cand['size']
+                title_bytes += cand['size']
+                added_names.append(os.path.basename(cand['filename'].replace('\\', '/')))
+            if added_names:
+                matched_report.append({
+                    'requested': req_t,
+                    'display_title': x360._strip_rom_extension(added_names[0]),
+                    'files_count': len(added_names),
+                    'identifier': primary['identifier'],
+                    'pack_title': primary['item_title'],
+                    'inside_archive': primary.get('inside_archive', ''),
+                    'size_human': _format_bytes_human(title_bytes),
+                })
+
+        plan_id = f'plan_{uuid.uuid4().hex[:8]}'
+        plan_obj = {'console': console, 'items': selected, 'total_bytes': total_bytes}
+        with ai_plans_lock:
+            if len(ai_plans) >= 30:
+                ai_plans.pop(next(iter(ai_plans)), None)
+            ai_plans[plan_id] = plan_obj
+        run_ctx['plans'][plan_id] = plan_obj
+
+        resp_obj = {
+            'plan_id': plan_id,
+            'console': console,
+            'console_name': CONSOLE_CONFIG[console]['name'],
+            'requested_count': len(req_titles),
+            'matched_count': len(matched_report),
+            'total_files': len(selected),
+            'total_bytes': total_bytes,
+            'total_size_human': _format_bytes_human(total_bytes),
+            'already_installed_count': len(already_installed),
+            'already_installed': already_installed,
+            'not_found': not_found,
+            'skipped_restricted_guest': skipped_restricted,
+            'matched': matched_report,
+        }
+
+        if auto_queue and selected:
+            dl_payload = [dict(it) for it in selected]
+            task_id = _start_download_task(dl_payload, auth_config=auth_config, auto_sort_all=False)
+            run_ctx['download_task_ids'].append(task_id)
+            resp_obj['task_id'] = task_id
+            resp_obj['queued'] = True
+        else:
+            resp_obj['queued'] = False
+
+        return resp_obj
 
     def _h_collect_by_budget(args, run_ctx):
         console = resolve_ai_console_key(args.get('console') or '')
@@ -4371,11 +5459,20 @@ def _build_ai_tool_handlers(auth_config):
         skipped_restricted = 0
         is_guest = not bool(auth_config)
         kws_low = [k.lower() for k in keywords_list]
+        # Specific title/franchise keywords (excluding generic pack/region words) strictly filter collected files
+        strict_title_kws = [
+            k for k in kws_low
+            if re.sub(r'[^a-z0-9-]+', '', k) not in _GENERIC_PACK_META_KWS
+        ]
+        if not strict_title_kws and query:
+            q_clean = re.sub(r'[^a-z0-9-]+', '', query.lower())
+            if q_clean and q_clean not in _GENERIC_PACK_META_KWS:
+                strict_title_kws = [query.lower()]
 
         def _file_priority(fn):
             low = fn.lower()
             score = 0
-            if kws_low and any(kw in low for kw in kws_low):
+            if kws_low and _any_keyword_matches(kws_low, low):
                 score += 65
             if '(usa)' in low or '(u)' in low:
                 score += 50
@@ -4416,6 +5513,7 @@ def _build_ai_tool_handlers(auth_config):
                 items_inspected += 1
 
                 playable = []
+                pack_archives = []
                 for f in raw_files:
                     name = f.get('name', '')
                     if not name or f.get('source') == 'metadata' or any(name.lower().endswith(s) for s in METADATA_SUFFIXES):
@@ -4432,7 +5530,50 @@ def _build_ai_tool_handlers(auth_config):
                     sz = safe_int(f.get('size', 0))
                     if sz <= 0:
                         continue
+                    if is_browsable_ia_archive(name):
+                        pack_archives.append((name, sz))
                     playable.append((name, sz))
+
+                # If an item bundles games inside a few large .zip ROM packs (e.g. a 4GB n64.zip),
+                # open the pack remotely via IA View Contents so we select individual games cleanly.
+                opened_any_pack = False
+                if pack_archives and len(playable) <= 8:
+                    expanded_inner = []
+                    for pk_name, pk_sz in sorted(pack_archives, key=lambda x: -x[1])[:3]:
+                        if pk_sz < 100 * 1024 * 1024 and not (kws_low or query) and pk_sz <= budget_bytes:
+                            continue
+                        if run_ctx.get('emit'):
+                            run_ctx['emit']('tool', f"Opening ROM pack {os.path.basename(pk_name)}...")
+                        raw_in = fetch_ia_archive_entries(ident, pk_name, ia_session=ia_session)
+                        if not raw_in.get('supported') or len(raw_in.get('entries', [])) <= 2:
+                            continue
+                        opened_any_pack = True
+                        filt_in = filter_ia_archive_entries(
+                            raw_in['entries'],
+                            console=console,
+                            filter_q='',
+                            keywords=strict_title_kws if strict_title_kws else (kws_low if kws_low else None),
+                            exclude_keywords=ex_list,
+                            game_only=True,
+                            limit=600,
+                        )
+                        entries_to_use = filt_in['files']
+                        if not entries_to_use and not strict_title_kws:
+                            entries_to_use = filter_ia_archive_entries(
+                                raw_in['entries'], console=console, exclude_keywords=ex_list, game_only=True, limit=600
+                            )['files']
+                        for inf in entries_to_use:
+                            ok_in, _ = _check_file_compatibility_pre_download(inf['name'], console, pack_title=item_doc['title'])
+                            if ok_in and inf['size'] > 0:
+                                expanded_inner.append((inf['name'], inf['size']))
+                    if expanded_inner or (opened_any_pack and strict_title_kws):
+                        playable = expanded_inner
+
+                if strict_title_kws:
+                    playable = [
+                        pair for pair in playable
+                        if _any_keyword_matches(strict_title_kws, os.path.basename(pair[0].replace('\\', '/')).lower())
+                    ]
 
                 playable.sort(key=lambda pair: (_file_priority(pair[0]), pair[0].lower()))
 
@@ -4499,7 +5640,7 @@ def _build_ai_tool_handlers(auth_config):
         }
 
         if auto_queue and selected:
-            dl_payload = [{k: v for k, v in it.items() if k != 'size'} for it in selected]
+            dl_payload = [dict(it) for it in selected]
             task_id = _start_download_task(dl_payload, auth_config=auth_config, auto_sort_all=False)
             run_ctx['download_task_ids'].append(task_id)
             resp_obj['task_id'] = task_id
@@ -4526,6 +5667,7 @@ def _build_ai_tool_handlers(auth_config):
                     'identifier': it['identifier'],
                     'filename': it['filename'],
                     'item_title': it.get('item_title', ''),
+                    'size': safe_int(it.get('size', 0)),
                     'console': eff_mode if eff_mode in CONSOLE_CONFIG else it.get('console', 'auto'),
                     'search_console': 'all' if eff_mode in ('auto', 'downloads') else eff_mode,
                     'target_mode': eff_mode,
@@ -4549,6 +5691,7 @@ def _build_ai_tool_handlers(auth_config):
                     'identifier': str(it['identifier']).strip(),
                     'filename': fn_str,
                     'item_title': it_title,
+                    'size': safe_int(it.get('size', 0)),
                     'console': target_mode if target_mode in CONSOLE_CONFIG else 'auto',
                     'search_console': 'all' if target_mode in ('auto', 'downloads') else target_mode,
                     'target_mode': target_mode,
@@ -4665,6 +5808,8 @@ def _build_ai_tool_handlers(auth_config):
         'get_library_summary': _h_library_summary,
         'search_archive': _h_search_archive,
         'inspect_archive_files': _h_inspect_files,
+        'browse_archive_pack': _h_browse_archive_pack,
+        'find_specific_games': _h_find_specific_games,
         'collect_games_by_budget': _h_collect_by_budget,
         'queue_downloads': _h_queue_downloads,
         'inspect_unsorted_folders': _h_inspect_unsorted,
@@ -4710,6 +5855,23 @@ def api_list_ai_models():
         return jsonify({'connected': False, 'error': str(e), 'models': []}), 400
 
 
+def _serialize_ai_run_unlocked(run_obj):
+    return {
+        'id': run_obj['id'],
+        'status': run_obj['status'],
+        'stage': run_obj['stage'],
+        'prompt': run_obj['prompt'],
+        'reply': run_obj['reply'],
+        'reasoning': run_obj.get('reasoning', ''),
+        'steps': list(run_obj['steps']),
+        'download_task_ids': list(run_obj['download_task_ids']),
+        'sorted_count': run_obj['sorted_count'],
+        'library_changed': run_obj['library_changed'],
+        'error': run_obj['error'],
+        'started_at': run_obj['started_at'],
+    }
+
+
 @app.route('/api/ai/run', methods=['POST'])
 def api_ai_run():
     auth_err = require_session()
@@ -4735,18 +5897,21 @@ def api_ai_run():
         'stage': 'Connecting to AI model...',
         'prompt': prompt,
         'reply': '',
+        'reasoning': '',
         'steps': [],
         'download_task_ids': [],
         'sorted_count': 0,
         'library_changed': False,
         'error': '',
         'started_at': datetime.now().isoformat(),
+        '_seq': 0,
     }
     ev = threading.Event()
     with ai_runs_lock:
         _prune_job_store(ai_runs, ai_cancel_events)
         ai_runs[run_id] = run_obj
         ai_cancel_events[run_id] = ev
+        ai_runs_cond.notify_all()
 
     def _worker():
         def _on_event(kind, message, detail=None):
@@ -4754,6 +5919,13 @@ def api_ai_run():
                 run_obj['stage'] = message
                 if kind == 'tool_done' and isinstance(detail, dict):
                     run_obj['steps'].append(detail)
+                elif kind == 'stream' and isinstance(detail, dict):
+                    if 'content' in detail:
+                        run_obj['reply'] = detail['content']
+                    if 'reasoning' in detail:
+                        run_obj['reasoning'] = detail['reasoning']
+                run_obj['_seq'] += 1
+                ai_runs_cond.notify_all()
 
         try:
             handlers = _build_ai_tool_handlers(auth_config)
@@ -4772,21 +5944,29 @@ def api_ai_run():
                 run_obj['status'] = 'completed'
                 run_obj['stage'] = 'Completed'
                 run_obj['reply'] = result['reply']
+                run_obj['reasoning'] = result.get('reasoning', run_obj.get('reasoning', ''))
                 run_obj['steps'] = result['steps']
                 run_obj['download_task_ids'] = result['download_task_ids']
                 run_obj['sorted_count'] = result['sorted_count']
                 run_obj['library_changed'] = result['library_changed']
+                run_obj['_seq'] += 1
+                ai_runs_cond.notify_all()
         except InterruptedError:
             with ai_runs_lock:
                 run_obj['status'] = 'cancelled'
                 run_obj['stage'] = 'Cancelled'
-                run_obj['reply'] = 'AI request cancelled.'
+                if not run_obj['reply']:
+                    run_obj['reply'] = 'AI request cancelled.'
+                run_obj['_seq'] += 1
+                ai_runs_cond.notify_all()
         except Exception as exc:
             logger.exception('AI agent run failed')
             with ai_runs_lock:
                 run_obj['status'] = 'error'
                 run_obj['stage'] = 'Error'
                 run_obj['error'] = str(exc)
+                run_obj['_seq'] += 1
+                ai_runs_cond.notify_all()
 
     threading.Thread(target=_worker, daemon=True).start()
     return jsonify({'run_id': run_id, 'status': 'started'})
@@ -4801,11 +5981,50 @@ def api_ai_status(run_id):
         run_obj = ai_runs.get(run_id)
         if not run_obj:
             return jsonify({'error': 'AI run not found'}), 404
-        return jsonify({
-            **run_obj,
-            'steps': list(run_obj['steps']),
-            'download_task_ids': list(run_obj['download_task_ids']),
-        })
+        return jsonify(_serialize_ai_run_unlocked(run_obj))
+
+
+@app.route('/api/ai/stream/<run_id>', methods=['GET'])
+def api_ai_stream(run_id):
+    """Stream live AI tokens, reasoning thoughts, tool steps, and completion over Server-Sent Events (SSE)."""
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with ai_runs_lock:
+        if run_id not in ai_runs:
+            return jsonify({'error': 'AI run not found'}), 404
+
+    def _event_stream():
+        last_seq = -1
+        while True:
+            with ai_runs_lock:
+                run_obj = ai_runs.get(run_id)
+                if not run_obj:
+                    yield f"data: {json.dumps({'status': 'error', 'error': 'AI run not found'})}\n\n"
+                    return
+                if run_obj['_seq'] == last_seq and run_obj['status'] in ('running', 'cancelling'):
+                    ai_runs_cond.wait(timeout=15.0)
+                    run_obj = ai_runs.get(run_id)
+                    if not run_obj:
+                        return
+                    if run_obj['_seq'] == last_seq and run_obj['status'] in ('running', 'cancelling'):
+                        yield ": keepalive\n\n"
+                        continue
+                last_seq = run_obj['_seq']
+                snap = _serialize_ai_run_unlocked(run_obj)
+            yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
+            if snap['status'] not in ('running', 'cancelling'):
+                return
+
+    return Response(
+        _event_stream(),
+        mimetype='text/event-stream',
+        headers={
+            'Cache-Control': 'no-cache',
+            'X-Accel-Buffering': 'no',
+            'Connection': 'keep-alive',
+        },
+    )
 
 
 @app.route('/api/ai/cancel/<run_id>', methods=['POST'])
@@ -4821,6 +6040,8 @@ def api_ai_cancel(run_id):
         if run_obj['status'] == 'running':
             ev.set()
             run_obj['status'] = 'cancelling'
+            run_obj['_seq'] += 1
+            ai_runs_cond.notify_all()
     return jsonify({'success': True})
 
 

@@ -135,7 +135,38 @@ def strip_thinking_tags(text):
     if not text:
         return ''
     cleaned = re.sub(r'<think>.*?</think>', '', str(text), flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r'<think>.*$', '', cleaned, flags=re.DOTALL | re.IGNORECASE)
     return cleaned.strip()
+
+
+def split_thinking_and_content(text):
+    """Separate `<think>...</think>` (including an in-progress unclosed `<think>` while streaming)
+    from user-visible text, and hide raw fallback tool-call markers (`[TOOL_REQUEST]` / `<tool_call>`)."""
+    if not text:
+        return '', ''
+    src = str(text)
+    think_chunks = []
+
+    def _collect_closed(m):
+        if m.group(1):
+            think_chunks.append(m.group(1).strip())
+        return ''
+
+    rem = re.sub(r'<think>(.*?)</think>', _collect_closed, src, flags=re.DOTALL | re.IGNORECASE)
+    open_m = re.search(r'<think>(.*)$', rem, flags=re.DOTALL | re.IGNORECASE)
+    if open_m:
+        if open_m.group(1):
+            think_chunks.append(open_m.group(1).strip())
+        rem = rem[:open_m.start()]
+
+    # Hide fallback tool-call blocks from visible streamed prose
+    rem = re.sub(r'\[TOOL_REQUEST\].*?(?:\[END_TOOL_REQUEST\]|$)', '', rem, flags=re.DOTALL | re.IGNORECASE)
+    rem = re.sub(r'<tool_call>.*?(?:</tool_call>|$)', '', rem, flags=re.DOTALL | re.IGNORECASE)
+    # Trim incomplete trailing `<think` or `<tool_call` tag fragment while streaming
+    rem = re.sub(r'<(?:t(?:h(?:i(?:n(?:k)?)?)?|o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?)?$', '', rem, flags=re.IGNORECASE)
+
+    thinking = '\n\n'.join(c for c in think_chunks if c)
+    return thinking, rem.strip()
 
 
 def _parse_fallback_tool_calls(content):
@@ -352,7 +383,9 @@ AGENT_TOOLS = [
             'name': 'inspect_archive_files',
             'description': (
                 'List playable files, clean file titles, and sizes inside a specific Internet Archive item/pack. '
-                'Returns the pack title, description, and individual file titles so you can judge relevance and filter by keywords.'
+                'Returns the pack title, description, individual file titles, and flags any `browsable_pack` archives '
+                '(e.g. `.zip` ROM packs) whose internal games can be opened individually via `browse_archive_pack` '
+                'or automatically when `browse_packs` is true.'
             ),
             'parameters': {
                 'type': 'object',
@@ -363,12 +396,25 @@ AGENT_TOOLS = [
                     'keywords': {
                         'type': 'array',
                         'items': {'type': 'string'},
-                        'description': 'Optional list of keywords (match files containing any of these words in their title/filename).',
+                        'description': 'Optional list of game titles or keywords (punctuation-tolerant matching — e.g. ["Super Mario 64", "Zelda: Ocarina of Time", "GoldenEye 007"]). Ideal for finding specific titles inside a pack.',
                     },
                     'exclude_keywords': {
                         'type': 'array',
                         'items': {'type': 'string'},
                         'description': 'Optional list of words to skip in filenames (e.g. ["beta", "proto", "demo", "japan"]).',
+                    },
+                    'browse_packs': {
+                        'type': 'boolean',
+                        'description': 'If true, automatically open large browsable pack archives (like `.zip` ROM sets) inside the item to list individual games inside them.',
+                    },
+                    'one_per_game': {
+                        'type': 'boolean',
+                        'description': 'Collapse regional/revision duplicates into the single best clean copy per game (default true when keywords are given).',
+                    },
+                    'prefer_region': {
+                        'type': 'string',
+                        'enum': ['USA', 'Europe', 'Japan', 'World'],
+                        'description': 'Preferred release region when deduplicating or sorting (default "USA").',
                     },
                     'limit': {'type': 'integer', 'description': 'Max files to return (default 40, max 100).'},
                 },
@@ -379,23 +425,108 @@ AGENT_TOOLS = [
     {
         'type': 'function',
         'function': {
+            'name': 'browse_archive_pack',
+            'description': (
+                'Open a specific `.zip` (or other browsable) ROM pack file inside an Internet Archive item using '
+                'Internet Archive remote View Contents — WITHOUT downloading the whole pack. Supports server-side '
+                'filtering (`filter_q`, `keywords`, `exclude_keywords`), pagination (`page`), and a high-density '
+                '`compact=true` mode that lists up to 300 titles per page so you can scan an entire pack catalog '
+                'for genre/quality picks. Returns downloadable paths (or `archive_prefix` + inner paths in compact mode) '
+                'ready for `queue_downloads`.'
+            ),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'identifier': {'type': 'string', 'description': 'Internet Archive item identifier.'},
+                    'archive': {'type': 'string', 'description': 'Exact archive filename inside the item (e.g. "n64.zip" or "roms/SNES.zip").'},
+                    'console': {'type': 'string', 'description': 'Console key (e.g. "n64", "ps1", "gba") or "all".'},
+                    'filter_q': {'type': 'string', 'description': 'Optional substring filter for game names inside the pack (e.g. "mario", "goldeneye").'},
+                    'keywords': {
+                        'type': 'array',
+                        'items': {'type': 'string'},
+                        'description': 'Optional list of specific game titles or keywords to match inside the pack (punctuation-tolerant — e.g. ["Super Mario 64", "Zelda: Ocarina of Time", "Banjo-Kazooie"]).',
+                    },
+                    'exclude_keywords': {
+                        'type': 'array',
+                        'items': {'type': 'string'},
+                        'description': 'Optional words to exclude from inner filenames (e.g. ["japan", "beta", "demo", "proto"]).',
+                    },
+                    'page': {'type': 'integer', 'description': 'Page number for browsing large packs (starts at 1).'},
+                    'compact': {
+                        'type': 'boolean',
+                        'description': 'If true, returns a compact title list (up to 300 unique games/page) ideal for scanning a whole pack catalog by genre or popularity. Prefix each inner filename with `archive_prefix` when passing to `queue_downloads`.',
+                    },
+                    'one_per_game': {
+                        'type': 'boolean',
+                        'description': 'Collapse regional/revision/beta duplicates into the single cleanest copy per unique game (default true when compact=true or keywords are set).',
+                    },
+                    'prefer_region': {
+                        'type': 'string',
+                        'enum': ['USA', 'Europe', 'Japan', 'World'],
+                        'description': 'Preferred release region when deduplicating (default "USA").',
+                    },
+                    'limit': {'type': 'integer', 'description': 'Max matching inner files per page (default 60, or 250 when compact=true; max 150 detailed / 300 compact).'},
+                },
+                'required': ['identifier', 'archive'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'find_specific_games',
+            'description': (
+                'BEST TOOL for finding and/or downloading specific game titles OR a curated set of N popular/genre games '
+                '(e.g. "get me 20 popular N64 games", "download these 15 SNES RPGs", or "find GoldenEye, Mario 64, and Ocarina of Time"). '
+                'Pass the exact list of `titles` you want (up to 60). It sweeps top Internet Archive ROM packs, automatically opens '
+                'browsable `.zip` ROM packs remotely to pull individual games, falls back to targeted per-title searches for any missing '
+                'games, picks the single cleanest compatible copy per title (plus multi-disc companions), skips already-installed games, '
+                'stores the exact result under a `plan_id`, and optionally queues downloads immediately when `auto_queue=true`.'
+            ),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'console': {'type': 'string', 'description': 'Target console key (e.g. "n64", "ps1", "gba", "snes", "nes", "xbox360", "xbox_og").'},
+                    'titles': {
+                        'type': 'array',
+                        'items': {'type': 'string'},
+                        'description': 'Exact list of game titles to locate (1 to 60 titles, e.g. ["Super Mario 64", "Legend of Zelda: Ocarina of Time", "GoldenEye 007", ...]).',
+                    },
+                    'prefer_region': {
+                        'type': 'string',
+                        'enum': ['USA', 'Europe', 'Japan', 'World'],
+                        'description': 'Preferred release region (default "USA").',
+                    },
+                    'skip_installed': {'type': 'boolean', 'description': 'Skip titles already installed in the library (default true).'},
+                    'auto_queue': {'type': 'boolean', 'description': 'If true, immediately queue ONLY the exact matched titles for download.'},
+                },
+                'required': ['console', 'titles'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
             'name': 'collect_games_by_budget',
             'description': (
-                'High-level smart collector: searches popular Internet Archive items & ROM packs for a console using optional '
-                'keywords/exclusions, skips non-game items (manuals/OSTs/magazines), already-installed titles, and duplicate/beta dumps, '
-                'and selects playable game files up to `max_total_gb`. Stores the exact file list under a `plan_id` (returning pack '
-                'titles and selected file titles) and can immediately queue downloads if `auto_queue` is true.'
+                'ONLY for open-ended bulk storage-budget requests (e.g. "fill 50GB with popular N64 games" or '
+                '"download 10GB of GBA games"). DO NOT use this tool when the user asks for specific game titles, '
+                'a specific list of N titles (e.g. 20 specific games), or asks you to hand-pick specific games — '
+                'for those, use `search_archive` + `inspect_archive_files` / `browse_archive_pack` and pass ONLY '
+                'the exact chosen files to `queue_downloads`. '
+                'Collects playable games up to `max_total_gb`, skips non-game items and duplicates, stores the plan '
+                'under `plan_id`, and optionally queues downloads if `auto_queue` is true.'
             ),
             'parameters': {
                 'type': 'object',
                 'properties': {
                     'console': {'type': 'string', 'description': 'Target console key (e.g. "n64", "ps1", "gba", "snes", "xbox360", "xbox_og").'},
                     'max_total_gb': {'type': 'number', 'description': 'Target size budget in gigabytes (e.g. 10, 50, 100).'},
-                    'query': {'type': 'string', 'description': 'Optional primary topic/genre/title query (e.g. "rpg", "mario", "usa").'},
+                    'query': {'type': 'string', 'description': 'Optional broad topic/region query (e.g. "usa", "no-intro", "redump").'},
                     'keywords': {
                         'type': 'array',
                         'items': {'type': 'string'},
-                        'description': 'Optional alternative keywords/franchises/tags to search across (e.g. ["zelda", "mario", "banjo", "goldeneye"]).',
+                        'description': 'Optional filter terms if narrowing a bulk budget fill (only matching files will be collected when title keywords are provided).',
                     },
                     'exclude_keywords': {
                         'type': 'array',
@@ -429,8 +560,9 @@ AGENT_TOOLS = [
                             'type': 'object',
                             'properties': {
                                 'identifier': {'type': 'string'},
-                                'filename': {'type': 'string'},
+                                'filename': {'type': 'string', 'description': 'Top-level filename OR inner pack path returned by browse_archive_pack (e.g. "n64.zip/Super Mario 64 (USA).z64").'},
                                 'item_title': {'type': 'string'},
+                                'size': {'type': 'integer', 'description': 'Optional known byte size from inspect_archive_files or browse_archive_pack.'},
                             },
                             'required': ['identifier', 'filename'],
                         },
@@ -572,14 +704,184 @@ CRITICAL PRE-DOWNLOAD FILE & TYPE VERIFICATION RULES:
   * If any wrong-type zip or incompatible files remain in a console folder, IMMEDIATELY call `cleanup_console_folder(console=..., remove_wrong_files=true, remove_duplicates=true)` to delete those wrong files.
   * If wrong-type zips or junk files are sitting in `Downloads` or `LargeFiles`, call `delete_unsorted_files` to remove them cleanly.
 
+CHOOSING THE RIGHT SEARCH & DOWNLOAD WORKFLOW:
+- SPECIFIC TITLES OR CURATED COUNTS OF POPULAR / GENRE GAMES (e.g. "get me 20 popular N64 games", "download these 20 specific games", "find the 15 best PS1 RPGs and download them", or "get me GoldenEye, Mario 64, and Ocarina of Time"):
+  * PREFERRED TOOL: Call `find_specific_games(console=..., titles=[...], prefer_region="USA", skip_installed=true, auto_queue=true/false)`!
+    - If the user asked for "20 popular N64 games" or "15 best SNES RPGs" without naming them, choose the exact 20 (or 15) iconic, genuinely popular titles for that console yourself and pass them in `titles` to `find_specific_games`!
+    - If the user gave a specific list of titles, pass their exact titles in `titles`.
+    - Set `auto_queue=true` when the user asked to download/get/add them to the library, or `auto_queue=false` if they only asked to list/check availability first.
+    - `find_specific_games` automatically sweeps ROM packs, opens browsable `.zip` packs remotely for individual games, runs targeted searches for missing titles, verifies format compatibility, skips duplicates/betas/already-installed games, and queues ONLY those exact titles.
+    - Report clearly which titles were found & queued, any already installed, and any not found. (If a few requested titles weren't found and the user asked for a count like "20 popular games", you can call `find_specific_games` once more with a few backup iconic titles to top up to 20!)
+  * NEVER use `collect_games_by_budget` for specific titles or a specific count of games — `collect_games_by_budget` is ONLY for open-ended GB-budget bulk fills.
+- BROWSING / EXPLORING A SPECIFIC PACK (e.g. "what's inside this pack?" or "let me pick from a pack"):
+  * Call `search_archive` -> `inspect_archive_files` / `browse_archive_pack(compact=true, one_per_game=true, page=1, limit=250)` (advancing `page=2, 3...` if `has_more` is true) to inspect unique clean titles, then pass exact chosen files (`archive_prefix + inner_path`) to `queue_downloads`.
+- OPEN-ENDED STORAGE-BUDGET BULK REQUESTS (e.g. "find 100GB of popular N64 games and add them to my library"):
+  * Use `collect_games_by_budget` (`auto_queue=true` when asked to add/download; `auto_queue=false` if only asked to list). Report exact counts and GB honestly if the available library is smaller than requested.
+
 OTHER GUIDELINES:
 - Always call tools rather than guessing file names, pack contents, sizes, or library contents.
 - Search with different keywords when helpful: use `search_archive`'s `keywords`, `keyword_mode` ("any"/"all"), `exclude_keywords`, and `sort_by` ("downloads"/"relevance"/"date"), or run follow-up searches with alternative terms ("No-Intro", "Redump", "USA", "1G1R", franchise names).
 - Folder layout rule: Salvia emulator folders (`psx/`, `n64/`, `gba/`, `snes/`, etc.) store game files FLAT directly inside the console folder (no extra game subfolders).
-- Bulk budget requests (e.g. "find 100GB of popular N64 games and add them to my library"): prefer `collect_games_by_budget` (`auto_queue=true` when asked to add/download; `auto_queue=false` if only asked to list). Report exact counts and GB honestly if the available library is smaller than requested.
 - Sorting unsorted folders (`Downloads` / `LargeFiles`): call `sort_unsorted_folders` (defaulting to `folders=["downloads", "large_files"]`).
 - Auditing/cleaning folders for duplicates, wrong files, or stray subfolders: call `audit_console_folder` or `cleanup_console_folder`.
 - Keep final answers concise, concrete, and accurate."""
+
+
+def _stream_chat_completion(chat_url, headers, payload, timeout, cancel_event=None, on_stream=None, allow_tool_choice_retry=False):
+    """Execute an OpenAI-compatible `/chat/completions` call with live SSE streaming (`stream: True`).
+    Gracefully handles reasoning_content, inline `<think>` blocks, streamed `tool_calls`, immediate
+    cancellation mid-stream, and fallback to non-streaming JSON if the server doesn't stream."""
+    stream_payload = dict(payload)
+    stream_payload['stream'] = True
+
+    resp = requests.post(chat_url, headers=headers, json=stream_payload, timeout=timeout, stream=True)
+    if resp.status_code in (400, 422) and allow_tool_choice_retry and 'tool_choice' in stream_payload:
+        resp.close()
+        stream_payload.pop('tool_choice', None)
+        resp = requests.post(chat_url, headers=headers, json=stream_payload, timeout=timeout, stream=True)
+    if resp.status_code in (400, 422):
+        # Fallback if a custom server rejects stream=True with tools
+        resp.close()
+        non_stream = dict(stream_payload)
+        non_stream['stream'] = False
+        resp = requests.post(chat_url, headers=headers, json=non_stream, timeout=timeout)
+        if not resp.ok:
+            raise RuntimeError(_extract_http_error(resp))
+        return _parse_non_stream_choice(resp.json(), on_stream=on_stream)
+
+    if not resp.ok:
+        err_msg = _extract_http_error(resp)
+        resp.close()
+        raise RuntimeError(err_msg)
+
+    ctype = (resp.headers.get('Content-Type') or '').lower()
+    if 'application/json' in ctype and 'event-stream' not in ctype:
+        try:
+            data = resp.json()
+        finally:
+            resp.close()
+        return _parse_non_stream_choice(data, on_stream=on_stream)
+
+    raw_content_parts = []
+    reasoning_parts = []
+    tool_calls_by_idx = {}
+    last_emit_ts = 0.0
+
+    try:
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError('Cancelled by user')
+            if not raw_line:
+                continue
+            line = raw_line.strip()
+            if not line or line.startswith(':'):
+                continue
+            if line.startswith('data:'):
+                data_str = line[5:].strip()
+            else:
+                continue
+            if data_str == '[DONE]':
+                break
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+
+            choices = chunk.get('choices') or []
+            if not choices:
+                continue
+            delta = choices[0].get('delta') or choices[0].get('message') or {}
+            if not isinstance(delta, dict):
+                continue
+
+            changed = False
+            r_piece = delta.get('reasoning_content') or delta.get('reasoning')
+            if isinstance(r_piece, str) and r_piece:
+                reasoning_parts.append(r_piece)
+                changed = True
+
+            c_piece = delta.get('content')
+            if isinstance(c_piece, str) and c_piece:
+                raw_content_parts.append(c_piece)
+                changed = True
+
+            tc_deltas = delta.get('tool_calls')
+            if isinstance(tc_deltas, list):
+                for tcd in tc_deltas:
+                    if not isinstance(tcd, dict):
+                        continue
+                    idx = tcd.get('index', len(tool_calls_by_idx))
+                    slot = tool_calls_by_idx.setdefault(idx, {
+                        'id': '',
+                        'type': 'function',
+                        'function': {'name': '', 'arguments': ''},
+                    })
+                    if tcd.get('id'):
+                        slot['id'] = str(tcd['id'])
+                    if tcd.get('type'):
+                        slot['type'] = str(tcd['type'])
+                    fn = tcd.get('function') or {}
+                    if isinstance(fn, dict):
+                        if fn.get('name'):
+                            slot['function']['name'] += str(fn['name'])
+                        if fn.get('arguments'):
+                            slot['function']['arguments'] += str(fn['arguments'])
+
+            if changed and on_stream:
+                now = time.monotonic()
+                if (now - last_emit_ts) >= 0.035:
+                    last_emit_ts = now
+                    raw_so_far = ''.join(raw_content_parts)
+                    inline_think, visible = split_thinking_and_content(raw_so_far)
+                    ext_reason = ''.join(reasoning_parts).strip()
+                    combined_reason = '\n\n'.join(p for p in (ext_reason, inline_think) if p)
+                    # Suppress streaming visible prose if tool calls have already started on this turn
+                    on_stream('' if tool_calls_by_idx else visible, combined_reason)
+    finally:
+        resp.close()
+
+    raw_content = ''.join(raw_content_parts)
+    inline_think, visible_final = split_thinking_and_content(raw_content)
+    ext_reason = ''.join(reasoning_parts).strip()
+    combined_reason = '\n\n'.join(p for p in (ext_reason, inline_think) if p)
+
+    assembled_calls = []
+    for idx in sorted(tool_calls_by_idx.keys()):
+        slot = tool_calls_by_idx[idx]
+        if slot['function']['name']:
+            if not slot['id']:
+                slot['id'] = f'call_{uuid.uuid4().hex[:8]}'
+            assembled_calls.append(slot)
+
+    if on_stream:
+        on_stream('' if assembled_calls else visible_final, combined_reason)
+
+    return {
+        'raw_content': raw_content,
+        'visible_content': visible_final,
+        'reasoning': combined_reason,
+        'tool_calls': assembled_calls,
+    }
+
+
+def _parse_non_stream_choice(data, on_stream=None):
+    choices = data.get('choices') or []
+    if not choices:
+        raise RuntimeError('AI server returned no response choices.')
+    assistant_msg = choices[0].get('message') or {}
+    raw_content = assistant_msg.get('content') or ''
+    ext_reason = str(assistant_msg.get('reasoning_content') or assistant_msg.get('reasoning') or '').strip()
+    tool_calls = assistant_msg.get('tool_calls') or []
+    inline_think, visible_final = split_thinking_and_content(raw_content)
+    combined_reason = '\n\n'.join(p for p in (ext_reason, inline_think) if p)
+    if on_stream:
+        on_stream('' if tool_calls else visible_final, combined_reason)
+    return {
+        'raw_content': raw_content,
+        'visible_content': visible_final,
+        'reasoning': combined_reason,
+        'tool_calls': tool_calls,
+    }
 
 
 def run_ai_agent(
@@ -591,10 +893,10 @@ def run_ai_agent(
     on_event=None,
     cancel_event=None,
 ):
-    """Run a bounded OpenAI-compatible tool-calling loop for 360Central.
+    """Run a bounded OpenAI-compatible streaming tool-calling loop for 360Central.
 
     `tool_handlers` maps each tool name in `AGENT_TOOLS` to a callable accepting `(args_dict, run_ctx)`.
-    Returns a dict with `reply`, `steps`, `download_task_ids`, `sorted_count`, and `library_changed`.
+    Returns a dict with `reply`, `reasoning`, `steps`, `download_task_ids`, `sorted_count`, and `library_changed`.
     """
     cfg = merge_ai_settings(ai_settings)
     if not cfg['enabled']:
@@ -625,9 +927,16 @@ def run_ai_agent(
     messages.append({'role': 'user', 'content': user_prompt})
 
     steps_log = []
+    reasoning_history = []
     max_steps = cfg['max_steps']
     chat_url = f"{cfg['base_url']}/chat/completions"
     headers = _build_headers(cfg['api_key'])
+
+    def _combined_reasoning(current_step_reason=''):
+        parts = list(reasoning_history)
+        if current_step_reason:
+            parts.append(current_step_reason)
+        return '\n\n---\n\n'.join(p for p in parts if p)
 
     final_reply = ''
     for step_idx in range(max_steps):
@@ -643,29 +952,39 @@ def run_ai_agent(
             'temperature': cfg['temperature'],
         }
 
-        resp = requests.post(chat_url, headers=headers, json=payload, timeout=cfg['timeout'])
-        if resp.status_code in (400, 422) and step_idx == 0:
-            # Retry without tool_choice in case a local OpenAI-compat server rejects tool_choice='auto'
-            payload.pop('tool_choice', None)
-            resp = requests.post(chat_url, headers=headers, json=payload, timeout=cfg['timeout'])
-        if not resp.ok:
-            raise RuntimeError(_extract_http_error(resp))
+        def _on_step_stream(visible_text, step_reason):
+            _emit('stream', 'Responding...' if visible_text else f'Thinking (step {step_idx + 1}/{max_steps})...', {
+                'content': visible_text,
+                'reasoning': _combined_reasoning(step_reason),
+            })
 
-        data = resp.json()
-        choices = data.get('choices') or []
-        if not choices:
-            raise RuntimeError('AI server returned no response choices.')
+        turn = _stream_chat_completion(
+            chat_url,
+            headers,
+            payload,
+            timeout=cfg['timeout'],
+            cancel_event=cancel_event,
+            on_stream=_on_step_stream,
+            allow_tool_choice_retry=(step_idx == 0),
+        )
 
-        assistant_msg = choices[0].get('message') or {}
-        raw_content = assistant_msg.get('content') or ''
-        tool_calls = assistant_msg.get('tool_calls') or []
+        raw_content = turn['raw_content']
+        tool_calls = turn['tool_calls']
+        if turn['reasoning']:
+            reasoning_history.append(turn['reasoning'])
 
         if not tool_calls and raw_content:
             tool_calls = _parse_fallback_tool_calls(raw_content)
 
         if not tool_calls:
-            final_reply = strip_thinking_tags(raw_content) or 'Done.'
+            final_reply = turn['visible_content'] or strip_thinking_tags(raw_content) or 'Done.'
             break
+
+        # Clear any partial pre-tool visible prose before running tools
+        _emit('stream', 'Preparing tool calls...', {
+            'content': '',
+            'reasoning': _combined_reasoning(),
+        })
 
         messages.append({
             'role': 'assistant',
@@ -737,14 +1056,25 @@ def run_ai_agent(
             'content': 'Summarize what was accomplished and any next steps concisely.',
         })
         try:
-            resp = requests.post(
+            def _on_sum_stream(visible_text, step_reason):
+                _emit('stream', 'Summarizing results...', {
+                    'content': visible_text,
+                    'reasoning': _combined_reasoning(step_reason),
+                })
+
+            sum_turn = _stream_chat_completion(
                 chat_url,
-                headers=headers,
-                json={'model': cfg['model'], 'messages': messages, 'temperature': cfg['temperature']},
+                headers,
+                {'model': cfg['model'], 'messages': messages, 'temperature': cfg['temperature']},
                 timeout=cfg['timeout'],
+                cancel_event=cancel_event,
+                on_stream=_on_sum_stream,
             )
-            if resp.ok:
-                final_reply = strip_thinking_tags(resp.json()['choices'][0]['message'].get('content', ''))
+            if sum_turn['reasoning']:
+                reasoning_history.append(sum_turn['reasoning'])
+            final_reply = sum_turn['visible_content'] or strip_thinking_tags(sum_turn['raw_content'])
+        except InterruptedError:
+            raise
         except Exception:
             pass
         if not final_reply:
@@ -752,6 +1082,7 @@ def run_ai_agent(
 
     return {
         'reply': final_reply,
+        'reasoning': _combined_reasoning(),
         'steps': steps_log,
         'download_task_ids': list(run_ctx['download_task_ids']),
         'sorted_count': run_ctx['sorted_count'],
@@ -767,7 +1098,25 @@ def _summarize_tool_result(fn_name, res):
     if fn_name == 'search_archive':
         return f"Found {res.get('total', 0):,} IA results (showing {len(res.get('items', []))})"
     if fn_name == 'inspect_archive_files':
-        return f"Inspected {res.get('identifier', '')}: {res.get('matched_count', 0)} playable files"
+        inner_note = f" (+{res.get('inner_pack_matches', 0)} inside pack(s))" if res.get('inner_pack_matches') else ''
+        return f"Inspected {res.get('identifier', '')}: {res.get('matched_count', 0)} playable files{inner_note}"
+    if fn_name == 'browse_archive_pack':
+        if not res.get('supported', True):
+            return f"Pack {res.get('archive', '')}: remote browse unavailable"
+        pg = res.get('page', 1)
+        tp = res.get('total_pages', 1)
+        pg_note = f" (page {pg}/{tp})" if tp and tp > 1 else ''
+        return f"Opened {res.get('archive', '')}{pg_note}: {res.get('matched_count', 0)} matching game(s) of {res.get('total_entries', 0)}"
+    if fn_name == 'find_specific_games':
+        queued_note = f" & queued task {res['task_id']}" if res.get('task_id') else ''
+        miss_cnt = len(res.get('not_found') or [])
+        miss_note = f", {miss_cnt} not found" if miss_cnt else ''
+        inst_cnt = res.get('already_installed_count', 0)
+        inst_note = f", {inst_cnt} already installed" if inst_cnt else ''
+        return (
+            f"Found {res.get('matched_count', 0)}/{res.get('requested_count', 0)} {res.get('console_name', '')} title(s) "
+            f"({res.get('total_size_human', '0 B')}){inst_note}{miss_note}{queued_note}"
+        )
     if fn_name == 'collect_games_by_budget':
         queued_note = f" & queued task {res['task_id']}" if res.get('task_id') else ''
         return (
