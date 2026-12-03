@@ -28,7 +28,7 @@
 ### 1. Prerequisites
 * **Python 3.10+** (`tkinter` included in standard Windows/macOS installers; on Debian/Ubuntu run `sudo apt install python3-tk`).
 * *(Optional)* [`iso2god-rs`](https://github.com/iliazeus/iso2god-rs) on `PATH` for native Rust ISO → GOD acceleration (360Central includes a built-in pure-Python chained SVOD/GOD converter when absent).
-* *(Optional)* `7z` (7-Zip) on `PATH` for `.7z` and `.rar` extraction on Windows/Linux (macOS uses built-in `bsdtar`; `.zip` and `.gz`/`.iso.gz` work natively everywhere).
+* *(Optional)* `7z` (7-Zip) on `PATH` (or in `C:\Program Files\7-Zip` / next to `360Central.exe`) for `.7z` and `.rar` extraction on Windows/Linux (Windows 10/11 and macOS also detect built-in `bsdtar`; `.zip` and `.gz`/`.iso.gz` work natively everywhere).
 
 ### 2. Install & Run
 ```bash
@@ -42,7 +42,29 @@ Open **`http://127.0.0.1:5000`** in your browser.
 
 > **Windows Drive Formatting Note:** If you plan to use the **FAT32 Format** option in **Drive Builder**, launch your terminal as **Administrator** before running `python app.py`.
 
-### 3. macOS Application (`.dmg` / `.app`)
+### 3. Windows Executable (`.exe`)
+* **Build `360Central.exe` from source (PowerShell or Command Prompt):**
+```powershell
+.\windows\build_exe.ps1
+```
+*(Or double-click `windows\build_exe.bat`.)*
+
+This automatically creates a local `.build-venv-win` virtual environment, installs dependencies + PyInstaller, generates `windows\AppIcon.ico`, and outputs a standalone **`dist\360Central.exe`**.
+
+* **Optional build flags:**
+  * `.\windows\build_exe.ps1 -OneDir` — builds a faster-starting folder bundle (`dist\360Central\360Central.exe` + `_internal\`) instead of a single-file `.exe`.
+  * `.\windows\build_exe.ps1 -Zip` — also packages the output into `dist\360Central-win64.zip` (combinable with `-OneDir`).
+  * `.\windows\build_exe.ps1 -Console` — keeps a console window attached for debugging.
+  * `.\windows\build_exe.ps1 -Python "C:\Path\To\python.exe"` — selects a specific Python 3.10+ interpreter.
+* **Running `360Central.exe`:**
+  * Double-click `360Central.exe` to start the embedded local server, add a **system tray icon**, and open 360Central in a dedicated desktop app window (Microsoft Edge / Chrome `--app` mode, falling back to your default browser).
+  * App data and caches live in `%LOCALAPPDATA%\360Central`, default downloads in `%USERPROFILE%\Downloads\360Central`, and backend logs in `%LOCALAPPDATA%\360Central\logs\backend.log`.
+  * **Portable mode:** Pass `--portable` or place an empty `portable.txt` file next to `360Central.exe` to store `data/`, `downloads/`, and logs alongside the executable.
+  * **CLI options:** `--port <N>`, `--browser` (open in default browser instead of app window), `--no-browser` (start in tray only), `--portable`, `--data-dir <PATH>`, `--download-dir <PATH>`.
+  * **FAT32 Drive Formatting:** Right-click `360Central.exe` → **Run as administrator**, or right-click the **360Central** system tray icon → **Restart as Administrator (FAT32 Format)**.
+  * Native Windows Explorer file/folder pickers work without Tkinter, optional external CLIs (`iso2god.exe`, `7z.exe`, `fat32format.exe`) are detected both on `PATH` and next to `360Central.exe`, and closing the window while downloads are active minimizes cleanly to the tray.
+
+### 4. macOS Application (`.dmg` / `.app`)
 * **Install from DMG:** Open `dist/360Central.dmg` and drag **360Central** to **Applications**.
   * *First-launch Gatekeeper note (unsigned / ad-hoc build):* If macOS warns that the developer cannot be verified, right-click **360Central.app** in Applications → **Open** (or go to **System Settings → Privacy & Security → Open Anyway**).
   * App data and caches live in `~/Library/Application Support/360Central`, default downloads in `~/Downloads/360Central`, and backend logs in `~/Library/Logs/360Central/backend.log`.
@@ -116,7 +138,7 @@ See [`IMPLEMENTATION.md`](IMPLEMENTATION.md) for the full architecture guide, bi
 
 * **Login rejected on Internet Archive:** Enter the **email address** tied to your archive.org account (not your screenname).
 * **Drive Builder can't auto-download a release:** GitHub API rate limits (60 req/hr unauthenticated) can throttle fetches—expand **Optional Local `.zip` Overrides** to supply any archive locally.
-* **Windows FAT32 format says access denied:** Close Windows Explorer windows pointing at the drive and restart `python app.py` from an **Administrator** terminal.
+* **Windows FAT32 format says access denied:** Close Windows Explorer windows pointing at the drive and either restart `python app.py` from an **Administrator** terminal, or (when using `360Central.exe`) right-click the **360Central** tray icon → **Restart as Administrator (FAT32 Format)**.
 * **Emulated game covers didn't appear after an offline session:** Click **Reload Covers** in the Library tab to clear the cache and re-run the background cover prefetcher.
 * **Original Xbox games won't boot on 360:** Connect to Aurora FTP and click **Check Drive** under **Original Xbox (HddX) Setup** to confirm `/HddX/Compatibility` is present.
 

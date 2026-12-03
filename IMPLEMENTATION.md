@@ -6,7 +6,7 @@ This document explains how **360Central** is structured, how binary parsing, GOD
 
 ## 1. Architecture Overview
 
-360Central is a zero-build, local-first Python/Flask application with a vanilla ES6 single-page dashboard (plus an optional native macOS Cocoa + `WKWebView` wrapper):
+360Central is a zero-build, local-first Python/Flask application with a vanilla ES6 single-page dashboard, plus optional standalone desktop builds for **Windows** (PyInstaller `.exe` + Win32 system tray + Edge/Chrome app window) and **macOS** (Cocoa + `WKWebView` `.app`/`.dmg`):
 
 ```text
 360Central/
@@ -20,6 +20,12 @@ This document explains how **360Central** is structured, how binary parsing, GOD
 ├── static/
 │   ├── app.js              # Central360 SPA controller (state, event delegation, polling, background cover hydration)
 │   └── style.css           # Responsive, overflow-safe dark CSS design system
+├── windows/
+│   ├── launcher.py         # Standalone Windows .exe entrypoint (embedded Werkzeug server, Win32 tray, Edge/Chrome app window, single-instance, portable mode)
+│   ├── make_icon.py        # Pure-Python multi-resolution AppIcon.ico generator (16–256 px)
+│   ├── version_info.txt    # Windows PE Version Info metadata resource
+│   ├── build_exe.ps1       # End-to-end PyInstaller Windows .exe builder (-OneDir, -Zip, -Console, -Python)
+│   └── build_exe.bat       # CMD / Explorer wrapper for build_exe.ps1
 └── macos/
     ├── 360CentralApp.m     # Cocoa + WKWebView launcher managing the PyInstaller Flask child process
     ├── make_icon.m         # Programmatic CoreGraphics AppIcon.icns generator
@@ -28,6 +34,7 @@ This document explains how **360Central** is structured, how binary parsing, GOD
 ```
 
 ### Runtime Files (auto-generated, git-ignored)
+*(In source mode these live in the project root; in the Windows `.exe` they default to `%LOCALAPPDATA%\360Central` unless `--portable` / `portable.txt` is used; in the macOS `.app` they live in `~/Library/Application Support/360Central`.)*
 | File / Folder | Purpose |
 |---------------|---------|
 | `config.json` | Persists `download_folders` (`all`, `apps`, `aurora`, `salvia`, `roms_root`, `badupdate`, `emulators`, `homebrew`, `xbox360`, `xbox360_content`, `xbox_og`, and all 40 Salvia console paths) and `target` settings (Local/USB or FTP, v4 `.txbm`, `cover_source`, `auto_extract_validate`, `auto_sort_all_consoles`). |
@@ -36,6 +43,8 @@ This document explains how **360Central** is structured, how binary parsing, GOD
 | `cache/assets/` | Cached boxart, title screens, gameplay snaps, extracted STFS PNG icons, and 7-day `_libretro_idx_*.json` system indexes. |
 | `cache/packages/` | Cached GitHub release zips for the Playable Drive Builder. |
 | `cache/staging/` | Ephemeral host-SSD staging directories used during downloads, deep auto-sort probing, and >4 GB FAT32 conversion/extraction. |
+| `logs/backend.log` | Rotating desktop launcher log file (Windows `.exe` under `%LOCALAPPDATA%\360Central\logs\`; macOS `.app` under `~/Library/Logs/360Central/`). |
+| `instance.json` | Active PID/port lockfile used by the Windows launcher for single-instance handoff. |
 
 ---
 
@@ -78,7 +87,7 @@ Both target classes implement the same interface (`copy_file`, `copy_directory`,
   * **All Emulated Systems:** Caches each system's live directory listing (`_libretro_idx_*.json`, 7-day disk TTL) from `thumbnails.libretro.com` with GitHub Git Trees API fallback, runs 3-tier fuzzy matching (`_match_libretro_filename`: exact stem → canonical normalized title → token/SequenceMatcher with sequel-number protection and USA/World/Europe region scoring), and downloads PNGs from `raw.githubusercontent.com/libretro-thumbnails/...` first (with `thumbnails.libretro.com` fallback).
 
 ### 2.6 Drive Formatter & Playable Drive Builder
-* **Safety Lockout (`is_safe_formattable_drive`):** Blocks OS system drives, internal macOS drives, virtual `.dmg` images, non-root subfolders, and whichever volume hosts 360Central.
+* **Safety Lockout (`is_safe_formattable_drive`):** Blocks OS system drives, internal macOS drives, virtual `.dmg` images, non-root subfolders, and whichever volume hosts 360Central (including `sys.executable` and `C360_DATA_DIR` in frozen desktop builds).
 * **Large FAT32 (`format_drive_fat32`):** Uses native `format` (≤32 GB), `fat32format` CLI, or Win32 volume IOCTLs (`_format_windows_large_fat32`, 32 KB clusters) on Windows; `mkfs.vfat` on Linux; `diskutil eraseDisk MS-DOS ... MBRFormat` on macOS.
 * **BadBuilder + Apps/Aurora + Apps/Salvia (`build_playable_drive`):** Unwraps single-folder release zips into `Apps/Aurora` and `Apps/Salvia`, merges any bundled `Roms/` directory into `Apps/Salvia/roms/`, creates all 40 Salvia console folders, locates `hidmouse.xex` under `Apps/Salvia`, and writes `launch.ini`.
 
@@ -89,13 +98,14 @@ Both target classes implement the same interface (`copy_file`, `copy_directory`,
 * **Thread Safety:** `config_lock` guards `CONFIG` + `config.json`; `history_lock` guards `DOWNLOAD_HISTORY` + `download_history.json`; `tasks_lock` and `deploy_jobs_lock` guard bounded job stores (`MAX_TRACKED_TASKS = 50`).
 * **FAT32-Safe Download Staging (`_download_worker`):** Any download targeting a FAT32 drive (`_is_fat32_volume`), FTP, Auto-Sort, an archive, or an Xbox ISO stages in `cache/staging` on the host SSD first before converting/extracting and moving onto the target drive via `safe_move_file`. Oversized non-Xbox >4 GB archives extract onto FAT32; un-splittable >4 GB raw files save to `downloads/LargeFiles` on the host with a warning.
 * **Nested ROM Folder Isolation (`api_unified_library`):** Adds every top-level drive directory and all 40 Salvia console paths (including nested `fbneo/neocd`, `fbneo/megadrive`, and `mame2003/roms`) to `protected_dirs` so nested folders are never double-scanned.
-* **Native Pickers:** Uses AppleScript (`osascript`) on macOS (defaulting to `/Volumes` for drive pickers) and subprocess `tkinter` on Windows/Linux so GUI main-thread constraints never crash Flask worker threads.
+* **Native Pickers:** Uses Win32 `IFileOpenDialog` COM (in a dedicated STA thread, with PowerShell `System.Windows.Forms` fallback) on Windows (defaulting to This PC / `shell:MyComputerFolder` for drive pickers), AppleScript (`osascript`) on macOS (defaulting to `/Volumes` for drive pickers), and subprocess `tkinter` on Linux so GUI main-thread constraints never crash Flask worker threads and frozen `.exe`/`.app` builds never depend on Tkinter.
+* **Windows Desktop Packaging (`windows/`):** `windows/launcher.py` runs the Flask WSGI app inside Werkzeug's threaded `make_server` for clean shutdown, redirects `stdout`/`stderr` safely to a rotating log file when built with `--windowed`, enforces single-instance handoff via `instance.json` + `/api/health`, exposes a zero-dependency Win32 `Shell_NotifyIconW` system tray menu (including one-click UAC elevation via `ShellExecuteW(..., "runas", ...)`), and launches Edge/Chrome in isolated `--app` window mode (minimizing to tray if transfers are active when the window closes). All Windows helper CLI calls (`7z`, `bsdtar`, `iso2god`, `format`, `fat32format`) pass `CREATE_NO_WINDOW` and also check next to `360Central.exe` (`_find_bundled_or_path_cli`).
 
 ### REST API Summary
 
 | Group | Endpoint | Method | Notes |
 |-------|----------|--------|-------|
-| Health / Drives | `/api/health`, `/api/drives` | GET | Backend readiness probe (used by macOS launcher) & removable volume detection |
+| Health / Drives | `/api/health`, `/api/drives` | GET | Backend readiness probe (used by Windows/macOS launchers) & removable volume detection |
 | Auth | `/login`, `/auth`, `/auth/guest`, `/logout` | GET/POST | IA `get_auth_config` + `xauthn` fallback, cookies scoped to `.archive.org` |
 | Discover | `/api/search`, `/api/item/<id>/files`, `/api/console-config` | POST/GET | Solr search (`all`, `games`, `packs`) & lazy-loaded filtered item file list |
 | Download Queue | `/api/download`, `/api/queue`, `/api/queue/pause`, `/api/queue/resume`, `/api/queue/<id>/pause`, `/api/queue/<id>/resume`, `/api/queue/<id>/retry`, `/api/queue/<id>` (DELETE), `/api/queue/clear-finished`, `/api/queue/clear-all` | GET/POST/DELETE | Unified pausable/resumable (HTTP Range) download queue with per-item remove/retry, host-SSD FAT32 staging & deep auto-sort |

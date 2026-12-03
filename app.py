@@ -4974,9 +4974,290 @@ def _run_tk_picker(mode, initial_dir):
         return False, [], 'Native dialog unavailable. Paste the full path manually.'
 
 
+def _run_windows_com_picker(mode, initial_dir, prefer_volumes=False):
+    """Run the modern Windows Vista+ IFileOpenDialog via ctypes COM on a clean STA thread."""
+    import ctypes
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ('Data1', wintypes.DWORD),
+            ('Data2', wintypes.WORD),
+            ('Data3', wintypes.WORD),
+            ('Data4', ctypes.c_ubyte * 8),
+        ]
+
+        @classmethod
+        def from_string(cls, s):
+            import uuid as _uuid
+            u = _uuid.UUID(s)
+            b = u.bytes_le
+            g = cls()
+            ctypes.memmove(ctypes.byref(g), b, 16)
+            return g
+
+    class COMDLG_FILTERSPEC(ctypes.Structure):
+        _fields_ = [
+            ('pszName', wintypes.LPCWSTR),
+            ('pszSpec', wintypes.LPCWSTR),
+        ]
+
+    CLSID_FileOpenDialog = GUID.from_string('{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}')
+    IID_IFileOpenDialog = GUID.from_string('{D57C7288-D4AD-4768-BE02-9D969532D960}')
+    IID_IShellItem = GUID.from_string('{43826D1E-E718-42EE-BC55-A1E261C37BFE}')
+
+    COINIT_APARTMENTTHREADED = 0x2
+    COINIT_DISABLE_OLE1DDE = 0x4
+    CLSCTX_INPROC_SERVER = 0x1
+    FOS_PICKFOLDERS = 0x00000020
+    FOS_FORCEFILESYSTEM = 0x00000040
+    FOS_ALLOWMULTISELECT = 0x00000200
+    FOS_PATHMUSTEXIST = 0x00000800
+    FOS_FILEMUSTEXIST = 0x00001000
+    SIGDN_FILESYSPATH = 0x80058000
+    HRESULT_CANCELLED = -2147023673  # 0x800704C7
+
+    ole32 = ctypes.windll.ole32
+    shell32 = ctypes.windll.shell32
+    user32 = ctypes.windll.user32
+
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(GUID), ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+
+    shell32.SHCreateItemFromParsingName.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+
+    def _vtable_fn(obj_ptr, idx, restype, *argtypes):
+        vtable = ctypes.cast(obj_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        fn_type = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+        return fn_type(vtable[idx])
+
+    def _release(obj_ptr):
+        if obj_ptr:
+            try:
+                _vtable_fn(obj_ptr, 2, wintypes.ULONG)(obj_ptr)
+            except Exception:
+                pass
+
+    def _shell_item_path(item_ptr):
+        out_ptr = ctypes.c_void_p()
+        hr = _vtable_fn(item_ptr, 5, ctypes.c_long, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p))(
+            item_ptr, SIGDN_FILESYSPATH, ctypes.byref(out_ptr)
+        )
+        if hr < 0 or not out_ptr.value:
+            return ''
+        try:
+            return ctypes.wstring_at(out_ptr.value)
+        finally:
+            ole32.CoTaskMemFree(out_ptr)
+
+    result_box = {'ok': False, 'paths': [], 'err': ''}
+
+    def _sta_worker():
+        com_init = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        # S_OK (0) or S_FALSE (1) both require matching CoUninitialize
+        need_uninit = com_init in (0, 1)
+        dialog = ctypes.c_void_p()
+        folder_item = ctypes.c_void_p()
+        results_arr = ctypes.c_void_p()
+        single_item = ctypes.c_void_p()
+        try:
+            if com_init < 0:
+                raise OSError(f'CoInitializeEx failed: 0x{com_init & 0xFFFFFFFF:08X}')
+
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(CLSID_FileOpenDialog), None, CLSCTX_INPROC_SERVER,
+                ctypes.byref(IID_IFileOpenDialog), ctypes.byref(dialog),
+            )
+            if hr < 0 or not dialog.value:
+                raise OSError(f'CoCreateInstance(FileOpenDialog) failed: 0x{hr & 0xFFFFFFFF:08X}')
+
+            cur_opts = wintypes.DWORD(0)
+            _vtable_fn(dialog, 10, ctypes.c_long, ctypes.POINTER(wintypes.DWORD))(dialog, ctypes.byref(cur_opts))
+            opts = cur_opts.value | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST
+
+            if mode == 'directory':
+                opts |= FOS_PICKFOLDERS
+                title = 'Select Folder or Drive'
+                filters = None
+            elif mode == 'zip':
+                opts |= FOS_FILEMUSTEXIST
+                title = 'Select Archive (.zip)'
+                filters = [
+                    ('Zip Archives (*.zip)', '*.zip'),
+                    ('All Files (*.*)', '*.*'),
+                ]
+            else:
+                opts |= FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT
+                title = 'Select Xbox 360 / OG ISOs, Archives, XBLA, DLC, or TUs'
+                filters = [
+                    ('Xbox / Archives', '*.iso;*.xiso;*.gz;*.zip;*.7z;*.rar'),
+                    ('All Files (STFS/DLC/XBLA)', '*.*'),
+                ]
+
+            _vtable_fn(dialog, 9, ctypes.c_long, wintypes.DWORD)(dialog, opts)
+            _vtable_fn(dialog, 17, ctypes.c_long, wintypes.LPCWSTR)(dialog, title)
+
+            if filters:
+                arr_type = COMDLG_FILTERSPEC * len(filters)
+                spec_arr = arr_type(*(COMDLG_FILTERSPEC(name, spec) for name, spec in filters))
+                _vtable_fn(dialog, 4, ctypes.c_long, wintypes.UINT, ctypes.POINTER(COMDLG_FILTERSPEC))(
+                    dialog, len(filters), spec_arr
+                )
+
+            target_init = initial_dir if (initial_dir and os.path.isdir(initial_dir)) else ''
+            if not target_init:
+                target_init = 'shell:MyComputerFolder' if prefer_volumes else BASE_DOWNLOAD_DIR
+
+            if target_init:
+                hr_f = shell32.SHCreateItemFromParsingName(
+                    target_init, None, ctypes.byref(IID_IShellItem), ctypes.byref(folder_item)
+                )
+                if hr_f >= 0 and folder_item.value:
+                    _vtable_fn(dialog, 12, ctypes.c_long, ctypes.c_void_p)(dialog, folder_item)
+
+            owner = user32.GetForegroundWindow()
+            hr_show = _vtable_fn(dialog, 3, ctypes.c_long, wintypes.HWND)(dialog, owner)
+            if hr_show == HRESULT_CANCELLED:
+                result_box['ok'] = True
+                result_box['paths'] = []
+                return
+            if hr_show < 0:
+                raise OSError(f'IFileOpenDialog::Show failed: 0x{hr_show & 0xFFFFFFFF:08X}')
+
+            paths = []
+            if mode == 'files':
+                hr_res = _vtable_fn(dialog, 27, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                    dialog, ctypes.byref(results_arr)
+                )
+                if hr_res >= 0 and results_arr.value:
+                    count = wintypes.DWORD(0)
+                    _vtable_fn(results_arr, 7, ctypes.c_long, ctypes.POINTER(wintypes.DWORD))(
+                        results_arr, ctypes.byref(count)
+                    )
+                    for idx in range(count.value):
+                        item = ctypes.c_void_p()
+                        hr_it = _vtable_fn(results_arr, 8, ctypes.c_long, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p))(
+                            results_arr, idx, ctypes.byref(item)
+                        )
+                        if hr_it >= 0 and item.value:
+                            try:
+                                p = _shell_item_path(item)
+                                if p:
+                                    paths.append(os.path.abspath(p))
+                            finally:
+                                _release(item)
+            else:
+                hr_res = _vtable_fn(dialog, 20, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                    dialog, ctypes.byref(single_item)
+                )
+                if hr_res >= 0 and single_item.value:
+                    p = _shell_item_path(single_item)
+                    if p:
+                        paths.append(os.path.abspath(p))
+
+            result_box['ok'] = True
+            result_box['paths'] = paths
+        except Exception as e:
+            result_box['ok'] = False
+            result_box['err'] = str(e)
+        finally:
+            _release(single_item)
+            _release(results_arr)
+            _release(folder_item)
+            _release(dialog)
+            if need_uninit:
+                ole32.CoUninitialize()
+
+    t = threading.Thread(target=_sta_worker, daemon=True)
+    t.start()
+    t.join(timeout=180)
+    if t.is_alive():
+        return True, [], ''
+    return result_box['ok'], result_box['paths'], result_box['err']
+
+
+def _run_windows_ps_picker(mode, initial_dir):
+    """Fallback Windows picker using PowerShell STA + System.Windows.Forms (no console window)."""
+    init_dir = initial_dir if (initial_dir and os.path.isdir(initial_dir)) else BASE_DOWNLOAD_DIR
+    ps_init = init_dir.replace("'", "''")
+    if mode == 'directory':
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$d.Description = 'Select Folder or Drive'; "
+            f"$d.SelectedPath = '{ps_init}'; "
+            "if ($d.ShowDialog() -eq 'OK') { ConvertTo-Json -Compress @($d.SelectedPath) } else { '[]' }"
+        )
+    elif mode == 'zip':
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+            "$d.Title = 'Select Archive (.zip)'; "
+            f"$d.InitialDirectory = '{ps_init}'; "
+            "$d.Filter = 'Zip Archives (*.zip)|*.zip|All Files (*.*)|*.*'; "
+            "if ($d.ShowDialog() -eq 'OK') { ConvertTo-Json -Compress @($d.FileName) } else { '[]' }"
+        )
+    else:
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+            "$d.Title = 'Select Xbox 360 / OG ISOs, Archives, XBLA, DLC, or TUs'; "
+            f"$d.InitialDirectory = '{ps_init}'; "
+            "$d.Multiselect = $true; "
+            "$d.Filter = 'Xbox / Archives|*.iso;*.xiso;*.gz;*.zip;*.7z;*.rar|All Files (STFS/DLC/XBLA)|*.*'; "
+            "if ($d.ShowDialog() -eq 'OK') { ConvertTo-Json -Compress @($d.FileNames) } else { '[]' }"
+        )
+
+    try:
+        proc = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-STA', '-Command', ps_script],
+            capture_output=True, text=True, timeout=180,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000),
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or 'PowerShell picker error')
+        raw = proc.stdout.strip() or '[]'
+        parsed = json.loads(raw)
+        if isinstance(parsed, str):
+            parsed = [parsed] if parsed else []
+        return True, [os.path.abspath(p) for p in parsed if p], ''
+    except subprocess.TimeoutExpired:
+        return True, [], ''
+    except Exception as e:
+        logger.warning(f"Windows PowerShell picker unavailable: {e}")
+        return False, [], 'Native dialog unavailable. Paste the full path manually.'
+
+
+def _run_windows_picker(mode, initial_dir, prefer_volumes=False):
+    ok, paths, err = _run_windows_com_picker(mode, initial_dir, prefer_volumes=prefer_volumes)
+    if ok:
+        return True, paths, ''
+    logger.warning(f"Windows COM picker failed ({err}); falling back to PowerShell picker.")
+    return _run_windows_ps_picker(mode, initial_dir)
+
+
 def _run_native_picker(mode, initial_dir, prefer_volumes=False):
     if sys.platform == 'darwin':
         ok, paths, err = _run_macos_picker(mode, initial_dir, prefer_volumes=prefer_volumes)
+        if ok or IS_FROZEN:
+            return ok, paths, err
+    elif sys.platform == 'win32':
+        ok, paths, err = _run_windows_picker(mode, initial_dir, prefer_volumes=prefer_volumes)
         if ok or IS_FROZEN:
             return ok, paths, err
     return _run_tk_picker(mode, initial_dir)
@@ -5007,8 +5288,66 @@ def browse_files_api():
     return jsonify({'supported': ok, 'paths': paths, 'error': err})
 
 
+def has_active_background_work():
+    """Return True if any download queue items, import/drive deploy jobs, or AI runs are actively running."""
+    with queue_lock:
+        if any(it.get('status') not in ('completed', 'error', 'cancelled', 'paused') for it in DOWNLOAD_QUEUE):
+            return True
+    with deploy_jobs_lock:
+        if any(j.get('status') not in ('completed', 'done', 'error', 'failed', 'cancelled') for j in deploy_jobs.values()):
+            return True
+    with ai_runs_lock:
+        if any(r.get('status') in ('running', 'cancelling') for r in ai_runs.values()):
+            return True
+    return False
+
+
+def cancel_all_background_work():
+    """Signal all active downloads, deploy jobs, and AI runs to stop cleanly."""
+    with queue_lock:
+        if _active_item_cancel_event:
+            _active_item_cancel_event.set()
+    with deploy_jobs_lock:
+        for ev in deploy_cancel_events.values():
+            ev.set()
+    with ai_runs_lock:
+        for ev in ai_cancel_events.values():
+            ev.set()
+
+
+def _is_pid_alive(pid):
+    if pid <= 1:
+        return False
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not h:
+                return False
+            try:
+                code = wintypes.DWORD(0)
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return False
+                return code.value == STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
+    try:
+        if os.getppid() == 1:
+            return False
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def _start_parent_watchdog():
-    """Exit cleanly if the native macOS Cocoa launcher terminates while the Flask backend is running."""
+    """Exit cleanly if a native desktop launcher terminates while the Flask backend is running."""
     ppid = safe_int(os.environ.get('C360_PARENT_PID', 0), 0)
     if ppid <= 1:
         return
@@ -5016,24 +5355,8 @@ def _start_parent_watchdog():
     def _watch():
         while True:
             time.sleep(2.0)
-            alive = True
-            try:
-                if os.getppid() == 1:
-                    alive = False
-                else:
-                    os.kill(ppid, 0)
-            except OSError:
-                alive = False
-            if not alive:
-                with queue_lock:
-                    if _active_item_cancel_event:
-                        _active_item_cancel_event.set()
-                with deploy_jobs_lock:
-                    for ev in deploy_cancel_events.values():
-                        ev.set()
-                with ai_runs_lock:
-                    for ev in ai_cancel_events.values():
-                        ev.set()
+            if not _is_pid_alive(ppid):
+                cancel_all_background_work()
                 os._exit(0)
 
     threading.Thread(target=_watch, daemon=True).start()
@@ -5072,4 +5395,4 @@ if __name__ == '__main__':
     print("  Press Ctrl+C to stop\n")
     print("=" * 60)
 
-    app.run(debug=debug_mode, host='127.0.0.1', port=port, threaded=True, use_reloader=False if IS_MACOS_APP else debug_mode)
+    app.run(debug=debug_mode, host='127.0.0.1', port=port, threaded=True, use_reloader=False if IS_DESKTOP_APP else debug_mode)

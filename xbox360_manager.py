@@ -16,6 +16,7 @@ Provides:
 import os
 import re
 import io
+import sys
 import json
 import gzip
 import time
@@ -284,15 +285,60 @@ def prune_empty_dir_ignoring_macos_junk(dir_path):
         return False
 
 
+def _win_no_window_kwargs():
+    """Suppress transient console windows when spawning helper CLIs from a windowed Windows .exe."""
+    if sys.platform == 'win32':
+        return {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)}
+    return {}
+
+
+def _find_bundled_or_path_cli(names, extra_dirs=()):
+    """Locate an external tool next to a frozen executable, in extra_dirs, or on PATH."""
+    search_dirs = []
+    if getattr(sys, 'frozen', False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        search_dirs.append(exe_dir)
+        meipass = getattr(sys, '_MEIPASS', '')
+        if meipass and meipass != exe_dir:
+            search_dirs.append(meipass)
+    for d in extra_dirs:
+        if d and os.path.isdir(d) and d not in search_dirs:
+            search_dirs.append(d)
+
+    exts = ('.exe', '') if sys.platform == 'win32' else ('',)
+    for d in search_dirs:
+        for name in names:
+            for ext in exts:
+                candidate = name if (ext and name.lower().endswith(ext)) else (name + ext)
+                full = os.path.join(d, candidate)
+                if os.path.isfile(full):
+                    return full
+
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
 def find_7z_extractor():
-    """Locate an extractor for .7z/.rar archives: `7z` CLI first, then macOS/BSD `bsdtar`."""
-    seven_z = shutil.which('7z') or shutil.which('7za') or shutil.which('7zz')
+    """Locate an extractor for .7z/.rar archives: `7z` CLI first, then Windows/macOS/BSD `bsdtar`."""
+    extra_dirs = ()
+    if sys.platform == 'win32':
+        extra_dirs = (
+            os.path.join(os.environ.get('ProgramFiles', r'C:\Program Files'), '7-Zip'),
+            os.path.join(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'), '7-Zip'),
+        )
+    seven_z = _find_bundled_or_path_cli(('7z', '7za', '7zz'), extra_dirs=extra_dirs)
     if seven_z:
         return '7z', seven_z
     tar_bin = '/usr/bin/tar' if (platform.system() == 'Darwin' and os.path.isfile('/usr/bin/tar')) else shutil.which('tar')
     if tar_bin:
         try:
-            proc = subprocess.run([tar_bin, '--version'], capture_output=True, text=True, timeout=3)
+            proc = subprocess.run(
+                [tar_bin, '--version'], capture_output=True, text=True, timeout=3,
+                **_win_no_window_kwargs()
+            )
             if 'bsdtar' in (proc.stdout + proc.stderr).lower():
                 return 'bsdtar', tar_bin
         except Exception:
@@ -302,7 +348,10 @@ def find_7z_extractor():
 
 def _run_cancellable_cmd(cmd, cancel_event=None, timeout=3600):
     """Run an external command while honoring `cancel_event` and `timeout`."""
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        **_win_no_window_kwargs()
+    )
     deadline = time.monotonic() + timeout if timeout else None
     try:
         while True:
@@ -690,12 +739,8 @@ class XISOReader:
 # ============ Pure-Python ISO -> GOD Converter (Chained SVOD + Optional iso2god-rs) ============
 
 def find_iso2god_cli():
-    """Return path to external `iso2god` / `iso2god-rs` binary on PATH, or None to use built-in SVOD builder."""
-    for candidate in ('iso2god', 'iso2god-rs'):
-        found = shutil.which(candidate)
-        if found:
-            return found
-    return None
+    """Return path to external `iso2god` / `iso2god-rs` binary next to app or on PATH, or None to use built-in SVOD builder."""
+    return _find_bundled_or_path_cli(('iso2god', 'iso2god-rs'))
 
 
 def _build_god_header(meta, part_count, total_data_bytes, top_hash, total_data_blocks):
@@ -4405,9 +4450,17 @@ def is_safe_formattable_drive(drive_path):
     app_dir = os.path.abspath(os.path.dirname(__file__))
     if platform.system() == 'Windows':
         target_drive = os.path.splitdrive(abs_p)[0].upper()
-        sys_drive = os.environ.get('SystemDrive', 'C:').upper()
-        app_drive = os.path.splitdrive(app_dir)[0].upper()
-        if not target_drive or target_drive == sys_drive or target_drive == app_drive:
+        protected_drives = {
+            os.environ.get('SystemDrive', 'C:').upper(),
+            os.path.splitdrive(app_dir)[0].upper(),
+        }
+        if getattr(sys, 'frozen', False):
+            protected_drives.add(os.path.splitdrive(os.path.abspath(sys.executable))[0].upper())
+        data_env = os.environ.get('C360_DATA_DIR', '').strip()
+        if data_env:
+            protected_drives.add(os.path.splitdrive(os.path.abspath(data_env))[0].upper())
+        protected_drives.discard('')
+        if not target_drive or target_drive in protected_drives:
             return False, f'Refusing to format protected drive ({target_drive or abs_p}). Select a secondary USB/HDD drive.'
         return True, target_drive
 
@@ -4564,6 +4617,10 @@ def format_drive_fat32(drive_path, label='XBOX360', confirmed=False):
         except Exception:
             pass
         if not is_admin:
+            if getattr(sys, 'frozen', False):
+                raise PermissionError(
+                    'Formatting on Windows requires Administrator privileges. Right-click 360Central.exe and select "Run as administrator" (or choose "Restart as Administrator" from the system tray icon).'
+                )
             raise PermissionError(
                 'Formatting on Windows requires Administrator privileges. Restart your terminal as Administrator and run `python app.py`.'
             )
@@ -4571,21 +4628,21 @@ def format_drive_fat32(drive_path, label='XBOX360', confirmed=False):
         if usage.total <= 32 * 1024 * 1024 * 1024:
             proc = subprocess.run(
                 ['cmd', '/c', f'echo Y| format {drive_letter}: /FS:FAT32 /Q /V:{clean_label}'],
-                capture_output=True, text=True, timeout=180
+                capture_output=True, text=True, timeout=180, **_win_no_window_kwargs()
             )
             if proc.returncode != 0:
                 raise RuntimeError(f'Windows format failed: {proc.stderr.strip() or proc.stdout.strip()}')
             return {'success': True, 'drive': f'{drive_letter}:\\', 'filesystem': 'FAT32', 'label': clean_label}
 
-        fat32_cli = shutil.which('fat32format') or shutil.which('fat32format.exe')
+        fat32_cli = _find_bundled_or_path_cli(('fat32format',))
         if fat32_cli:
             proc = subprocess.run(
                 [fat32_cli, '-c64', f'{drive_letter}:'],
-                input='Y\n', capture_output=True, text=True, timeout=300
+                input='Y\n', capture_output=True, text=True, timeout=300, **_win_no_window_kwargs()
             )
             if proc.returncode != 0:
                 raise RuntimeError(f'fat32format failed: {proc.stderr.strip() or proc.stdout.strip()}')
-            subprocess.run(['cmd', '/c', f'label {drive_letter}: {clean_label}'], capture_output=True)
+            subprocess.run(['cmd', '/c', f'label {drive_letter}: {clean_label}'], capture_output=True, **_win_no_window_kwargs())
             return {'success': True, 'drive': f'{drive_letter}:\\', 'filesystem': 'FAT32', 'label': clean_label}
 
         _format_windows_large_fat32(drive_letter, clean_label)
