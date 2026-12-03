@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ImageXex configuration for 360Central Native Xbox 360 Dashboard -->
+<xex>
+  <titleid id="0x360C0001"/>
+  <version major="0" minor="1" build="0" qfe="0"/>
+  <basefileformat>
+    <compressed/>
+  </basefileformat>
+  <mediatypes>
+    <allpackages/>
+    <harddisk/>
+    <dvd/>
+    <dvd5/>
+    <dvd9/>
+    <dvdX2/>
+    <svod/>
+  </mediatypes>
+  <gameregion>
+    <all/>
+  </gameregion>
+  <privileges>
+    <no_odd_mapping/>
+    <allow_background_download/>
+    <title_uses_full_memory/>
+  </privileges>
+  <stacksize size="0x40000"/>
+</xex>

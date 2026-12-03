@@ -15,3 +15,25 @@ downloads/
 macos/AppIcon.icns
 macos/AppIcon.iconset/
 windows/AppIcon.ico
+
+# Xbox 360 Dashboard (VS2010 / XDK) build outputs & strict proprietary SDK lockouts
+xbox360-dash/Debug/
+xbox360-dash/Release/
+xbox360-dash/Win32/
+xbox360-dash/Xbox 360/
+xbox360-dash/ipch/
+xbox360-dash/xdk/
+xbox360-dash/xedk/
+xbox360-dash/sdk/
+*.xex
+*.xdb
+*.sdf
+*.suo
+*.opensdf
+*.vcxproj.user
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.tlog
+*.lastbuildstate

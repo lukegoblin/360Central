@@ -1,0 +1,68 @@
+#ifndef C360_PARSERS_LIBRARY_SCANNER_H
+#define C360_PARSERS_LIBRARY_SCANNER_H
+
+#include "core/config.h"
+#include "core/library_db.h"
+
+#include <string>
+#include <vector>
+
+namespace c360 {
+
+struct ScanProgress {
+    bool running;
+    bool completed;
+    u32  items_found;
+    u32  folders_scanned;
+    std::string current_stage;
+
+    ScanProgress();
+};
+
+// Synchronous unified library scan across all mounted drives:
+//  - Xbox 360 GOD & XBLA (Content/0000000000000000 + Games Xbox360) + DLC/TU counts
+//  - Loose Xbox 360 default.xex folders
+//  - Original Xbox default.xbe folders (Games Xbox)
+//  - Homebrew .xex folders (Homebrew)
+//  - All 40 Salvia 360 retro ROM folders (Apps/Salvia/roms/<console>)
+void ScanAllMountedDrives(
+    const std::vector<MountedDriveInfo>& drives,
+    const TxbmConfig& txbm,
+    const std::vector<ConsoleDefinition>& consoles,
+    std::vector<LibraryItem>& out_items,
+    ScanProgress* progress_out = NULL
+);
+
+// Non-blocking background library scanner so 60fps UI boots instantly from library.db
+// and merges newly scanned items cleanly when complete.
+class AsyncLibraryScanner {
+public:
+    AsyncLibraryScanner();
+    ~AsyncLibraryScanner();
+
+    void Start(
+        const std::vector<MountedDriveInfo>& drives,
+        const TxbmConfig& txbm,
+        const std::vector<ConsoleDefinition>& consoles
+    );
+
+    bool IsRunning() const;
+    bool HasFinishedResults() const;
+    ScanProgress GetProgress() const;
+
+    // Harvest scanned results into out_items (clears finished flag)
+    bool TakeResults(std::vector<LibraryItem>& out_items);
+
+    void WaitForCompletion();
+
+private:
+    struct Impl;
+    Impl* impl_;
+
+    AsyncLibraryScanner(const AsyncLibraryScanner&);
+    AsyncLibraryScanner& operator=(const AsyncLibraryScanner&);
+};
+
+} // namespace c360
+
+#endif // C360_PARSERS_LIBRARY_SCANNER_H

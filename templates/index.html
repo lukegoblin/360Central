@@ -634,6 +634,54 @@
                     <div id="ogCompatOutput" class="result-output"></div>
                 </div>
             </div>
+
+            <!-- Card 3: 360Central Native Xbox 360 Dashboard (XDK Build & Deploy) -->
+            <div class="panel dash-build-panel">
+                <div class="panel-header-row">
+                    <div>
+                        <div class="dash-panel-title-row">
+                            <h2>360Central Xbox 360 Dashboard (XDK Build &amp; Deploy)</h2>
+                            <span id="dashToolchainBadge" class="dash-toolchain-badge">Checking toolchain...</span>
+                        </div>
+                        <p class="subtitle">Compile <code>xbox360-dash/360Central.xex</code> with your local Microsoft Xbox 360 SDK (VS2010 / XDK) or deploy a prebuilt package into <code>Apps/360Central/</code> without touching existing games, ROMs, or Aurora.</p>
+                    </div>
+                    <button type="button" class="btn btn-sm btn-outline" id="dashCheckToolchainBtn">Check Toolchain</button>
+                </div>
+
+                <div id="dashToolchainBox" class="sub-card">
+                    <p class="subtitle">Inspecting local XDK / MSBuild v4.0 environment...</p>
+                </div>
+
+                <div class="two-col">
+                    <div class="form-group">
+                        <label for="dashBuildConfig">XDK Build Configuration</label>
+                        <select id="dashBuildConfig">
+                            <option value="Release">Release (Xbox 360)</option>
+                            <option value="Debug">Debug (Xbox 360)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="dashCustomPkgInput">Package Override (optional prebuilt <code>.zip</code> or <code>.xex</code>)</label>
+                        <div class="inline-field">
+                            <input type="text" id="dashCustomPkgInput" placeholder="Uses latest local build by default">
+                            <button type="button" class="btn btn-sm btn-outline" data-pick-zip="dashCustomPkgInput">Pick</button>
+                        </div>
+                    </div>
+                </div>
+
+                <label class="check-label" style="margin-bottom: 12px;">
+                    <input type="checkbox" id="dashSetDefaultBoot">
+                    <span>Also set <code>Apps\360Central\360Central.xex</code> as default boot in <code>launch.ini</code> (backs up existing <code>launch.ini</code> to <code>launch.ini.aurora.bak</code> first)</span>
+                </label>
+
+                <div class="btn-row">
+                    <button type="button" class="btn btn-primary" id="dashBuildXexBtn">Build 360Central.xex</button>
+                    <button type="button" class="btn btn-outline" id="dashDeployDashBtn">Deploy to Target Drive</button>
+                </div>
+
+                <pre id="dashBuildLogBox" class="dash-build-log" style="display: none;"></pre>
+                <div id="dashDeployOutput" class="result-output"></div>
+            </div>
         </section>
     </main>
 

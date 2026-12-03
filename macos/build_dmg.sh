@@ -42,6 +42,7 @@ export PYINSTALLER_CONFIG_DIR="${PYINSTALLER_CONFIG_DIR:-$BUILD_DIR/pyi_cache}"
     --specpath "$BUILD_DIR" \
     --add-data "$ROOT_DIR/templates:templates" \
     --add-data "$ROOT_DIR/static:static" \
+    --add-data "$ROOT_DIR/shared:shared" \
     --hidden-import xbox360_manager \
     --hidden-import ai_assistant \
     --collect-all internetarchive \

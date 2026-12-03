@@ -1,0 +1,1125 @@
+{
+  "schema_version": 1,
+  "consoles": {
+    "xbox360": {
+      "name": "Xbox 360",
+      "readable_extensions": [
+        ".iso.gz",
+        ".iso",
+        ".xex"
+      ],
+      "extensions": [
+        ".iso.gz",
+        ".iso",
+        ".xex",
+        ".bin",
+        ".gz",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "xbox 360",
+        "xbox360",
+        "xbox_360"
+      ],
+      "folder": "Games Xbox360",
+      "group": "xbox"
+    },
+    "xbox_og": {
+      "name": "Xbox Original",
+      "readable_extensions": [
+        ".iso",
+        ".xiso",
+        ".xbe"
+      ],
+      "extensions": [
+        ".iso",
+        ".xiso",
+        ".xbe",
+        ".zip",
+        ".7z",
+        ".gz"
+      ],
+      "search_terms": [
+        "original xbox",
+        "xbox original",
+        "xbox iso",
+        "xiso"
+      ],
+      "folder": "Games Xbox",
+      "group": "xbox"
+    },
+    "3do": {
+      "name": "3DO",
+      "readable_extensions": [
+        ".iso",
+        ".bin",
+        ".cue",
+        ".chd"
+      ],
+      "extensions": [
+        ".iso",
+        ".bin",
+        ".cue",
+        ".chd",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "3do"
+      ],
+      "folder": "3do",
+      "group": "salvia"
+    },
+    "amiga500": {
+      "name": "Amiga 500",
+      "readable_extensions": [
+        ".adf",
+        ".adz",
+        ".dms",
+        ".fdi",
+        ".raw",
+        ".ipf",
+        ".hdf",
+        ".hdz",
+        ".lha",
+        ".slave",
+        ".info",
+        ".cue",
+        ".ccd",
+        ".nrg",
+        ".mds",
+        ".iso",
+        ".chd",
+        ".uae",
+        ".m3u",
+        ".zip",
+        ".7z"
+      ],
+      "extensions": [
+        ".adf",
+        ".adz",
+        ".dms",
+        ".fdi",
+        ".raw",
+        ".ipf",
+        ".hdf",
+        ".hdz",
+        ".lha",
+        ".slave",
+        ".info",
+        ".cue",
+        ".ccd",
+        ".nrg",
+        ".mds",
+        ".iso",
+        ".chd",
+        ".uae",
+        ".m3u",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "amiga 500",
+        "amiga"
+      ],
+      "folder": "amiga500",
+      "group": "salvia",
+      "keep_multi_file_archive": true
+    },
+    "amiga1200": {
+      "name": "Amiga 1200",
+      "readable_extensions": [
+        ".adf",
+        ".adz",
+        ".dms",
+        ".fdi",
+        ".raw",
+        ".ipf",
+        ".hdf",
+        ".hdz",
+        ".lha",
+        ".slave",
+        ".info",
+        ".cue",
+        ".ccd",
+        ".nrg",
+        ".mds",
+        ".iso",
+        ".chd",
+        ".uae",
+        ".m3u",
+        ".zip",
+        ".7z"
+      ],
+      "extensions": [
+        ".adf",
+        ".adz",
+        ".dms",
+        ".fdi",
+        ".raw",
+        ".ipf",
+        ".hdf",
+        ".hdz",
+        ".lha",
+        ".slave",
+        ".info",
+        ".cue",
+        ".ccd",
+        ".nrg",
+        ".mds",
+        ".iso",
+        ".chd",
+        ".uae",
+        ".m3u",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "amiga 1200",
+        "amiga aga"
+      ],
+      "folder": "amiga1200",
+      "group": "salvia",
+      "keep_multi_file_archive": true
+    },
+    "amigacd32": {
+      "name": "Amiga CD32",
+      "readable_extensions": [
+        ".adf",
+        ".adz",
+        ".dms",
+        ".fdi",
+        ".raw",
+        ".ipf",
+        ".hdf",
+        ".hdz",
+        ".lha",
+        ".slave",
+        ".info",
+        ".cue",
+        ".ccd",
+        ".nrg",
+        ".mds",
+        ".iso",
+        ".chd",
+        ".uae",
+        ".m3u",
+        ".zip",
+        ".7z"
+      ],
+      "extensions": [
+        ".adf",
+        ".adz",
+        ".dms",
+        ".fdi",
+        ".raw",
+        ".ipf",
+        ".hdf",
+        ".hdz",
+        ".lha",
+        ".slave",
+        ".info",
+        ".cue",
+        ".ccd",
+        ".nrg",
+        ".mds",
+        ".iso",
+        ".chd",
+        ".uae",
+        ".m3u",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "amiga cd32",
+        "amigacd32"
+      ],
+      "folder": "amigacd32",
+      "group": "salvia",
+      "keep_multi_file_archive": true
+    },
+    "atari800": {
+      "name": "Atari 8-bit",
+      "readable_extensions": [
+        ".xfd",
+        ".atr",
+        ".dcm",
+        ".cas",
+        ".bin",
+        ".a52",
+        ".zip",
+        ".atx",
+        ".car",
+        ".rom",
+        ".com",
+        ".xex",
+        ".m3u"
+      ],
+      "extensions": [
+        ".xfd",
+        ".atr",
+        ".dcm",
+        ".cas",
+        ".bin",
+        ".a52",
+        ".zip",
+        ".7z",
+        ".atx",
+        ".car",
+        ".rom",
+        ".com",
+        ".xex",
+        ".m3u"
+      ],
+      "search_terms": [
+        "atari 800",
+        "atari 8-bit"
+      ],
+      "folder": "atari800",
+      "group": "salvia"
+    },
+    "atari2600": {
+      "name": "Atari 2600",
+      "readable_extensions": [
+        ".a26",
+        ".bin",
+        ".mvz",
+        ".zip"
+      ],
+      "extensions": [
+        ".a26",
+        ".bin",
+        ".mvz",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "atari 2600"
+      ],
+      "folder": "atari2600",
+      "group": "salvia"
+    },
+    "atari5200": {
+      "name": "Atari 5200",
+      "readable_extensions": [
+        ".xfd",
+        ".atr",
+        ".dcm",
+        ".cas",
+        ".bin",
+        ".a52",
+        ".zip",
+        ".atx",
+        ".car",
+        ".rom",
+        ".com",
+        ".xex",
+        ".m3u"
+      ],
+      "extensions": [
+        ".xfd",
+        ".atr",
+        ".dcm",
+        ".cas",
+        ".bin",
+        ".a52",
+        ".zip",
+        ".7z",
+        ".atx",
+        ".car",
+        ".rom",
+        ".com",
+        ".xex",
+        ".m3u"
+      ],
+      "search_terms": [
+        "atari 5200"
+      ],
+      "folder": "atari5200",
+      "group": "salvia"
+    },
+    "atarilynx": {
+      "name": "Atari Lynx",
+      "readable_extensions": [
+        ".lnx",
+        ".lyx",
+        ".bll",
+        ".o",
+        ".zip"
+      ],
+      "extensions": [
+        ".lnx",
+        ".lyx",
+        ".bll",
+        ".o",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "atari lynx"
+      ],
+      "folder": "atarilynx",
+      "group": "salvia"
+    },
+    "c64": {
+      "name": "Commodore 64",
+      "readable_extensions": [
+        ".d64",
+        ".t64",
+        ".x64",
+        ".p00",
+        ".lnx",
+        ".lyx",
+        ".zip",
+        ".prg",
+        ".m3u"
+      ],
+      "extensions": [
+        ".d64",
+        ".t64",
+        ".x64",
+        ".p00",
+        ".lnx",
+        ".lyx",
+        ".zip",
+        ".7z",
+        ".prg",
+        ".m3u"
+      ],
+      "search_terms": [
+        "commodore 64",
+        "c64"
+      ],
+      "folder": "c64",
+      "group": "salvia"
+    },
+    "cannonball": {
+      "name": "Cannonball",
+      "readable_extensions": [
+        ".game"
+      ],
+      "extensions": [
+        ".game",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "outrun",
+        "cannonball"
+      ],
+      "folder": "cannonball",
+      "group": "salvia"
+    },
+    "dos": {
+      "name": "MS-DOS",
+      "readable_extensions": [
+        ".zip",
+        ".dosz",
+        ".exe",
+        ".com",
+        ".bat",
+        ".iso",
+        ".chd",
+        ".cue",
+        ".ins",
+        ".img",
+        ".ima",
+        ".vhd",
+        ".jrc",
+        ".m3u",
+        ".m3u8",
+        ".conf"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z",
+        ".dosz",
+        ".exe",
+        ".com",
+        ".bat",
+        ".iso",
+        ".chd",
+        ".cue",
+        ".ins",
+        ".img",
+        ".ima",
+        ".vhd",
+        ".jrc",
+        ".m3u",
+        ".m3u8",
+        ".conf"
+      ],
+      "search_terms": [
+        "ms-dos",
+        "dosbox",
+        "dos games"
+      ],
+      "folder": "dos",
+      "group": "salvia",
+      "keep_multi_file_archive": true
+    },
+    "arcade": {
+      "name": "Arcade (FBNeo)",
+      "readable_extensions": [
+        ".zip",
+        ".7z",
+        ".cue",
+        ".ccd",
+        ".chd"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z",
+        ".cue",
+        ".ccd",
+        ".chd"
+      ],
+      "search_terms": [
+        "arcade",
+        "fbneo",
+        "finalburn neo"
+      ],
+      "folder": "fbneo",
+      "group": "salvia",
+      "keep_zip_as_rom": true
+    },
+    "neo_geo_cd": {
+      "name": "NeoGeo CD (FBNeo)",
+      "readable_extensions": [
+        ".cue",
+        ".ccd",
+        ".chd"
+      ],
+      "extensions": [
+        ".cue",
+        ".ccd",
+        ".chd",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "neogeo cd",
+        "neo geo cd"
+      ],
+      "folder": "fbneo/neocd",
+      "group": "salvia"
+    },
+    "fbneo_megadrive": {
+      "name": "Megadrive (FBNeo)",
+      "readable_extensions": [
+        ".zip"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "paprium",
+        "fbneo megadrive"
+      ],
+      "folder": "fbneo/megadrive",
+      "group": "salvia",
+      "keep_zip_as_rom": true
+    },
+    "gb": {
+      "name": "Game Boy / Color",
+      "readable_extensions": [
+        ".zip",
+        ".gb",
+        ".gbc",
+        ".dmg"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z",
+        ".gb",
+        ".gbc",
+        ".dmg"
+      ],
+      "search_terms": [
+        "game boy",
+        "gameboy",
+        "game boy color"
+      ],
+      "folder": "gb",
+      "group": "salvia"
+    },
+    "gba": {
+      "name": "Game Boy Advance",
+      "readable_extensions": [
+        ".gba",
+        ".zip"
+      ],
+      "extensions": [
+        ".gba",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "game boy advance",
+        "gba"
+      ],
+      "folder": "gba",
+      "group": "salvia"
+    },
+    "megadrive": {
+      "name": "Megadrive / Genesis",
+      "readable_extensions": [
+        ".m3u",
+        ".mdx",
+        ".md",
+        ".smd",
+        ".gen",
+        ".sgd",
+        ".68k",
+        ".bin",
+        ".zip"
+      ],
+      "extensions": [
+        ".m3u",
+        ".mdx",
+        ".md",
+        ".smd",
+        ".gen",
+        ".sgd",
+        ".68k",
+        ".bin",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "megadrive",
+        "sega genesis",
+        "sega megadrive"
+      ],
+      "folder": "Genesis",
+      "group": "salvia"
+    },
+    "gamegear": {
+      "name": "Game Gear",
+      "readable_extensions": [
+        ".gg",
+        ".zip"
+      ],
+      "extensions": [
+        ".gg",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "game gear"
+      ],
+      "folder": "gg",
+      "group": "salvia"
+    },
+    "mame2003": {
+      "name": "M.A.M.E (2003)",
+      "readable_extensions": [
+        ".zip"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "mame 2003",
+        "mame2003",
+        "mame"
+      ],
+      "folder": "mame2003/roms",
+      "group": "salvia",
+      "keep_zip_as_rom": true
+    },
+    "sega_cd": {
+      "name": "Sega CD",
+      "readable_extensions": [
+        ".m3u",
+        ".bin",
+        ".cue",
+        ".iso",
+        ".chd",
+        ".zip"
+      ],
+      "extensions": [
+        ".m3u",
+        ".bin",
+        ".cue",
+        ".iso",
+        ".chd",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "sega cd",
+        "mega cd",
+        "megacd"
+      ],
+      "folder": "megacd",
+      "group": "salvia"
+    },
+    "msx": {
+      "name": "MSX (FBNeo)",
+      "readable_extensions": [
+        ".zip"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "fbneo msx",
+        "msx"
+      ],
+      "folder": "msx",
+      "group": "salvia",
+      "keep_zip_as_rom": true
+    },
+    "msx2": {
+      "name": "MSX / MSX2 / MSX2+ (BlueMSX)",
+      "readable_extensions": [
+        ".zip",
+        ".rom",
+        ".ri",
+        ".mx1",
+        ".mx2",
+        ".dsk",
+        ".col",
+        ".sg",
+        ".sc",
+        ".sf",
+        ".cas",
+        ".m3u"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z",
+        ".rom",
+        ".ri",
+        ".mx1",
+        ".mx2",
+        ".dsk",
+        ".col",
+        ".sg",
+        ".sc",
+        ".sf",
+        ".cas",
+        ".m3u"
+      ],
+      "search_terms": [
+        "msx2",
+        "msx"
+      ],
+      "folder": "msx2",
+      "group": "salvia"
+    },
+    "n64": {
+      "name": "Nintendo 64",
+      "readable_extensions": [
+        ".zip",
+        ".n64",
+        ".z64"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z",
+        ".n64",
+        ".z64"
+      ],
+      "search_terms": [
+        "nintendo 64",
+        "n64"
+      ],
+      "folder": "n64",
+      "group": "salvia"
+    },
+    "nes": {
+      "name": "Nintendo NES / Famicom",
+      "readable_extensions": [
+        ".nes",
+        ".fds",
+        ".unf",
+        ".unif",
+        ".zip"
+      ],
+      "extensions": [
+        ".nes",
+        ".fds",
+        ".unf",
+        ".unif",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "nintendo entertainment system",
+        "nes",
+        "famicom"
+      ],
+      "folder": "nes",
+      "group": "salvia"
+    },
+    "ngp": {
+      "name": "NeoGeo Pocket (FBNeo)",
+      "readable_extensions": [
+        ".zip"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "neogeo pocket",
+        "neo geo pocket"
+      ],
+      "folder": "ngp",
+      "group": "salvia",
+      "keep_zip_as_rom": true
+    },
+    "ngp_beetle": {
+      "name": "NeoGeo Pocket (Beetle)",
+      "readable_extensions": [
+        ".zip",
+        ".ngp",
+        ".ngc",
+        ".ngpc",
+        ".npc"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z",
+        ".ngp",
+        ".ngc",
+        ".ngpc",
+        ".npc"
+      ],
+      "search_terms": [
+        "neogeo pocket color",
+        "neo geo pocket"
+      ],
+      "folder": "ngp-beetle",
+      "group": "salvia"
+    },
+    "pce": {
+      "name": "PC Engine / TurboGrafx-16",
+      "readable_extensions": [
+        ".zip",
+        ".pce"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z",
+        ".pce"
+      ],
+      "search_terms": [
+        "pc engine",
+        "turbografx"
+      ],
+      "folder": "pce",
+      "group": "salvia"
+    },
+    "pce_cd": {
+      "name": "PC Engine CD / TurboGrafx-CD",
+      "readable_extensions": [
+        ".zip",
+        ".pce",
+        ".chd",
+        ".cue",
+        ".ccd",
+        ".toc",
+        ".m3u"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z",
+        ".pce",
+        ".chd",
+        ".cue",
+        ".ccd",
+        ".toc",
+        ".m3u"
+      ],
+      "search_terms": [
+        "pc engine cd",
+        "turbografx cd"
+      ],
+      "folder": "pcecd",
+      "group": "salvia"
+    },
+    "pcfx": {
+      "name": "PC-FX / SuperGrafx",
+      "readable_extensions": [
+        ".zip",
+        ".pce",
+        ".sgx"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z",
+        ".pce",
+        ".sgx"
+      ],
+      "search_terms": [
+        "pc-fx",
+        "pcfx",
+        "supergrafx"
+      ],
+      "folder": "pcfx",
+      "group": "salvia"
+    },
+    "prboom": {
+      "name": "Doom Engine (PrBoom)",
+      "readable_extensions": [
+        ".wad"
+      ],
+      "extensions": [
+        ".wad",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "doom",
+        "prboom"
+      ],
+      "folder": "prboom",
+      "group": "salvia"
+    },
+    "ps1": {
+      "name": "PlayStation 1",
+      "readable_extensions": [
+        ".iso",
+        ".chd",
+        ".bin",
+        ".cue",
+        ".m3u",
+        ".img",
+        ".mdf",
+        ".pbp",
+        ".cbn"
+      ],
+      "extensions": [
+        ".iso",
+        ".chd",
+        ".bin",
+        ".cue",
+        ".m3u",
+        ".img",
+        ".mdf",
+        ".pbp",
+        ".cbn",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "playstation 1",
+        "ps1",
+        "psx",
+        "playstation"
+      ],
+      "folder": "psx",
+      "group": "salvia"
+    },
+    "quake": {
+      "name": "Quake 1 Engine",
+      "readable_extensions": [
+        ".pak"
+      ],
+      "extensions": [
+        ".pak",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "quake"
+      ],
+      "folder": "quake",
+      "group": "salvia"
+    },
+    "scummvm": {
+      "name": "SCUMMVM",
+      "readable_extensions": [
+        ".scummvm",
+        ".svm"
+      ],
+      "extensions": [
+        ".scummvm",
+        ".svm",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "scummvm",
+        "scumm"
+      ],
+      "folder": "scummvm",
+      "group": "salvia"
+    },
+    "sega32x": {
+      "name": "Sega 32X",
+      "readable_extensions": [
+        ".32x",
+        ".zip"
+      ],
+      "extensions": [
+        ".32x",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "sega 32x",
+        "sega32x"
+      ],
+      "folder": "sega32x",
+      "group": "salvia"
+    },
+    "mastersystem": {
+      "name": "Master System / SG-1000",
+      "readable_extensions": [
+        ".sms",
+        ".bms",
+        ".sg",
+        ".zip"
+      ],
+      "extensions": [
+        ".sms",
+        ".bms",
+        ".sg",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "master system",
+        "sg-1000"
+      ],
+      "folder": "sms",
+      "group": "salvia"
+    },
+    "snes": {
+      "name": "Super Nintendo / Super Famicom",
+      "readable_extensions": [
+        ".zip",
+        ".sfc",
+        ".smc",
+        ".fig",
+        ".gd3",
+        ".gd7",
+        ".dx2",
+        ".bsx",
+        ".swc"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z",
+        ".sfc",
+        ".smc",
+        ".fig",
+        ".gd3",
+        ".gd7",
+        ".dx2",
+        ".bsx",
+        ".swc"
+      ],
+      "search_terms": [
+        "super nintendo",
+        "snes",
+        "super famicom"
+      ],
+      "folder": "snes",
+      "group": "salvia"
+    },
+    "spectrum": {
+      "name": "ZX Spectrum (FBNeo)",
+      "readable_extensions": [
+        ".zip"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "zx spectrum",
+        "spectrum"
+      ],
+      "folder": "spectrum",
+      "group": "salvia",
+      "keep_zip_as_rom": true
+    },
+    "virtualboy": {
+      "name": "Virtual Boy",
+      "readable_extensions": [
+        ".zip",
+        ".vb",
+        ".vboy",
+        ".bin"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z",
+        ".vb",
+        ".vboy",
+        ".bin"
+      ],
+      "search_terms": [
+        "virtual boy"
+      ],
+      "folder": "virtualboy",
+      "group": "salvia"
+    },
+    "wonderswan": {
+      "name": "WonderSwan / Color",
+      "readable_extensions": [
+        ".zip",
+        ".ws",
+        ".wsc"
+      ],
+      "extensions": [
+        ".zip",
+        ".7z",
+        ".ws",
+        ".wsc"
+      ],
+      "search_terms": [
+        "wonderswan",
+        "wonder swan"
+      ],
+      "folder": "wonderswan",
+      "group": "salvia"
+    },
+    "x68000": {
+      "name": "Sharp X68000",
+      "readable_extensions": [
+        ".dim",
+        ".img",
+        ".d88",
+        ".88d",
+        ".hdm",
+        ".dup",
+        ".2hd",
+        ".xdf",
+        ".hdf",
+        ".cmd",
+        ".m3u"
+      ],
+      "extensions": [
+        ".dim",
+        ".img",
+        ".d88",
+        ".88d",
+        ".hdm",
+        ".dup",
+        ".2hd",
+        ".xdf",
+        ".hdf",
+        ".cmd",
+        ".m3u",
+        ".zip",
+        ".7z"
+      ],
+      "search_terms": [
+        "x68000",
+        "sharp x68000"
+      ],
+      "folder": "x68000",
+      "group": "salvia"
+    }
+  }
+}

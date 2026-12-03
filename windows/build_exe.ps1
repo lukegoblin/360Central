@@ -187,6 +187,7 @@ $pyiArgs = @(
     "--paths", $RootDir,
     "--add-data", "$RootDir\templates;templates",
     "--add-data", "$RootDir\static;static",
+    "--add-data", "$RootDir\shared;shared",
     "--add-data", "$IconPath;windows",
     "--hidden-import", "app",
     "--hidden-import", "xbox360_manager",

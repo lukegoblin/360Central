@@ -115,419 +115,35 @@ app = Flask(
 app.secret_key = get_or_create_secret_key()
 
 
-# ============ Console Configuration ============
+# ============ Console Configuration (loaded from shared/consoles.json) ============
 
-CONSOLE_CONFIG = {
-    'xbox360': {
-        'name': 'Xbox 360',
-        'readable_extensions': ['.iso.gz', '.iso', '.xex'],
-        'extensions': ['.iso.gz', '.iso', '.xex', '.bin', '.gz', '.zip', '.7z'],
-        'search_terms': ['xbox 360', 'xbox360', 'xbox_360'],
-        'folder': 'Games Xbox360',
-        'group': 'xbox',
-    },
-    'xbox_og': {
-        'name': 'Xbox Original',
-        'readable_extensions': ['.iso', '.xiso', '.xbe'],
-        'extensions': ['.iso', '.xiso', '.xbe', '.zip', '.7z', '.gz'],
-        'search_terms': ['original xbox', 'xbox original', 'xbox iso', 'xiso'],
-        'folder': 'Games Xbox',
-        'group': 'xbox',
-    },
-    '3do': {
-        'name': '3DO',
-        'readable_extensions': ['.iso', '.bin', '.cue', '.chd'],
-        'extensions': ['.iso', '.bin', '.cue', '.chd', '.zip', '.7z'],
-        'search_terms': ['3do'],
-        'folder': '3do',
-        'group': 'salvia',
-    },
-    'amiga500': {
-        'name': 'Amiga 500',
-        'readable_extensions': [
-            '.adf', '.adz', '.dms', '.fdi', '.raw', '.ipf', '.hdf', '.hdz',
-            '.lha', '.slave', '.info', '.cue', '.ccd', '.nrg', '.mds', '.iso',
-            '.chd', '.uae', '.m3u', '.zip', '.7z',
-        ],
-        'extensions': [
-            '.adf', '.adz', '.dms', '.fdi', '.raw', '.ipf', '.hdf', '.hdz',
-            '.lha', '.slave', '.info', '.cue', '.ccd', '.nrg', '.mds', '.iso',
-            '.chd', '.uae', '.m3u', '.zip', '.7z',
-        ],
-        'search_terms': ['amiga 500', 'amiga'],
-        'folder': 'amiga500',
-        'group': 'salvia',
-        'keep_multi_file_archive': True,
-    },
-    'amiga1200': {
-        'name': 'Amiga 1200',
-        'readable_extensions': [
-            '.adf', '.adz', '.dms', '.fdi', '.raw', '.ipf', '.hdf', '.hdz',
-            '.lha', '.slave', '.info', '.cue', '.ccd', '.nrg', '.mds', '.iso',
-            '.chd', '.uae', '.m3u', '.zip', '.7z',
-        ],
-        'extensions': [
-            '.adf', '.adz', '.dms', '.fdi', '.raw', '.ipf', '.hdf', '.hdz',
-            '.lha', '.slave', '.info', '.cue', '.ccd', '.nrg', '.mds', '.iso',
-            '.chd', '.uae', '.m3u', '.zip', '.7z',
-        ],
-        'search_terms': ['amiga 1200', 'amiga aga'],
-        'folder': 'amiga1200',
-        'group': 'salvia',
-        'keep_multi_file_archive': True,
-    },
-    'amigacd32': {
-        'name': 'Amiga CD32',
-        'readable_extensions': [
-            '.adf', '.adz', '.dms', '.fdi', '.raw', '.ipf', '.hdf', '.hdz',
-            '.lha', '.slave', '.info', '.cue', '.ccd', '.nrg', '.mds', '.iso',
-            '.chd', '.uae', '.m3u', '.zip', '.7z',
-        ],
-        'extensions': [
-            '.adf', '.adz', '.dms', '.fdi', '.raw', '.ipf', '.hdf', '.hdz',
-            '.lha', '.slave', '.info', '.cue', '.ccd', '.nrg', '.mds', '.iso',
-            '.chd', '.uae', '.m3u', '.zip', '.7z',
-        ],
-        'search_terms': ['amiga cd32', 'amigacd32'],
-        'folder': 'amigacd32',
-        'group': 'salvia',
-        'keep_multi_file_archive': True,
-    },
-    'atari800': {
-        'name': 'Atari 8-bit',
-        'readable_extensions': [
-            '.xfd', '.atr', '.dcm', '.cas', '.bin', '.a52', '.zip',
-            '.atx', '.car', '.rom', '.com', '.xex', '.m3u',
-        ],
-        'extensions': [
-            '.xfd', '.atr', '.dcm', '.cas', '.bin', '.a52', '.zip', '.7z',
-            '.atx', '.car', '.rom', '.com', '.xex', '.m3u',
-        ],
-        'search_terms': ['atari 800', 'atari 8-bit'],
-        'folder': 'atari800',
-        'group': 'salvia',
-    },
-    'atari2600': {
-        'name': 'Atari 2600',
-        'readable_extensions': ['.a26', '.bin', '.mvz', '.zip'],
-        'extensions': ['.a26', '.bin', '.mvz', '.zip', '.7z'],
-        'search_terms': ['atari 2600'],
-        'folder': 'atari2600',
-        'group': 'salvia',
-    },
-    'atari5200': {
-        'name': 'Atari 5200',
-        'readable_extensions': [
-            '.xfd', '.atr', '.dcm', '.cas', '.bin', '.a52', '.zip',
-            '.atx', '.car', '.rom', '.com', '.xex', '.m3u',
-        ],
-        'extensions': [
-            '.xfd', '.atr', '.dcm', '.cas', '.bin', '.a52', '.zip', '.7z',
-            '.atx', '.car', '.rom', '.com', '.xex', '.m3u',
-        ],
-        'search_terms': ['atari 5200'],
-        'folder': 'atari5200',
-        'group': 'salvia',
-    },
-    'atarilynx': {
-        'name': 'Atari Lynx',
-        'readable_extensions': ['.lnx', '.lyx', '.bll', '.o', '.zip'],
-        'extensions': ['.lnx', '.lyx', '.bll', '.o', '.zip', '.7z'],
-        'search_terms': ['atari lynx'],
-        'folder': 'atarilynx',
-        'group': 'salvia',
-    },
-    'c64': {
-        'name': 'Commodore 64',
-        'readable_extensions': ['.d64', '.t64', '.x64', '.p00', '.lnx', '.lyx', '.zip', '.prg', '.m3u'],
-        'extensions': ['.d64', '.t64', '.x64', '.p00', '.lnx', '.lyx', '.zip', '.7z', '.prg', '.m3u'],
-        'search_terms': ['commodore 64', 'c64'],
-        'folder': 'c64',
-        'group': 'salvia',
-    },
-    'cannonball': {
-        'name': 'Cannonball',
-        'readable_extensions': ['.game'],
-        'extensions': ['.game', '.zip', '.7z'],
-        'search_terms': ['outrun', 'cannonball'],
-        'folder': 'cannonball',
-        'group': 'salvia',
-    },
-    'dos': {
-        'name': 'MS-DOS',
-        'readable_extensions': [
-            '.zip', '.dosz', '.exe', '.com', '.bat', '.iso', '.chd', '.cue',
-            '.ins', '.img', '.ima', '.vhd', '.jrc', '.m3u', '.m3u8', '.conf',
-        ],
-        'extensions': [
-            '.zip', '.7z', '.dosz', '.exe', '.com', '.bat', '.iso', '.chd', '.cue',
-            '.ins', '.img', '.ima', '.vhd', '.jrc', '.m3u', '.m3u8', '.conf',
-        ],
-        'search_terms': ['ms-dos', 'dosbox', 'dos games'],
-        'folder': 'dos',
-        'group': 'salvia',
-        'keep_multi_file_archive': True,
-    },
-    'arcade': {
-        'name': 'Arcade (FBNeo)',
-        'readable_extensions': ['.zip', '.7z', '.cue', '.ccd', '.chd'],
-        'extensions': ['.zip', '.7z', '.cue', '.ccd', '.chd'],
-        'search_terms': ['arcade', 'fbneo', 'finalburn neo'],
-        'folder': 'fbneo',
-        'group': 'salvia',
-        'keep_zip_as_rom': True,
-    },
-    'neo_geo_cd': {
-        'name': 'NeoGeo CD (FBNeo)',
-        'readable_extensions': ['.cue', '.ccd', '.chd'],
-        'extensions': ['.cue', '.ccd', '.chd', '.zip', '.7z'],
-        'search_terms': ['neogeo cd', 'neo geo cd'],
-        'folder': 'fbneo/neocd',
-        'group': 'salvia',
-    },
-    'fbneo_megadrive': {
-        'name': 'Megadrive (FBNeo)',
-        'readable_extensions': ['.zip'],
-        'extensions': ['.zip', '.7z'],
-        'search_terms': ['paprium', 'fbneo megadrive'],
-        'folder': 'fbneo/megadrive',
-        'group': 'salvia',
-        'keep_zip_as_rom': True,
-    },
-    'gb': {
-        'name': 'Game Boy / Color',
-        'readable_extensions': ['.zip', '.gb', '.gbc', '.dmg'],
-        'extensions': ['.zip', '.7z', '.gb', '.gbc', '.dmg'],
-        'search_terms': ['game boy', 'gameboy', 'game boy color'],
-        'folder': 'gb',
-        'group': 'salvia',
-    },
-    'gba': {
-        'name': 'Game Boy Advance',
-        'readable_extensions': ['.gba', '.zip'],
-        'extensions': ['.gba', '.zip', '.7z'],
-        'search_terms': ['game boy advance', 'gba'],
-        'folder': 'gba',
-        'group': 'salvia',
-    },
-    'megadrive': {
-        'name': 'Megadrive / Genesis',
-        'readable_extensions': ['.m3u', '.mdx', '.md', '.smd', '.gen', '.sgd', '.68k', '.bin', '.zip'],
-        'extensions': ['.m3u', '.mdx', '.md', '.smd', '.gen', '.sgd', '.68k', '.bin', '.zip', '.7z'],
-        'search_terms': ['megadrive', 'sega genesis', 'sega megadrive'],
-        'folder': 'Genesis',
-        'group': 'salvia',
-    },
-    'gamegear': {
-        'name': 'Game Gear',
-        'readable_extensions': ['.gg', '.zip'],
-        'extensions': ['.gg', '.zip', '.7z'],
-        'search_terms': ['game gear'],
-        'folder': 'gg',
-        'group': 'salvia',
-    },
-    'mame2003': {
-        'name': 'M.A.M.E (2003)',
-        'readable_extensions': ['.zip'],
-        'extensions': ['.zip', '.7z'],
-        'search_terms': ['mame 2003', 'mame2003', 'mame'],
-        'folder': 'mame2003/roms',
-        'group': 'salvia',
-        'keep_zip_as_rom': True,
-    },
-    'sega_cd': {
-        'name': 'Sega CD',
-        'readable_extensions': ['.m3u', '.bin', '.cue', '.iso', '.chd', '.zip'],
-        'extensions': ['.m3u', '.bin', '.cue', '.iso', '.chd', '.zip', '.7z'],
-        'search_terms': ['sega cd', 'mega cd', 'megacd'],
-        'folder': 'megacd',
-        'group': 'salvia',
-    },
-    'msx': {
-        'name': 'MSX (FBNeo)',
-        'readable_extensions': ['.zip'],
-        'extensions': ['.zip', '.7z'],
-        'search_terms': ['fbneo msx', 'msx'],
-        'folder': 'msx',
-        'group': 'salvia',
-        'keep_zip_as_rom': True,
-    },
-    'msx2': {
-        'name': 'MSX / MSX2 / MSX2+ (BlueMSX)',
-        'readable_extensions': [
-            '.zip', '.rom', '.ri', '.mx1', '.mx2', '.dsk',
-            '.col', '.sg', '.sc', '.sf', '.cas', '.m3u',
-        ],
-        'extensions': [
-            '.zip', '.7z', '.rom', '.ri', '.mx1', '.mx2', '.dsk',
-            '.col', '.sg', '.sc', '.sf', '.cas', '.m3u',
-        ],
-        'search_terms': ['msx2', 'msx'],
-        'folder': 'msx2',
-        'group': 'salvia',
-    },
-    'n64': {
-        'name': 'Nintendo 64',
-        'readable_extensions': ['.zip', '.n64', '.z64'],
-        'extensions': ['.zip', '.7z', '.n64', '.z64'],
-        'search_terms': ['nintendo 64', 'n64'],
-        'folder': 'n64',
-        'group': 'salvia',
-    },
-    'nes': {
-        'name': 'Nintendo NES / Famicom',
-        'readable_extensions': ['.nes', '.fds', '.unf', '.unif', '.zip'],
-        'extensions': ['.nes', '.fds', '.unf', '.unif', '.zip', '.7z'],
-        'search_terms': ['nintendo entertainment system', 'nes', 'famicom'],
-        'folder': 'nes',
-        'group': 'salvia',
-    },
-    'ngp': {
-        'name': 'NeoGeo Pocket (FBNeo)',
-        'readable_extensions': ['.zip'],
-        'extensions': ['.zip', '.7z'],
-        'search_terms': ['neogeo pocket', 'neo geo pocket'],
-        'folder': 'ngp',
-        'group': 'salvia',
-        'keep_zip_as_rom': True,
-    },
-    'ngp_beetle': {
-        'name': 'NeoGeo Pocket (Beetle)',
-        'readable_extensions': ['.zip', '.ngp', '.ngc', '.ngpc', '.npc'],
-        'extensions': ['.zip', '.7z', '.ngp', '.ngc', '.ngpc', '.npc'],
-        'search_terms': ['neogeo pocket color', 'neo geo pocket'],
-        'folder': 'ngp-beetle',
-        'group': 'salvia',
-    },
-    'pce': {
-        'name': 'PC Engine / TurboGrafx-16',
-        'readable_extensions': ['.zip', '.pce'],
-        'extensions': ['.zip', '.7z', '.pce'],
-        'search_terms': ['pc engine', 'turbografx'],
-        'folder': 'pce',
-        'group': 'salvia',
-    },
-    'pce_cd': {
-        'name': 'PC Engine CD / TurboGrafx-CD',
-        'readable_extensions': ['.zip', '.pce', '.chd', '.cue', '.ccd', '.toc', '.m3u'],
-        'extensions': ['.zip', '.7z', '.pce', '.chd', '.cue', '.ccd', '.toc', '.m3u'],
-        'search_terms': ['pc engine cd', 'turbografx cd'],
-        'folder': 'pcecd',
-        'group': 'salvia',
-    },
-    'pcfx': {
-        'name': 'PC-FX / SuperGrafx',
-        'readable_extensions': ['.zip', '.pce', '.sgx'],
-        'extensions': ['.zip', '.7z', '.pce', '.sgx'],
-        'search_terms': ['pc-fx', 'pcfx', 'supergrafx'],
-        'folder': 'pcfx',
-        'group': 'salvia',
-    },
-    'prboom': {
-        'name': 'Doom Engine (PrBoom)',
-        'readable_extensions': ['.wad'],
-        'extensions': ['.wad', '.zip', '.7z'],
-        'search_terms': ['doom', 'prboom'],
-        'folder': 'prboom',
-        'group': 'salvia',
-    },
-    'ps1': {
-        'name': 'PlayStation 1',
-        'readable_extensions': ['.iso', '.chd', '.bin', '.cue', '.m3u', '.img', '.mdf', '.pbp', '.cbn'],
-        'extensions': ['.iso', '.chd', '.bin', '.cue', '.m3u', '.img', '.mdf', '.pbp', '.cbn', '.zip', '.7z'],
-        'search_terms': ['playstation 1', 'ps1', 'psx', 'playstation'],
-        'folder': 'psx',
-        'group': 'salvia',
-    },
-    'quake': {
-        'name': 'Quake 1 Engine',
-        'readable_extensions': ['.pak'],
-        'extensions': ['.pak', '.zip', '.7z'],
-        'search_terms': ['quake'],
-        'folder': 'quake',
-        'group': 'salvia',
-    },
-    'scummvm': {
-        'name': 'SCUMMVM',
-        'readable_extensions': ['.scummvm', '.svm'],
-        'extensions': ['.scummvm', '.svm', '.zip', '.7z'],
-        'search_terms': ['scummvm', 'scumm'],
-        'folder': 'scummvm',
-        'group': 'salvia',
-    },
-    'sega32x': {
-        'name': 'Sega 32X',
-        'readable_extensions': ['.32x', '.zip'],
-        'extensions': ['.32x', '.zip', '.7z'],
-        'search_terms': ['sega 32x', 'sega32x'],
-        'folder': 'sega32x',
-        'group': 'salvia',
-    },
-    'mastersystem': {
-        'name': 'Master System / SG-1000',
-        'readable_extensions': ['.sms', '.bms', '.sg', '.zip'],
-        'extensions': ['.sms', '.bms', '.sg', '.zip', '.7z'],
-        'search_terms': ['master system', 'sg-1000'],
-        'folder': 'sms',
-        'group': 'salvia',
-    },
-    'snes': {
-        'name': 'Super Nintendo / Super Famicom',
-        'readable_extensions': ['.zip', '.sfc', '.smc', '.fig', '.gd3', '.gd7', '.dx2', '.bsx', '.swc'],
-        'extensions': ['.zip', '.7z', '.sfc', '.smc', '.fig', '.gd3', '.gd7', '.dx2', '.bsx', '.swc'],
-        'search_terms': ['super nintendo', 'snes', 'super famicom'],
-        'folder': 'snes',
-        'group': 'salvia',
-    },
-    'spectrum': {
-        'name': 'ZX Spectrum (FBNeo)',
-        'readable_extensions': ['.zip'],
-        'extensions': ['.zip', '.7z'],
-        'search_terms': ['zx spectrum', 'spectrum'],
-        'folder': 'spectrum',
-        'group': 'salvia',
-        'keep_zip_as_rom': True,
-    },
-    'virtualboy': {
-        'name': 'Virtual Boy',
-        'readable_extensions': ['.zip', '.vb', '.vboy', '.bin'],
-        'extensions': ['.zip', '.7z', '.vb', '.vboy', '.bin'],
-        'search_terms': ['virtual boy'],
-        'folder': 'virtualboy',
-        'group': 'salvia',
-    },
-    'wonderswan': {
-        'name': 'WonderSwan / Color',
-        'readable_extensions': ['.zip', '.ws', '.wsc'],
-        'extensions': ['.zip', '.7z', '.ws', '.wsc'],
-        'search_terms': ['wonderswan', 'wonder swan'],
-        'folder': 'wonderswan',
-        'group': 'salvia',
-    },
-    'x68000': {
-        'name': 'Sharp X68000',
-        'readable_extensions': [
-            '.dim', '.img', '.d88', '.88d', '.hdm', '.dup',
-            '.2hd', '.xdf', '.hdf', '.cmd', '.m3u',
-        ],
-        'extensions': [
-            '.dim', '.img', '.d88', '.88d', '.hdm', '.dup',
-            '.2hd', '.xdf', '.hdf', '.cmd', '.m3u', '.zip', '.7z',
-        ],
-        'search_terms': ['x68000', 'sharp x68000'],
-        'folder': 'x68000',
-        'group': 'salvia',
-    },
-}
+def _load_shared_console_config():
+    """Load canonical 42-system console configuration from `shared/consoles.json`
+    (shared between 360Central Desktop and 360Central Xbox 360 Dashboard)."""
+    candidates = [
+        os.path.join(RESOURCE_DIR, 'shared', 'consoles.json'),
+        os.path.join(BASE_DIR, 'shared', 'consoles.json'),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                consoles = data.get('consoles') if isinstance(data, dict) else None
+                if isinstance(consoles, dict) and consoles:
+                    return consoles
+    raise FileNotFoundError(f'Missing shared console manifest (checked: {candidates})')
 
-# Ensures every parent and nested folder in Usb0:\Roms is created on build/map
+
+CONSOLE_CONFIG = _load_shared_console_config()
+
+# Ensures every parent and nested folder in Apps/Salvia/roms is created on build/map
 SALVIA_CONSOLE_FOLDERS = sorted({
     *{cfg['folder'] for cfg in CONSOLE_CONFIG.values() if cfg.get('group') == 'salvia'},
     'fbneo', 'mame2003',
 })
 
 SPECIAL_FOLDER_KEYS = {
-    'all', 'apps', 'aurora', 'salvia', 'badupdate',
+    'all', 'apps', 'dashboard', 'aurora', 'salvia', 'badupdate',
     'emulators', 'roms_root', 'homebrew', 'xbox360_content',
 }
 
@@ -797,6 +413,7 @@ def map_all_paths_to_drive(drive_root):
     new_folders = {
         'all': target.resolve(target.config['downloads_path']),            # <DRIVE>/Downloads
         'apps': target.resolve(target.config['apps_path']),                # <DRIVE>/Apps
+        'dashboard': target.resolve(target.config['dashboard_path']),      # <DRIVE>/Apps/360Central
         'aurora': target.resolve(target.config['aurora_path']),            # <DRIVE>/Apps/Aurora
         'salvia': target.resolve(target.config['salvia_path']),            # <DRIVE>/Apps/Salvia
         'badupdate': target.resolve(target.config['badupdate_path']),      # <DRIVE>/BadUpdatePayload
@@ -3729,6 +3346,201 @@ def api_clean_system_updates():
         return jsonify({'error': str(e)}), 400
 
 
+# ============ 360Central Xbox 360 Dashboard (XDK Build & Deploy) ============
+
+dash_build_jobs = {}
+dash_build_lock = threading.Lock()
+
+
+def _resolve_shared_consoles_json_path():
+    for cand in (
+        os.path.join(RESOURCE_DIR, 'shared', 'consoles.json'),
+        os.path.join(BASE_DIR, 'shared', 'consoles.json'),
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return ''
+
+
+@app.route('/api/dashboard/toolchain', methods=['GET'])
+def api_dashboard_toolchain():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    return jsonify(x360.detect_xdk_toolchain(BASE_DIR, pkg_cache_dir=PKG_CACHE_DIR))
+
+
+@app.route('/api/dashboard/build', methods=['POST'])
+def api_dashboard_build():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+
+    data = request.get_json(silent=True) or {}
+    configuration = str(data.get('configuration') or 'Release').strip()
+    if configuration not in ('Release', 'Debug'):
+        configuration = 'Release'
+    xedk_override = clean_user_path(data.get('xedk_dir', ''))
+
+    tc = x360.detect_xdk_toolchain(BASE_DIR, pkg_cache_dir=PKG_CACHE_DIR)
+    if tc['platform'] != 'Windows':
+        return jsonify({
+            'error': 'Local XDK compilation is only supported on Windows with Visual Studio 2010 and the Xbox 360 SDK.',
+            'toolchain': tc,
+        }), 400
+    if not tc['has_source']:
+        return jsonify({
+            'error': 'xbox360-dash/ source project was not found next to the app. Clone the 360Central repo to compile locally, or deploy a prebuilt package.',
+            'toolchain': tc,
+        }), 400
+    if not tc['can_build_locally'] and not xedk_override:
+        return jsonify({
+            'error': tc['note'],
+            'toolchain': tc,
+        }), 400
+
+    with dash_build_lock:
+        active = next((j for j in dash_build_jobs.values() if j['status'] == 'running'), None)
+        if active:
+            return jsonify({'job_id': active['id'], 'status': 'running', 'reused': True})
+
+        job_id = uuid.uuid4().hex[:12]
+        job = {
+            'id': job_id,
+            'status': 'running',
+            'configuration': configuration,
+            'started_at': datetime.now().isoformat(),
+            'completed_at': None,
+            'exit_code': None,
+            'package_path': '',
+            'error': '',
+            'logs': [f'Starting 360Central.xex build ({configuration})...'],
+        }
+        if len(dash_build_jobs) >= 20:
+            oldest = list(dash_build_jobs.keys())[0]
+            dash_build_jobs.pop(oldest, None)
+        dash_build_jobs[job_id] = job
+
+    build_script = tc['build_script']
+
+    def _run_build():
+        cmd = [
+            'powershell',
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', build_script,
+            '-Configuration', configuration,
+        ]
+        if xedk_override:
+            cmd.extend(['-XedkDir', xedk_override])
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=BASE_DIR,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000),
+            )
+            if proc.stdout:
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip('\r\n')
+                    if not line:
+                        continue
+                    with dash_build_lock:
+                        job['logs'].append(line)
+                        if len(job['logs']) > 400:
+                            job['logs'] = job['logs'][-400:]
+            exit_code = proc.wait()
+            after_tc = x360.detect_xdk_toolchain(BASE_DIR, pkg_cache_dir=PKG_CACHE_DIR)
+            with dash_build_lock:
+                job['exit_code'] = exit_code
+                job['completed_at'] = datetime.now().isoformat()
+                if exit_code == 0:
+                    job['status'] = 'completed'
+                    job['package_path'] = after_tc.get('local_package_path', '')
+                    job['logs'].append('Build & packaging succeeded.')
+                else:
+                    job['status'] = 'error'
+                    job['error'] = f'XDK build exited with code {exit_code}. See build log for details.'
+        except Exception as exc:
+            logger.exception('XDK dashboard build failed')
+            with dash_build_lock:
+                job['status'] = 'error'
+                job['completed_at'] = datetime.now().isoformat()
+                job['error'] = str(exc)
+                job['logs'].append(f'ERROR: {exc}')
+
+    threading.Thread(target=_run_build, daemon=True).start()
+    return jsonify({'job_id': job_id, 'status': 'started'})
+
+
+@app.route('/api/dashboard/build/<job_id>', methods=['GET'])
+def api_dashboard_build_status(job_id):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with dash_build_lock:
+        job = dash_build_jobs.get(job_id)
+        if not job:
+            return jsonify({'error': 'Dashboard build job not found'}), 404
+        return jsonify({
+            'id': job['id'],
+            'status': job['status'],
+            'configuration': job['configuration'],
+            'started_at': job['started_at'],
+            'completed_at': job['completed_at'],
+            'exit_code': job['exit_code'],
+            'package_path': job['package_path'],
+            'error': job['error'],
+            'logs': list(job['logs']),
+        })
+
+
+@app.route('/api/dashboard/deploy', methods=['POST'])
+def api_dashboard_deploy():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+
+    data = request.get_json(silent=True) or {}
+    pkg_path = clean_user_path(data.get('package_path', ''))
+    if not pkg_path:
+        tc = x360.detect_xdk_toolchain(BASE_DIR, pkg_cache_dir=PKG_CACHE_DIR)
+        pkg_path = tc.get('local_package_path', '')
+    if not pkg_path:
+        return jsonify({
+            'error': 'No built 360Central-Xbox360.zip found. Compile 360Central.xex first or select a prebuilt .zip / .xex file.'
+        }), 400
+
+    drive_root = clean_user_path(data.get('drive_root', ''))
+    set_default_boot = bool(data.get('set_default_boot', False))
+    backup_launch_ini = bool(data.get('backup_launch_ini', True))
+
+    try:
+        if drive_root:
+            if not os.path.isdir(drive_root):
+                return jsonify({'error': f'Target drive/folder does not exist: {drive_root}'}), 400
+            target = x360.LocalTarget(drive_root, prefer_disk_txbm=True)
+        else:
+            target = build_active_target()
+
+        res = x360.deploy_dashboard_package(
+            package_or_xex_path=pkg_path,
+            target=target,
+            consoles_json_path=_resolve_shared_consoles_json_path(),
+            set_default_boot=set_default_boot,
+            backup_launch_ini=backup_launch_ini,
+        )
+        return jsonify(res)
+    except Exception as e:
+        logger.exception('Dashboard deploy failed')
+        return jsonify({'error': str(e)}), 400
+
+
 # ============ AI Assistant (LM Studio / OpenAI-Compatible) & Unsorted Sorter ============
 
 ai_runs = {}
@@ -6533,6 +6345,9 @@ def has_active_background_work():
             return True
     with ai_runs_lock:
         if any(r.get('status') in ('running', 'cancelling') for r in ai_runs.values()):
+            return True
+    with dash_build_lock:
+        if any(j.get('status') == 'running' for j in dash_build_jobs.values()):
             return True
     return False
 

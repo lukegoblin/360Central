@@ -111,8 +111,11 @@ GOD_SUBTABLES_PER_PART = 203
 GOD_BLOCKS_PER_PART = GOD_BLOCKS_PER_SUBTABLE * GOD_SUBTABLES_PER_PART  # ~169.6 MB per part
 
 DEFAULT_TXBM_CONFIG = {
-    'version': 4,
+    'version': 5,
     'apps_path': 'Apps',
+    'dashboard_path': 'Apps/360Central',
+    'default_dashboard': '360central',
+    'assets_cache_path': 'Apps/360Central/cache/assets',
     'aurora_path': 'Apps/Aurora',
     'salvia_path': 'Apps/Salvia',
     'badupdate_path': 'BadUpdatePayload',
@@ -128,8 +131,8 @@ DEFAULT_TXBM_CONFIG = {
 
 
 def _migrate_txbm_config(loaded):
-    """Upgrade v1/v2/v3 .txbm defaults to the v4 Apps/Aurora, Apps/Salvia, Apps/Salvia/roms,
-    Games Xbox, Games Xbox360, BadUpdatePayload, Emulators, Homebrew, Downloads layout."""
+    """Upgrade v1/v2/v3/v4 .txbm defaults to v5 (adds Apps/360Central dashboard + shared assets cache
+    while preserving Apps/Aurora, Apps/Salvia, Apps/Salvia/roms, Games Xbox, Games Xbox360, etc.)."""
     if not isinstance(loaded, dict):
         return {}
     migrated = dict(loaded)
@@ -144,7 +147,11 @@ def _migrate_txbm_config(loaded):
     if ver < 4:
         if str(migrated.get('roms_path', '')).replace('\\', '/').strip('/').lower() in ('', 'roms'):
             migrated['roms_path'] = DEFAULT_TXBM_CONFIG['roms_path']
-        migrated['version'] = 4
+    if ver < 5:
+        migrated.setdefault('dashboard_path', DEFAULT_TXBM_CONFIG['dashboard_path'])
+        migrated.setdefault('default_dashboard', 'aurora' if ver >= 3 else DEFAULT_TXBM_CONFIG['default_dashboard'])
+        migrated.setdefault('assets_cache_path', DEFAULT_TXBM_CONFIG['assets_cache_path'])
+        migrated['version'] = 5
     for k, v in DEFAULT_TXBM_CONFIG.items():
         migrated.setdefault(k, v)
     return migrated
@@ -2817,10 +2824,14 @@ class LocalTarget:
         _write_drive_text_file(self.txbm_path, json.dumps(self.config, indent=2))
 
     def init_structure(self, salvia_console_folders=None):
+        dash_base = self.config.get('dashboard_path', 'Apps/360Central')
+        assets_cache = self.config.get('assets_cache_path', f'{dash_base}/cache/assets')
         salvia_base = self.config.get('salvia_path', 'Apps/Salvia')
         roms_root = self.config.get('roms_path', 'Apps/Salvia/roms')
         base_dirs = [
             self.config.get('apps_path', 'Apps'),
+            dash_base,
+            assets_cache,
             self.config.get('aurora_path', 'Apps/Aurora'),
             salvia_base,
             roms_root,
@@ -5243,3 +5254,305 @@ def clean_system_updates_local(target):
                         except OSError:
                             pass
     return removed
+
+
+# ============ 360Central Native Xbox 360 Dashboard (XDK Toolchain & Deploy) ============
+
+def detect_xdk_toolchain(repo_root, pkg_cache_dir=''):
+    """Inspect host OS for Microsoft Xbox 360 SDK (XDK) + VS2010 MSBuild v4.0
+    and any locally built 360Central-Xbox360.zip dashboard package.
+
+    Never bundles or redistributes proprietary Microsoft SDK files.
+    """
+    plat = platform.system()
+    repo_abs = os.path.abspath(repo_root) if repo_root else ''
+    dash_dir = os.path.join(repo_abs, 'xbox360-dash') if repo_abs else ''
+    vcxproj_path = os.path.join(dash_dir, '360CentralDash.vcxproj')
+    build_script = os.path.join(dash_dir, 'scripts', 'build_xex.ps1')
+    has_source = os.path.isfile(vcxproj_path) and os.path.isfile(build_script)
+
+    xedk_dir = ''
+    has_imagexex = False
+    msbuild_path = ''
+    has_xbox_props = False
+    missing = []
+
+    if plat == 'Windows':
+        xedk_candidates = []
+        env_xedk = os.environ.get('XEDK', '').strip().strip('"')
+        if env_xedk:
+            xedk_candidates.append(env_xedk)
+        xedk_candidates.extend([
+            r'C:\Program Files (x86)\Microsoft Xbox 360 SDK',
+            r'C:\Program Files\Microsoft Xbox 360 SDK',
+        ])
+        for cand in xedk_candidates:
+            if cand and os.path.isfile(os.path.join(cand, 'include', 'xbox', 'xtl.h')):
+                xedk_dir = os.path.abspath(cand)
+                break
+        if xedk_dir:
+            has_imagexex = os.path.isfile(os.path.join(xedk_dir, 'bin', 'win32', 'imagexex.exe'))
+            if not has_imagexex:
+                missing.append('imagexex.exe inside %XEDK%\\bin\\win32')
+        else:
+            missing.append('Microsoft Xbox 360 SDK (set %XEDK% or install to Program Files (x86))')
+
+        for cand in (
+            r'C:\Windows\Microsoft.NET\Framework\v4.0.30319\MSBuild.exe',
+            r'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe',
+        ):
+            if os.path.isfile(cand):
+                msbuild_path = cand
+                break
+        if not msbuild_path:
+            missing.append('.NET 4.0 / VS2010 MSBuild.exe')
+
+        xbox_props = r'C:\Program Files (x86)\MSBuild\Microsoft.Cpp\v4.0\Platforms\Xbox 360\Microsoft.Cpp.Xbox 360.default.props'
+        has_xbox_props = os.path.isfile(xbox_props)
+        if not has_xbox_props:
+            missing.append('VS2010 Xbox 360 MSBuild platform props (install XDK VS2010 integration)')
+
+        if not has_source:
+            missing.append('xbox360-dash/ source tree (clone repo to compile locally)')
+    else:
+        missing.append('Windows host required for local XDK compilation (macOS/Linux can deploy prebuilt packages)')
+
+    # Look for existing local dashboard package
+    pkg_candidates = []
+    if pkg_cache_dir:
+        pkg_candidates.append(os.path.join(pkg_cache_dir, '360Central-Xbox360-local.zip'))
+    if repo_abs:
+        pkg_candidates.append(os.path.join(repo_abs, 'dist', '360Central-Xbox360.zip'))
+        pkg_candidates.append(os.path.join(repo_abs, 'cache', 'packages', '360Central-Xbox360-local.zip'))
+
+    local_pkg = ''
+    local_pkg_size = 0
+    local_pkg_mtime = 0.0
+    for cand in pkg_candidates:
+        if cand and os.path.isfile(cand):
+            st = os.stat(cand)
+            if st.st_mtime >= local_pkg_mtime:
+                local_pkg = os.path.abspath(cand)
+                local_pkg_size = st.st_size
+                local_pkg_mtime = st.st_mtime
+
+    can_build = bool(plat == 'Windows' and xedk_dir and msbuild_path and has_source)
+
+    if can_build:
+        note = f'Ready to compile 360Central.xex using XDK at {xedk_dir}.'
+        if not has_xbox_props:
+            note += ' (Warning: VS2010 Xbox 360 MSBuild props were not found in default Program Files path.)'
+    elif plat != 'Windows':
+        note = (
+            'Local XDK compilation requires Windows + Visual Studio 2010 + Xbox 360 SDK. '
+            'On macOS/Linux, select a prebuilt 360Central-Xbox360.zip or 360Central.xex to deploy to your drive.'
+        )
+    else:
+        note = (
+            'XDK toolchain incomplete for local compilation (' + '; '.join(missing) + '). '
+            'See xbox360-dash/BUILD.md, or select a prebuilt 360Central-Xbox360.zip / .xex to deploy.'
+        )
+
+    return {
+        'platform': plat,
+        'can_build_locally': can_build,
+        'xedk_dir': xedk_dir,
+        'has_imagexex': has_imagexex,
+        'msbuild_path': msbuild_path,
+        'has_xbox_props': has_xbox_props,
+        'has_source': has_source,
+        'build_script': build_script if has_source else '',
+        'local_package_path': local_pkg,
+        'local_package_size': local_pkg_size,
+        'local_package_mtime': local_pkg_mtime,
+        'missing_requirements': missing,
+        'note': note,
+    }
+
+
+def _update_launch_ini_default_path(launch_ini_path, new_default_value, backup_if_missing=True):
+    """Safely update [Paths] Default = ... inside launch.ini, preserving [Plugins] and [Settings].
+    Creates launch.ini.aurora.bak once before modifying an existing launch.ini.
+    Returns backup path (or empty string if none created).
+    """
+    backup_path = ''
+    existing_lines = []
+    if os.path.isfile(launch_ini_path):
+        if backup_if_missing:
+            cand_bak = launch_ini_path + '.aurora.bak'
+            if not os.path.exists(cand_bak):
+                shutil.copy2(launch_ini_path, cand_bak)
+                backup_path = cand_bak
+        with open(launch_ini_path, 'r', encoding='utf-8', errors='replace') as f:
+            existing_lines = f.read().splitlines()
+
+    if not existing_lines:
+        lines = [
+            '[Paths]',
+            f'Default = {new_default_value}',
+            '',
+            '[Settings]',
+            'nxemini = true',
+            'pingpatch = true',
+            'contpatch = false',
+            'fatalfreeze = false',
+            'fatalreboot = false',
+            'livestrong = true',
+            'liveblock = true',
+            '',
+        ]
+        _write_drive_text_file(launch_ini_path, '\n'.join(lines))
+        return backup_path
+
+    out_lines = []
+    in_paths = False
+    replaced = False
+    saw_paths_section = False
+
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped.startswith('[') and stripped.endswith(']'):
+            if in_paths and not replaced:
+                out_lines.append(f'Default = {new_default_value}')
+                replaced = True
+            in_paths = (stripped.lower() == '[paths]')
+            if in_paths:
+                saw_paths_section = True
+            out_lines.append(line)
+            continue
+
+        if in_paths and re.match(r'^default\s*=', stripped, re.IGNORECASE):
+            if not replaced:
+                out_lines.append(f'Default = {new_default_value}')
+                replaced = True
+            continue
+
+        out_lines.append(line)
+
+    if in_paths and not replaced:
+        out_lines.append(f'Default = {new_default_value}')
+        replaced = True
+
+    if not saw_paths_section:
+        out_lines = ['[Paths]', f'Default = {new_default_value}', ''] + out_lines
+
+    _write_drive_text_file(launch_ini_path, '\n'.join(out_lines) + '\n')
+    return backup_path
+
+
+def deploy_dashboard_package(
+    package_or_xex_path,
+    target,
+    consoles_json_path='',
+    set_default_boot=False,
+    backup_launch_ini=True,
+):
+    """Deploy a compiled 360Central-Xbox360.zip or standalone 360Central.xex into
+    Apps/360Central/ on a LocalTarget or FTPTarget without touching games, ROMs, saves,
+    or any existing Aurora installation.
+    """
+    src_path = os.path.abspath(str(package_or_xex_path or '').strip().strip('"').strip("'"))
+    if not src_path or not os.path.isfile(src_path):
+        raise FileNotFoundError(f'Dashboard package or XEX not found: {src_path}')
+
+    lower = src_path.lower()
+    if not lower.endswith(('.zip', '.xex')):
+        raise ValueError('Dashboard package must be a .zip archive or a .xex executable.')
+
+    temp_dir = tempfile.mkdtemp(prefix='c360_dash_deploy_')
+    steps = []
+    try:
+        stage_dir = os.path.join(temp_dir, 'stage')
+        os.makedirs(stage_dir, exist_ok=True)
+
+        if lower.endswith('.xex'):
+            with open(src_path, 'rb') as f:
+                hdr = f.read(65536)
+            if hdr[:4] != b'XEX2':
+                raise ValueError('Selected .xex does not have a valid XEX2 binary header.')
+            xex_meta = parse_xex2_bytes(hdr) or {}
+            xex_size = os.path.getsize(src_path)
+            shutil.copy2(src_path, os.path.join(stage_dir, '360Central.xex'))
+            if consoles_json_path and os.path.isfile(consoles_json_path):
+                shutil.copy2(consoles_json_path, os.path.join(stage_dir, 'consoles.json'))
+            steps.append(f'Validated standalone XEX2 ({xex_size} bytes)')
+        else:
+            extract_dir = os.path.join(temp_dir, 'extracted')
+            extract_input_archive(src_path, extract_dir)
+
+            # Locate 360Central.xex (prefer Apps/360Central/ if present in archive)
+            found_xex = ''
+            for root_d, _, files in os.walk(extract_dir):
+                for fn in files:
+                    if fn.lower() == '360central.xex':
+                        found_xex = os.path.join(root_d, fn)
+                        break
+                if found_xex:
+                    break
+            if not found_xex:
+                # Fallback to any .xex in archive
+                for root_d, _, files in os.walk(extract_dir):
+                    for fn in files:
+                        if fn.lower().endswith('.xex'):
+                            found_xex = os.path.join(root_d, fn)
+                            break
+                    if found_xex:
+                        break
+            if not found_xex:
+                raise ValueError('Archive does not contain 360Central.xex (or any .xex executable).')
+
+            with open(found_xex, 'rb') as f:
+                hdr = f.read(65536)
+            if hdr[:4] != b'XEX2':
+                raise ValueError(f'Packaged executable {os.path.basename(found_xex)} does not have a valid XEX2 header.')
+            xex_meta = parse_xex2_bytes(hdr) or {}
+            xex_size = os.path.getsize(found_xex)
+
+            xex_parent = os.path.dirname(found_xex)
+            shutil.copytree(xex_parent, stage_dir, dirs_exist_ok=True)
+            if os.path.basename(found_xex).lower() != '360central.xex':
+                shutil.copy2(found_xex, os.path.join(stage_dir, '360Central.xex'))
+            if consoles_json_path and os.path.isfile(consoles_json_path) and not os.path.isfile(os.path.join(stage_dir, 'consoles.json')):
+                shutil.copy2(consoles_json_path, os.path.join(stage_dir, 'consoles.json'))
+            steps.append(f'Validated packaged XEX2 ({xex_size} bytes) from {os.path.basename(src_path)}')
+
+        # Count files to deploy
+        files_count = 0
+        for _, _, fns in os.walk(stage_dir):
+            files_count += len(fns)
+
+        dash_rel = target.config.get('dashboard_path', 'Apps/360Central').strip('/') or 'Apps/360Central'
+        target.copy_directory(stage_dir, dash_rel)
+        steps.append(f'Deployed {files_count} file(s) to {dash_rel}/ (existing games, ROMs, and Aurora untouched)')
+
+        launch_backup = ''
+        if set_default_boot:
+            if isinstance(target, LocalTarget):
+                dash_win_rel = dash_rel.replace('/', '\\')
+                launch_ini_path = os.path.join(target.root_path, 'launch.ini')
+                launch_backup = _update_launch_ini_default_path(
+                    launch_ini_path,
+                    f'Usb:\\{dash_win_rel}\\360Central.xex',
+                    backup_if_missing=backup_launch_ini,
+                )
+                target.config['default_dashboard'] = '360central'
+                target.config['dashboard_path'] = dash_rel
+                target.save_txbm()
+                if launch_backup:
+                    steps.append(f'Backed up previous launch.ini -> {os.path.basename(launch_backup)}')
+                steps.append(f'Updated launch.ini Default = Usb:\\{dash_win_rel}\\360Central.xex and saved .txbm v5')
+            else:
+                steps.append('Skipped launch.ini update on FTP target (update DashLaunch default path on console or USB)')
+
+        return {
+            'success': True,
+            'deployed_to': dash_rel,
+            'title_id': xex_meta.get('title_id') or '360C0001',
+            'xex_size': xex_size,
+            'files_count': files_count,
+            'set_default_boot': bool(set_default_boot and isinstance(target, LocalTarget)),
+            'launch_ini_backup': os.path.basename(launch_backup) if launch_backup else '',
+            'steps': steps,
+        }
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)

@@ -61,6 +61,11 @@ class Central360 {
         this.importJobId = null;
         this.importPoll = null;
 
+        // 360Central Xbox 360 Dashboard (XDK Build & Deploy) state
+        this.dashToolchain = null;
+        this.dashBuildJobId = null;
+        this.dashBuildPoll = null;
+
         this.init();
     }
 
@@ -351,6 +356,11 @@ class Central360 {
         document.getElementById('ogDeployCompatBtn').addEventListener('click', () => this.installOgCompat());
         document.getElementById('drvCleanSuBtn').addEventListener('click', () => this.cleanSystemUpdates());
 
+        // 360Central Xbox 360 Dashboard (XDK Build & Deploy) events
+        document.getElementById('dashCheckToolchainBtn')?.addEventListener('click', () => this.loadDashboardToolchain());
+        document.getElementById('dashBuildXexBtn')?.addEventListener('click', () => this.startDashboardBuild());
+        document.getElementById('dashDeployDashBtn')?.addEventListener('click', () => this.deployDashboardToDrive());
+
         // History modal
         document.getElementById('historyFilterInput').addEventListener('input', () => this.renderDownloadHistory());
         document.getElementById('historyStatusFilter').addEventListener('change', () => this.renderDownloadHistory());
@@ -441,7 +451,10 @@ class Central360 {
         } else {
             this.stopAssetPoll();
         }
-        if (viewName === 'builder') this.loadDetectedDrives();
+        if (viewName === 'builder') {
+            this.loadDetectedDrives();
+            this.loadDashboardToolchain();
+        }
     }
 
     closeProfileMenu() {
@@ -2548,6 +2561,177 @@ class Central360 {
             out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
         } finally {
             btn.disabled = false;
+        }
+    }
+
+    // ============ 360CENTRAL XBOX 360 DASHBOARD (XDK BUILD & DEPLOY) ============
+
+    async loadDashboardToolchain() {
+        const badge = document.getElementById('dashToolchainBadge');
+        const box = document.getElementById('dashToolchainBox');
+        const buildBtn = document.getElementById('dashBuildXexBtn');
+        if (!badge || !box) return;
+
+        badge.textContent = 'Checking...';
+        badge.className = 'dash-toolchain-badge';
+        try {
+            const res = await fetch('/api/dashboard/toolchain');
+            const tc = await res.json();
+            if (!res.ok) throw new Error(tc.error || 'Toolchain check failed');
+            this.dashToolchain = tc;
+
+            if (tc.can_build_locally) {
+                badge.textContent = 'XDK Ready';
+                badge.className = 'dash-toolchain-badge ready';
+                if (buildBtn) buildBtn.disabled = false;
+            } else {
+                badge.textContent = tc.platform === 'Windows' ? 'XDK Not Found' : `${tc.platform} (Deploy Only)`;
+                badge.className = 'dash-toolchain-badge missing';
+                if (buildBtn) buildBtn.disabled = true;
+            }
+
+            const chips = [
+                `<span class="badge badge-guest">OS: ${this.escapeHtml(tc.platform || 'Unknown')}</span>`,
+                tc.xedk_dir
+                    ? `<span class="status-pill status-completed">XEDK Detected</span>`
+                    : `<span class="status-pill status-cancelled">XEDK Missing</span>`,
+                tc.msbuild_path
+                    ? `<span class="status-pill status-completed">MSBuild v4.0</span>`
+                    : `<span class="status-pill status-cancelled">MSBuild v4.0 Missing</span>`,
+                tc.local_package_path
+                    ? `<span class="status-pill status-completed">Local Package Ready (${this.formatSize(tc.local_package_size || 0)})</span>`
+                    : `<span class="badge badge-guest">No Local Build Yet</span>`,
+            ];
+
+            box.innerHTML = `
+                <div class="list-row-top" style="margin-bottom: 6px; flex-wrap: wrap;">
+                    ${chips.join('')}
+                </div>
+                <p class="subtitle">${this.escapeHtml(tc.note || '')}</p>
+                ${tc.local_package_path ? `<div class="comp-path" style="margin-top: 4px;" title="${this.escapeHtml(tc.local_package_path)}">Package: ${this.escapeHtml(tc.local_package_path)}</div>` : ''}
+            `;
+        } catch (err) {
+            badge.textContent = 'Check Failed';
+            badge.className = 'dash-toolchain-badge missing';
+            box.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    async startDashboardBuild() {
+        const buildBtn = document.getElementById('dashBuildXexBtn');
+        const logBox = document.getElementById('dashBuildLogBox');
+        const out = document.getElementById('dashDeployOutput');
+        const configuration = document.getElementById('dashBuildConfig')?.value || 'Release';
+
+        if (buildBtn) buildBtn.disabled = true;
+        if (out) out.innerHTML = '';
+        if (logBox) {
+            logBox.style.display = 'block';
+            logBox.textContent = `Starting XDK MSBuild (${configuration})...\n`;
+        }
+
+        try {
+            const res = await fetch('/api/dashboard/build', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ configuration })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Failed to start XDK build');
+
+            this.dashBuildJobId = data.job_id;
+            this.pollDashboardBuild();
+        } catch (err) {
+            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+            if (buildBtn && this.dashToolchain?.can_build_locally) buildBtn.disabled = false;
+        }
+    }
+
+    pollDashboardBuild() {
+        if (this.dashBuildPoll) {
+            clearInterval(this.dashBuildPoll);
+            this.dashBuildPoll = null;
+        }
+        const jobId = this.dashBuildJobId;
+        if (!jobId) return;
+
+        const tick = async () => {
+            try {
+                const res = await fetch(`/api/dashboard/build/${encodeURIComponent(jobId)}`);
+                if (!res.ok) return;
+                const job = await res.json();
+                const logBox = document.getElementById('dashBuildLogBox');
+                const out = document.getElementById('dashDeployOutput');
+                const buildBtn = document.getElementById('dashBuildXexBtn');
+
+                if (logBox) {
+                    logBox.style.display = 'block';
+                    logBox.textContent = (job.logs || []).join('\n');
+                    logBox.scrollTop = logBox.scrollHeight;
+                }
+
+                if (job.status !== 'running') {
+                    clearInterval(this.dashBuildPoll);
+                    this.dashBuildPoll = null;
+                    if (buildBtn) buildBtn.disabled = !this.dashToolchain?.can_build_locally;
+
+                    if (job.status === 'completed') {
+                        if (out) {
+                            out.innerHTML = `<div class="success-box"><strong>Build complete!</strong> Ready to deploy: <code>${this.escapeHtml(job.package_path || 'dist/360Central-Xbox360.zip')}</code></div>`;
+                        }
+                        await this.loadDashboardToolchain();
+                    } else {
+                        if (out) {
+                            out.innerHTML = `<div class="error-inline">${this.escapeHtml(job.error || 'XDK build failed.')}</div>`;
+                        }
+                    }
+                }
+            } catch (err) {
+                console.error('Dashboard build poll error:', err);
+            }
+        };
+
+        tick();
+        this.dashBuildPoll = setInterval(tick, 1000);
+    }
+
+    async deployDashboardToDrive() {
+        const out = document.getElementById('dashDeployOutput');
+        const btn = document.getElementById('dashDeployDashBtn');
+        const customPkg = document.getElementById('dashCustomPkgInput')?.value.trim() || '';
+        const driveRoot = document.getElementById('drvPath')?.value.trim() || '';
+        const setDefaultBoot = Boolean(document.getElementById('dashSetDefaultBoot')?.checked);
+
+        if (btn) btn.disabled = true;
+        if (out) out.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Validating XEX2 and deploying 360Central Dashboard...</div>';
+
+        try {
+            const res = await fetch('/api/dashboard/deploy', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    package_path: customPkg,
+                    drive_root: driveRoot,
+                    set_default_boot: setDefaultBoot,
+                    backup_launch_ini: true,
+                })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Dashboard deploy failed');
+
+            if (out) {
+                out.innerHTML = `
+                    <div class="success-box">
+                        <strong>360Central Dashboard deployed to ${this.escapeHtml(data.deployed_to || 'Apps/360Central')}</strong>
+                        (Title ID: <code>${this.escapeHtml(data.title_id || '360C0001')}</code>, ${this.formatSize(data.xex_size || 0)})
+                        <ul>${(data.steps || []).map(s => `<li>${this.escapeHtml(s)}</li>`).join('')}</ul>
+                    </div>
+                `;
+            }
+        } catch (err) {
+            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        } finally {
+            if (btn) btn.disabled = false;
         }
     }
 
