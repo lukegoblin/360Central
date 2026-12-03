@@ -1,31 +1,35 @@
 """
-360Central Windows Desktop Launcher (`windows/launcher.py`)
+360Central Windows Native Desktop App Launcher (`windows/launcher.py`)
 Entry point for the standalone Windows executable (`360Central.exe`).
+- Hosts a native dark-themed Windows 10/11 desktop window with embedded Microsoft Edge WebView2
+  (the Windows counterpart to macOS Cocoa + WKWebView) and the 360Central icon in the title bar,
+  Alt+Tab switcher, Windows Taskbar, and System Tray
 - Starts the embedded Flask backend on a free loopback port (with Werkzeug graceful shutdown)
 - Redirects stdout/stderr safely to a rotating log file for windowed (--noconsole) builds
-- Prevents duplicate instances (re-focuses/opens the active instance if already running)
-- Launches a clean Chromium/Edge desktop app window (with automatic default-browser fallback)
-- Hosts a native Win32 system tray icon with quick actions, Administrator elevation, and clean quit
+- Prevents duplicate instances (restores & focuses the existing native window if already running)
+- Supports --portable / portable.txt mode, one-click Administrator elevation for FAT32 formatting,
+  and --browser / --no-browser modes (with automatic browser fallback if WebView2 is absent)
 """
 
 import argparse
 import ctypes
 from ctypes import wintypes
+import html as html_lib
 import json
 import logging
 import os
-import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 
 APP_NAME = '360Central'
 APP_VERSION = '4.0.0'
+APP_USER_MODEL_ID = '360Central.Desktop.App'
 
 IS_FROZEN = bool(getattr(sys, 'frozen', False))
 if IS_FROZEN:
@@ -36,6 +40,158 @@ else:
     RESOURCE_DIR = EXE_DIR
     if EXE_DIR not in sys.path:
         sys.path.insert(0, EXE_DIR)
+
+
+# ============ Splash & Error HTML (matches macos/360CentralApp.m) ============
+
+SPLASH_HTML = """<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body {
+    margin: 0; height: 100vh; overflow: hidden;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: #0d1117; color: #e6edf3;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    user-select: none;
+  }
+  .logo { width: 54px; height: 54px; margin-bottom: 18px; }
+  .spin {
+    width: 28px; height: 28px;
+    border: 3px solid #30363d; border-top-color: #3fb950;
+    border-radius: 50%; animation: spin 0.7s linear infinite;
+    margin-bottom: 14px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  strong { font-size: 16px; font-weight: 600; letter-spacing: 0.2px; }
+  p { color: #8b949e; font-size: 13px; margin: 6px 0 0; }
+</style>
+</head>
+<body>
+  <svg class="logo" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+    <rect x="4" y="4" width="56" height="56" rx="13" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+    <circle cx="32" cy="32" r="16.5" fill="none" stroke="#3fb950" stroke-width="3.6"/>
+    <path d="M21 21 L43 43 M43 21 L21 43" fill="none" stroke="#e6edf3" stroke-width="3.4" stroke-linecap="round"/>
+  </svg>
+  <div class="spin"></div>
+  <strong>Starting 360Central...</strong>
+  <p>Initializing local library &amp; tools</p>
+</body>
+</html>"""
+
+
+def _build_error_html(title, detail, log_path):
+    log_text = '(no backend log output)'
+    try:
+        if log_path and os.path.isfile(log_path):
+            with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+                raw = f.read()
+            if raw:
+                log_text = raw[-4000:]
+    except OSError:
+        pass
+    return (
+        '<!doctype html><html><head><meta charset="utf-8"><style>'
+        'body{margin:0;padding:36px;background:#0d1117;color:#e6edf3;font-family:"Segoe UI",system-ui,sans-serif;}'
+        '.card{max-width:760px;margin:40px auto;background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;}'
+        'h2{margin:0 0 8px;color:#f85149;}p{color:#8b949e;font-size:14px;line-height:1.5;}'
+        'pre{background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:12px;overflow:auto;max-height:320px;font-size:12px;color:#c9d1d9;white-space:pre-wrap;}'
+        '</style></head><body><div class="card">'
+        f'<h2>{html_lib.escape(str(title))}</h2>'
+        f'<p>{html_lib.escape(str(detail))}</p>'
+        f'<pre>{html_lib.escape(log_text)}</pre>'
+        f'<p>Log file: <code>{html_lib.escape(str(log_path or ""))}</code></p>'
+        '</div></body></html>'
+    )
+
+
+# ============ Windows OS Helpers ============
+
+def _set_app_user_model_id():
+    """Assign an explicit AppUserModelID so Windows Taskbar groups & pins 360Central with its own icon."""
+    if sys.platform != 'win32':
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:
+        pass
+
+
+def _find_icon_path():
+    for candidate in (
+        os.path.join(RESOURCE_DIR, 'windows', 'AppIcon.ico'),
+        os.path.join(RESOURCE_DIR, 'AppIcon.ico'),
+        os.path.join(EXE_DIR, 'windows', 'AppIcon.ico'),
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _apply_dark_window_chrome(hwnd, icon_path=None):
+    """Force Windows 10/11 dark title bar (#0d1117) and crisp small/large 360Central icons on an HWND."""
+    if sys.platform != 'win32' or not hwnd:
+        return
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+        def _set_dwm_int(attr, value):
+            v = ctypes.c_int(value)
+            dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), attr, ctypes.byref(v), ctypes.sizeof(v))
+
+        # Immersive dark mode (20 on Win10 20H1+/Win11, 19 on older Win10)
+        _set_dwm_int(20, 1)
+        _set_dwm_int(19, 1)
+        # Win11 exact title bar color matching #0d1117 (COLORREF = 0x00BBGGRR)
+        _set_dwm_int(35, 0x0017110D)  # DWMWA_CAPTION_COLOR = #0d1117
+        _set_dwm_int(36, 0x00F3EDE6)  # DWMWA_TEXT_COLOR    = #e6edf3
+        _set_dwm_int(34, 0x003D3630)  # DWMWA_BORDER_COLOR  = #30363d
+    except Exception:
+        pass
+
+    if icon_path and os.path.isfile(icon_path):
+        try:
+            user32 = ctypes.windll.user32
+            user32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                ctypes.c_int, ctypes.c_int, wintypes.UINT,
+            ]
+            user32.LoadImageW.restype = wintypes.HANDLE
+            user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+            user32.SendMessageW.restype = ctypes.c_ssize_t
+
+            WM_SETICON = 0x0080
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x0010
+            h_small = user32.LoadImageW(None, icon_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+            h_big = user32.LoadImageW(None, icon_path, IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+            if h_small:
+                user32.SendMessageW(wintypes.HWND(hwnd), WM_SETICON, 0, h_small)
+            if h_big:
+                user32.SendMessageW(wintypes.HWND(hwnd), WM_SETICON, 1, h_big)
+        except Exception:
+            pass
+
+
+def _bring_hwnd_to_front(hwnd):
+    if sys.platform != 'win32' or not hwnd:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        SW_RESTORE = 9
+        SW_SHOW = 5
+        if user32.IsIconic(wintypes.HWND(hwnd)):
+            user32.ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
+        else:
+            user32.ShowWindow(wintypes.HWND(hwnd), SW_SHOW)
+        user32.SetForegroundWindow(wintypes.HWND(hwnd))
+    except Exception:
+        pass
 
 
 def _is_windows_admin():
@@ -170,7 +326,6 @@ def _setup_logging(data_dir):
     os.makedirs(logs_dir, exist_ok=True)
     log_path = os.path.join(logs_dir, 'backend.log')
 
-    # Rotate log if > 5 MB
     try:
         if os.path.isfile(log_path) and os.path.getsize(log_path) > 5 * 1024 * 1024:
             prev_path = os.path.join(logs_dir, 'backend.log.1')
@@ -241,66 +396,6 @@ def _pick_free_port(preferred_port=0):
         sock.close()
 
 
-def _find_chromium_app_browser():
-    """Return path to Edge, Chrome, or Brave for clean desktop --app window mode."""
-    pf = os.environ.get('ProgramFiles', r'C:\Program Files')
-    pf86 = os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')
-    local_app = os.environ.get('LOCALAPPDATA', '')
-
-    candidates = [
-        os.path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-        os.path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-        os.path.join(local_app, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-        os.path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        os.path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        os.path.join(local_app, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-        os.path.join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
-        os.path.join(local_app, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
-    ]
-    for path in candidates:
-        if path and os.path.isfile(path):
-            return path
-    for name in ('msedge', 'chrome', 'brave'):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
-
-
-def _launch_app_window(url, data_dir):
-    """Open 360Central in a dedicated Edge/Chrome app window; return Popen or None if fallback browser was used."""
-    browser = _find_chromium_app_browser()
-    if not browser:
-        webbrowser.open(url)
-        return None
-
-    profile_dir = os.path.join(data_dir, 'webview')
-    os.makedirs(profile_dir, exist_ok=True)
-    first_run = os.path.join(profile_dir, 'First Run')
-    if not os.path.exists(first_run):
-        try:
-            with open(first_run, 'wb'):
-                pass
-        except OSError:
-            pass
-
-    cmd = [
-        browser,
-        f'--user-data-dir={profile_dir}',
-        f'--app={url}',
-        '--window-size=1320,860',
-        '--no-first-run',
-        '--no-default-browser-check',
-        '--disable-sync',
-        '--disable-features=msEdgeSidebarV2',
-    ]
-    try:
-        return subprocess.Popen(cmd, close_fds=True)
-    except Exception:
-        webbrowser.open(url)
-        return None
-
-
 def _open_path_in_explorer(path):
     try:
         os.makedirs(path, exist_ok=True)
@@ -323,7 +418,7 @@ def _open_file_default(path):
 # ============ Native Win32 System Tray Host (Zero External Dependencies) ============
 
 class Win32TrayHost:
-    """Minimal Win32 message-window + Shell_NotifyIconW tray host with right-click context menu."""
+    """Native Win32 message-window + Shell_NotifyIconW tray host with context menu & single-instance restore."""
 
     WM_NULL = 0x0000
     WM_DESTROY = 0x0002
@@ -337,6 +432,7 @@ class Win32TrayHost:
     WM_CONTEXTMENU = 0x007B
     WM_APP = 0x8000
     WM_TRAYICON = WM_APP + 1
+    WM_RESTORE_WINDOW = WM_APP + 2
 
     NIM_ADD = 0x00000000
     NIM_MODIFY = 0x00000001
@@ -350,7 +446,6 @@ class Win32TrayHost:
 
     IMAGE_ICON = 1
     LR_LOADFROMFILE = 0x00000010
-    LR_DEFAULTSIZE = 0x00000040
 
     MF_STRING = 0x00000000
     MF_SEPARATOR = 0x00000800
@@ -368,7 +463,7 @@ class Win32TrayHost:
     ID_QUIT = 1007
 
     def __init__(self, port, on_open_app, on_open_browser, on_open_downloads,
-                 on_open_data, on_view_log, on_restart_admin, on_quit):
+                 on_open_data, on_view_log, on_restart_admin, on_quit, on_ready=None):
         self.port = port
         self.on_open_app = on_open_app
         self.on_open_browser = on_open_browser
@@ -377,6 +472,7 @@ class Win32TrayHost:
         self.on_view_log = on_view_log
         self.on_restart_admin = on_restart_admin
         self.on_quit = on_quit
+        self.on_ready = on_ready
 
         self.hwnd = None
         self.hicon = None
@@ -437,19 +533,13 @@ class Win32TrayHost:
         return LRESULT, WPARAM, LPARAM, WNDCLASSEXW, NOTIFYICONDATAW, WNDPROC
 
     def _load_icon(self, user32, shell32):
-        # 1. Try bundled AppIcon.ico inside resources or windows/
-        for candidate in (
-            os.path.join(RESOURCE_DIR, 'windows', 'AppIcon.ico'),
-            os.path.join(RESOURCE_DIR, 'AppIcon.ico'),
-            os.path.join(EXE_DIR, 'windows', 'AppIcon.ico'),
-        ):
-            if os.path.isfile(candidate):
-                h = user32.LoadImageW(None, candidate, self.IMAGE_ICON, 32, 32, self.LR_LOADFROMFILE)
-                if h:
-                    self._own_icon = True
-                    return h
+        icon_path = _find_icon_path()
+        if icon_path:
+            h = user32.LoadImageW(None, icon_path, self.IMAGE_ICON, 32, 32, self.LR_LOADFROMFILE)
+            if h:
+                self._own_icon = True
+                return h
 
-        # 2. Extract embedded icon from the frozen .exe
         if IS_FROZEN:
             small_icon = wintypes.HICON()
             large_icon = wintypes.HICON()
@@ -462,7 +552,6 @@ class Win32TrayHost:
                     self._own_icon = True
                     return chosen
 
-        # 3. Standard application icon fallback
         IDI_APPLICATION = ctypes.c_void_p(32512)
         return user32.LoadIconW(None, IDI_APPLICATION)
 
@@ -555,7 +644,6 @@ class Win32TrayHost:
         kernel32 = ctypes.windll.kernel32
         shell32 = ctypes.windll.shell32
 
-        # Configure pointer-safe Win32 signatures for x64
         kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
         kernel32.GetModuleHandleW.restype = wintypes.HMODULE
         user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
@@ -627,6 +715,9 @@ class Win32TrayHost:
                 if event in (self.WM_RBUTTONUP, self.WM_CONTEXTMENU):
                     self._show_context_menu(user32)
                     return 0
+            elif msg == self.WM_RESTORE_WINDOW:
+                threading.Thread(target=self.on_open_app, daemon=True).start()
+                return 0
             elif msg == self.WM_COMMAND:
                 cmd_id = wparam & 0xFFFF
                 if cmd_id == self.ID_OPEN_APP:
@@ -642,7 +733,7 @@ class Win32TrayHost:
                 elif cmd_id == self.ID_RESTART_ADMIN:
                     threading.Thread(target=self.on_restart_admin, daemon=True).start()
                 elif cmd_id == self.ID_QUIT:
-                    user32.DestroyWindow(hwnd)
+                    threading.Thread(target=self.on_quit, daemon=True).start()
                 return 0
             elif self._taskbar_created_msg and msg == self._taskbar_created_msg:
                 self._add_tray_icon(shell32)
@@ -679,6 +770,11 @@ class Win32TrayHost:
 
         self.hicon = self._load_icon(user32, shell32)
         self._add_tray_icon(shell32)
+        if self.on_ready:
+            try:
+                self.on_ready(int(self.hwnd))
+            except Exception:
+                pass
 
         msg = wintypes.MSG()
         try:
@@ -691,13 +787,14 @@ class Win32TrayHost:
             if self._own_icon and self.hicon:
                 user32.DestroyIcon(self.hicon)
                 self.hicon = None
-            self.on_quit()
 
+
+# ============ Single-Instance Helpers ============
 
 def _parse_args(argv):
-    parser = argparse.ArgumentParser(prog='360Central', description='360Central Windows Desktop Launcher')
+    parser = argparse.ArgumentParser(prog='360Central', description='360Central Windows Desktop App')
     parser.add_argument('--port', type=int, default=0, help='Local loopback port (default: auto 5000..5050)')
-    parser.add_argument('--browser', action='store_true', help='Open UI in default web browser instead of app window')
+    parser.add_argument('--browser', action='store_true', help='Open UI in default web browser instead of native window')
     parser.add_argument('--no-browser', action='store_true', help='Start server in tray without opening UI automatically')
     parser.add_argument('--portable', action='store_true', help='Store config, cache, logs & downloads next to 360Central.exe')
     parser.add_argument('--data-dir', default='', help='Override app data directory (C360_DATA_DIR)')
@@ -715,16 +812,21 @@ def _check_existing_instance(instance_file):
             info = json.load(f)
         port = int(info.get('port', 0))
         if port > 0 and _probe_health(port, timeout=0.8):
-            return port
+            return info
     except Exception:
         pass
     return None
 
 
-def _write_instance_file(instance_file, port):
+def _write_instance_file(instance_file, port, tray_hwnd=0):
     try:
         with open(instance_file, 'w', encoding='utf-8') as f:
-            json.dump({'pid': os.getpid(), 'port': port, 'url': f'http://127.0.0.1:{port}/'}, f)
+            json.dump({
+                'pid': os.getpid(),
+                'port': port,
+                'tray_hwnd': int(tray_hwnd or 0),
+                'url': f'http://127.0.0.1:{port}/',
+            }, f)
     except OSError:
         pass
 
@@ -740,7 +842,20 @@ def _remove_instance_file(instance_file):
         pass
 
 
+def _has_native_webview2():
+    """Return True if pywebview is installed and WebView2 / EdgeChromium is available."""
+    if sys.platform != 'win32':
+        return False
+    try:
+        import webview  # noqa: F401
+        from webview.platforms import winforms as _wf
+        return bool(getattr(_wf, 'is_chromium', False))
+    except Exception:
+        return False
+
+
 def main(argv=None):
+    _set_app_user_model_id()
     args = _parse_args(sys.argv[1:] if argv is None else argv)
 
     # If restarted as Administrator, wait briefly for previous instance to release its port
@@ -752,146 +867,133 @@ def main(argv=None):
     data_dir, dl_dir, portable = _configure_paths(args)
     instance_file = os.path.join(data_dir, 'instance.json')
 
-    # Single-instance handoff: reuse active server if already running
-    existing_port = _check_existing_instance(instance_file)
-    if existing_port:
+    # Single-instance handoff: restore existing native window (or open its URL) if already running
+    existing = _check_existing_instance(instance_file)
+    if existing:
+        existing_port = int(existing.get('port', 0))
         existing_url = f'http://127.0.0.1:{existing_port}/'
+        tray_hwnd = int(existing.get('tray_hwnd', 0))
         if not args.no_browser:
-            if args.browser:
+            if args.browser or not tray_hwnd:
                 webbrowser.open(existing_url)
             else:
-                _launch_app_window(existing_url, data_dir)
+                try:
+                    ctypes.windll.user32.PostMessageW(
+                        wintypes.HWND(tray_hwnd), Win32TrayHost.WM_RESTORE_WINDOW, 0, 0
+                    )
+                except Exception:
+                    webbrowser.open(existing_url)
         return 0
 
     log_path, log_handle = _setup_logging(data_dir)
     logger = logging.getLogger('c360_launcher')
-
-    try:
-        import app as c360_app
-        from werkzeug.serving import make_server
-    except Exception as exc:
-        logger.exception('Failed to import 360Central backend')
-        _show_error_box(
-            f'{APP_NAME} Failed to Start',
-            f'Could not load the 360Central backend:\n\n{exc}\n\nLog: {log_path}',
-        )
-        return 1
+    icon_path = _find_icon_path()
 
     port = _pick_free_port(args.port)
     app_url = f'http://127.0.0.1:{port}/'
+    use_native_window = (not args.browser) and (not args.no_browser) and _has_native_webview2()
+
     logger.info(
-        'Starting 360Central v%s on %s (portable=%s, admin=%s, data_dir=%s)',
-        APP_VERSION, app_url, portable, _is_windows_admin(), data_dir,
+        'Starting 360Central v%s on %s (native_webview2=%s, portable=%s, admin=%s, data_dir=%s)',
+        APP_VERSION, app_url, use_native_window, portable, _is_windows_admin(), data_dir,
     )
 
-    try:
-        server = make_server('127.0.0.1', port, c360_app.app, threaded=True)
-    except Exception as exc:
-        logger.exception('Failed to bind local server on port %s', port)
-        _show_error_box(
-            f'{APP_NAME} Port Error',
-            f'Could not start local server on http://127.0.0.1:{port}:\n\n{exc}\n\nLog: {log_path}',
-        )
-        return 1
-
-    server_thread = threading.Thread(target=server.serve_forever, name='c360-http', daemon=True)
-    server_thread.start()
-
-    # Wait until /api/health responds
-    ready = False
-    for _ in range(150):
-        if _probe_health(port, timeout=0.5):
-            ready = True
-            break
-        time.sleep(0.1)
-
-    if not ready:
-        logger.error('Backend health check timed out on port %s', port)
-        try:
-            server.shutdown()
-        except Exception:
-            pass
-        _show_error_box(
-            f'{APP_NAME} Startup Timeout',
-            f'The local 360Central server did not respond in time.\n\nSee log: {log_path}',
-        )
-        return 1
-
-    _write_instance_file(instance_file, port)
-
+    state = {
+        'app_mod': None,
+        'server': None,
+        'tray': None,
+        'window': None,
+        'force_quit': False,
+        'tray_hwnd': 0,
+        'backend_error': '',
+    }
+    backend_ready_ev = threading.Event()
     shutdown_once = threading.Event()
-    tray_ref = {'host': None}
-    app_window_lock = threading.Lock()
-    app_window_proc = {'proc': None}
-    restarting_admin = {'flag': False}
+
+    def start_backend_thread():
+        try:
+            import app as c360_app
+            from werkzeug.serving import make_server
+            state['app_mod'] = c360_app
+            srv = make_server('127.0.0.1', port, c360_app.app, threaded=True)
+            state['server'] = srv
+            threading.Thread(target=srv.serve_forever, name='c360-http', daemon=True).start()
+
+            for _ in range(150):
+                if _probe_health(port, timeout=0.5):
+                    _write_instance_file(instance_file, port, state['tray_hwnd'])
+                    backend_ready_ev.set()
+                    return
+                time.sleep(0.1)
+
+            state['backend_error'] = f'Local server on port {port} did not respond within 15 seconds.'
+        except Exception as exc:
+            logger.exception('Failed to start 360Central backend')
+            state['backend_error'] = str(exc)
+        backend_ready_ev.set()
 
     def do_shutdown():
         if shutdown_once.is_set():
             return
         shutdown_once.set()
         logger.info('Shutting down 360Central...')
-        try:
-            c360_app.cancel_all_background_work()
-        except Exception:
-            pass
+        app_mod = state['app_mod']
+        if app_mod is not None:
+            try:
+                app_mod.cancel_all_background_work()
+            except Exception:
+                pass
         _remove_instance_file(instance_file)
-        try:
-            server.shutdown()
-            server.server_close()
-        except Exception:
-            pass
+        srv = state['server']
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+        tray = state['tray']
+        if tray is not None:
+            tray.request_quit()
         try:
             log_handle.flush()
         except Exception:
             pass
 
-    def watch_app_window(proc, launched_at):
-        try:
-            proc.wait()
-        except Exception:
+    def focus_or_open_app():
+        win = state['window']
+        if win is not None:
+            try:
+                win.show()
+                win.restore()
+            except Exception:
+                pass
+            try:
+                native = getattr(win, 'native', None)
+                if native is not None:
+                    hwnd = int(native.Handle.ToInt64())
+                    _apply_dark_window_chrome(hwnd, icon_path)
+                    _bring_hwnd_to_front(hwnd)
+            except Exception:
+                pass
             return
-        if shutdown_once.is_set() or restarting_admin['flag']:
-            return
-        elapsed = time.monotonic() - launched_at
-        with app_window_lock:
-            is_primary = (app_window_proc['proc'] is proc)
-            if is_primary:
-                app_window_proc['proc'] = None
-        # Ignore fast exits (< 1.5s) caused by Chromium handing off to an already-open profile window
-        if not is_primary or elapsed < 1.5:
-            return
-        if c360_app.has_active_background_work():
-            host = tray_ref['host']
-            if host:
-                host.show_notification(
-                    APP_NAME,
-                    '360Central is still running in the system tray while transfers finish. Click the tray icon to reopen.',
-                )
-        else:
-            host = tray_ref['host']
-            if host:
-                host.request_quit()
-
-    def open_app_ui():
-        if args.browser:
-            webbrowser.open(app_url)
-            return
-        launched_at = time.monotonic()
-        proc = _launch_app_window(app_url, data_dir)
-        if proc is not None:
-            with app_window_lock:
-                existing = app_window_proc['proc']
-                if existing is None or existing.poll() is not None:
-                    app_window_proc['proc'] = proc
-            threading.Thread(target=watch_app_window, args=(proc, launched_at), daemon=True).start()
+        webbrowser.open(app_url)
 
     def open_default_browser():
         webbrowser.open(app_url)
 
+    def quit_from_tray():
+        state['force_quit'] = True
+        win = state['window']
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        do_shutdown()
+
     def restart_as_admin():
         if _is_windows_admin():
             return
-        restarting_admin['flag'] = True
         fwd_args = []
         raw_argv = sys.argv[1:]
         i = 0
@@ -906,46 +1008,205 @@ def main(argv=None):
             fwd_args.append(tok)
             i += 1
         if not IS_FROZEN:
-            script_path = os.path.abspath(__file__)
-            fwd_args = [script_path] + fwd_args
+            fwd_args = [os.path.abspath(__file__)] + fwd_args
         fwd_args.extend(['--wait-pid', str(os.getpid())])
         param_str = subprocess.list2cmdline(fwd_args)
         rc = ctypes.windll.shell32.ShellExecuteW(
             None, 'runas', sys.executable, param_str, EXE_DIR, 1
         )
         if rc > 32:
-            host = tray_ref['host']
-            if host:
-                host.request_quit()
-        else:
-            restarting_admin['flag'] = False
+            quit_from_tray()
+
+    def on_tray_ready(tray_hwnd):
+        state['tray_hwnd'] = tray_hwnd
+        if backend_ready_ev.is_set() and not state['backend_error']:
+            _write_instance_file(instance_file, port, tray_hwnd)
+
+    # Start Flask backend immediately in background
+    threading.Thread(target=start_backend_thread, name='c360-boot', daemon=True).start()
+
+    # Create System Tray host
+    tray = Win32TrayHost(
+        port=port,
+        on_open_app=focus_or_open_app,
+        on_open_browser=open_default_browser,
+        on_open_downloads=lambda: _open_path_in_explorer(dl_dir),
+        on_open_data=lambda: _open_path_in_explorer(data_dir),
+        on_view_log=lambda: _open_file_default(log_path),
+        on_restart_admin=restart_as_admin,
+        on_quit=quit_from_tray,
+        on_ready=on_tray_ready,
+    )
+    state['tray'] = tray
+
+    # ============ Mode 1: Native Dark Windows Desktop Window (Edge WebView2) ============
+    if use_native_window:
+        import webview
+
+        # Force dark title bar from frame 0 (even when Windows is in Light Mode)
+        try:
+            from webview.platforms import winforms as _wf
+            _orig_update_theme = _wf.BrowserView.BrowserForm.update_title_bar_theme
+
+            def _always_dark_theme(form_self):
+                try:
+                    hwnd_val = int(form_self.Handle.ToInt64())
+                    _apply_dark_window_chrome(hwnd_val, icon_path)
+                except Exception:
+                    _orig_update_theme(form_self)
+
+            _wf.BrowserView.BrowserForm.is_dark_theme = lambda _self: True
+            _wf.BrowserView.BrowserForm.update_title_bar_theme = _always_dark_theme
+        except Exception:
+            pass
+
+        # Run Win32 tray icon on its own dedicated message-loop thread
+        threading.Thread(target=tray.run_message_loop, name='c360-tray', daemon=True).start()
+
+        webview.settings['OPEN_EXTERNAL_LINKS_IN_BROWSER'] = True
+        webview.settings['ALLOW_DOWNLOADS'] = True
+
+        title = f'{APP_NAME} (Administrator)' if _is_windows_admin() else APP_NAME
+        win = webview.create_window(
+            title=title,
+            html=SPLASH_HTML,
+            width=1320,
+            height=860,
+            min_size=(920, 620),
+            resizable=True,
+            background_color='#0d1117',
+            text_select=True,
+            zoomable=True,
+        )
+        state['window'] = win
+
+        def _on_window_closing():
+            if state['force_quit'] or shutdown_once.is_set():
+                return True
+            app_mod = state['app_mod']
+            if app_mod is not None and app_mod.has_active_background_work():
+                try:
+                    win.hide()
+                except Exception:
+                    pass
+                tray.show_notification(
+                    APP_NAME,
+                    '360Central is still running in the system tray while transfers finish. Click the tray icon to reopen.',
+                )
+                return False
+            return True
+
+        def _on_window_shown():
+            try:
+                native = getattr(win, 'native', None)
+                if native is not None:
+                    hwnd = int(native.Handle.ToInt64())
+                    _apply_dark_window_chrome(hwnd, icon_path)
+                    # Override pywebview's light-mode title bar update so 360Central always stays dark
+                    native.update_title_bar_theme = lambda: _apply_dark_window_chrome(hwnd, icon_path)
+            except Exception:
+                logger.debug('Could not customize native WinForms chrome', exc_info=True)
+
+        win.events.closing += _on_window_closing
+        win.events.shown += _on_window_shown
+
+        def _configure_webview2_and_navigate(window):
+            # Re-apply dark title bar & crisp icon as soon as native Form exists
+            for _ in range(50):
+                native = getattr(window, 'native', None)
+                if native is not None:
+                    try:
+                        hwnd = int(native.Handle.ToInt64())
+                        _apply_dark_window_chrome(hwnd, icon_path)
+                        native.update_title_bar_theme = lambda h=hwnd: _apply_dark_window_chrome(h, icon_path)
+                    except Exception:
+                        pass
+                    break
+                time.sleep(0.05)
+
+            # Configure WebView2 settings (enable Ctrl+R/F5/zoom/context menu & intercept external links)
+            def _wire_core_webview2():
+                for _ in range(80):
+                    try:
+                        native = getattr(window, 'native', None)
+                        browser = getattr(native, 'browser', None) if native else None
+                        wv = getattr(browser, 'webview', None) if browser else None
+                        core = getattr(wv, 'CoreWebView2', None) if wv else None
+                        if core is not None:
+                            def _apply_core():
+                                try:
+                                    s = core.Settings
+                                    s.AreBrowserAcceleratorKeysEnabled = True
+                                    s.AreDefaultContextMenusEnabled = True
+                                    s.IsStatusBarEnabled = False
+
+                                    def _on_nav_starting(_sender, nav_args):
+                                        try:
+                                            uri = str(nav_args.Uri or '')
+                                            parsed = urllib.parse.urlparse(uri)
+                                            if parsed.scheme in ('http', 'https') and parsed.hostname not in ('127.0.0.1', 'localhost'):
+                                                nav_args.Cancel = True
+                                                webbrowser.open(uri)
+                                        except Exception:
+                                            pass
+
+                                    core.NavigationStarting += _on_nav_starting
+                                except Exception:
+                                    pass
+
+                            from System import Action
+                            native.BeginInvoke(Action(_apply_core))
+                            return
+                    except Exception:
+                        pass
+                    time.sleep(0.1)
+
+            threading.Thread(target=_wire_core_webview2, daemon=True).start()
+
+            # Wait for Flask backend readiness, then load the app UI (or error page)
+            backend_ready_ev.wait(timeout=20.0)
+            if state['backend_error'] or not _probe_health(port, timeout=1.0):
+                err_msg = state['backend_error'] or 'Local Flask server did not respond in time.'
+                window.load_html(_build_error_html('360Central Failed to Start', err_msg, log_path))
+            else:
+                window.load_url(app_url)
+
+        webview_storage = os.path.join(data_dir, 'webview2')
+        os.makedirs(webview_storage, exist_ok=True)
+        try:
+            webview.start(
+                func=_configure_webview2_and_navigate,
+                args=(win,),
+                gui='edgechromium',
+                private_mode=False,
+                storage_path=webview_storage,
+                icon=icon_path,
+            )
+        finally:
+            do_shutdown()
+        return 0
+
+    # ============ Mode 2: Browser / Headless Tray Mode (--browser, --no-browser, or WebView2 fallback) ============
+    backend_ready_ev.wait(timeout=20.0)
+    if state['backend_error'] or not _probe_health(port, timeout=1.0):
+        err_msg = state['backend_error'] or 'The local 360Central server did not respond in time.'
+        do_shutdown()
+        _show_error_box(
+            f'{APP_NAME} Failed to Start',
+            f'{err_msg}\n\nLog: {log_path}',
+        )
+        return 1
 
     if not args.no_browser:
-        threading.Thread(target=open_app_ui, daemon=True).start()
+        webbrowser.open(app_url)
 
     if sys.platform == 'win32':
-        tray = Win32TrayHost(
-            port=port,
-            on_open_app=open_app_ui,
-            on_open_browser=open_default_browser,
-            on_open_downloads=lambda: _open_path_in_explorer(dl_dir),
-            on_open_data=lambda: _open_path_in_explorer(data_dir),
-            on_view_log=lambda: _open_file_default(log_path),
-            on_restart_admin=restart_as_admin,
-            on_quit=do_shutdown,
-        )
-        tray_ref['host'] = tray
         try:
             tray.run_message_loop()
         except KeyboardInterrupt:
+            pass
+        finally:
             do_shutdown()
-        except Exception as exc:
-            logger.exception('Tray host failed; falling back to headless wait')
-            try:
-                while not shutdown_once.is_set():
-                    time.sleep(0.5)
-            except KeyboardInterrupt:
-                do_shutdown()
     else:
         try:
             while not shutdown_once.is_set():

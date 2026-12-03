@@ -2814,6 +2814,20 @@ def api_delete_history_entry(entry_id):
 
 # ============ Paths, Target Config & Drive Mapping APIs ============
 
+@app.route('/favicon.ico')
+def favicon():
+    for candidate in (
+        os.path.join(RESOURCE_DIR, 'windows', 'AppIcon.ico'),
+        os.path.join(BASE_DIR, 'windows', 'AppIcon.ico'),
+    ):
+        if os.path.isfile(candidate):
+            return send_file(candidate, mimetype='image/x-icon')
+    svg_path = os.path.join(RESOURCE_DIR, 'static', 'favicon.svg')
+    if os.path.isfile(svg_path):
+        return send_file(svg_path, mimetype='image/svg+xml')
+    return '', 204
+
+
 @app.route('/api/health', methods=['GET'])
 def api_health():
     return jsonify({

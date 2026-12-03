@@ -11,9 +11,11 @@ APP_DIR="$DIST_DIR/360Central.app"
 DMG_STAGE="$DIST_DIR/dmg_stage"
 DMG_PATH="$DIST_DIR/360Central.dmg"
 
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || echo /usr/bin/python3)}"
+
 if [ ! -x "$VENV_DIR/bin/python" ]; then
-    echo "==> Creating build virtualenv at $VENV_DIR"
-    /usr/bin/python3 -m venv "$VENV_DIR"
+    echo "==> Creating build virtualenv at $VENV_DIR (using $PYTHON_BIN)"
+    "$PYTHON_BIN" -m venv "$VENV_DIR"
 fi
 
 if ! "$VENV_DIR/bin/python" -c "import flask, internetarchive, requests, PyInstaller" >/dev/null 2>&1; then
@@ -69,7 +71,17 @@ rm -rf "$DMG_STAGE" "$DMG_PATH"
 mkdir -p "$DMG_STAGE"
 cp -R "$APP_DIR" "$DMG_STAGE/360Central.app"
 ln -s /Applications "$DMG_STAGE/Applications"
-/usr/bin/hdiutil create -volname "360Central" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+for attempt in 1 2 3; do
+    if /usr/bin/hdiutil create -volname "360Central" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"; then
+        break
+    fi
+    if [ "$attempt" -eq 3 ]; then
+        echo "Failed to create DMG after 3 attempts" >&2
+        exit 1
+    fi
+    echo "==> hdiutil busy, retrying ($attempt/3)..."
+    sleep 3
+done
 rm -rf "$DMG_STAGE"
 /usr/bin/hdiutil verify "$DMG_PATH"
 

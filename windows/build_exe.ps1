@@ -130,20 +130,20 @@ $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 & $VenvPython -c "import sys
 try:
-    import flask, internetarchive, requests, certifi, PyInstaller
+    import flask, internetarchive, requests, certifi, webview, pythonnet, PyInstaller
 except Exception:
     sys.exit(1)"
 $hasDeps = ($LASTEXITCODE -eq 0)
 $ErrorActionPreference = $prevEap
 
 if (-not $hasDeps) {
-    Write-Host "==> Installing Python dependencies & PyInstaller" -ForegroundColor Cyan
+    Write-Host "==> Installing Python dependencies, pywebview & PyInstaller" -ForegroundColor Cyan
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & $VenvPip install -r (Join-Path $RootDir "requirements.txt") pyinstaller
+    & $VenvPip install -r (Join-Path $RootDir "requirements.txt") pywebview pyinstaller
     $pipInstallRc = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
-    if ($pipInstallRc -ne 0) { throw "Failed to install dependencies or PyInstaller." }
+    if ($pipInstallRc -ne 0) { throw "Failed to install dependencies, pywebview, or PyInstaller." }
 }
 
 Write-Host "==> Generating windows\AppIcon.ico" -ForegroundColor Cyan
@@ -159,10 +159,16 @@ $WorkPath = Join-Path $BuildDir "pyinstaller-win"
 if (Test-Path $WorkPath) { Remove-Item -Recurse -Force $WorkPath }
 if ($OneDir) {
     $OldDir = Join-Path $DistDir "360Central"
-    if (Test-Path $OldDir) { Remove-Item -Recurse -Force $OldDir }
+    if (Test-Path $OldDir) {
+        try { Remove-Item -Recurse -Force $OldDir }
+        catch { throw "Could not replace $OldDir (is 360Central.exe still running? Quit it from the system tray and retry)." }
+    }
 } else {
     $OldExe = Join-Path $DistDir "360Central.exe"
-    if (Test-Path $OldExe) { Remove-Item -Force $OldExe }
+    if (Test-Path $OldExe) {
+        try { Remove-Item -Force $OldExe }
+        catch { throw "Could not replace $OldExe (is 360Central.exe still running? Quit it from the system tray and retry)." }
+    }
 }
 
 $env:PYINSTALLER_CONFIG_DIR = if ($env:PYINSTALLER_CONFIG_DIR) { $env:PYINSTALLER_CONFIG_DIR } else { Join-Path $BuildDir "pyi_cache" }
@@ -185,7 +191,13 @@ $pyiArgs = @(
     "--hidden-import", "app",
     "--hidden-import", "xbox360_manager",
     "--hidden-import", "ai_assistant",
+    "--hidden-import", "clr",
+    "--hidden-import", "webview.platforms.winforms",
+    "--hidden-import", "webview.platforms.edgechromium",
     "--collect-all", "internetarchive",
+    "--collect-all", "webview",
+    "--collect-all", "pythonnet",
+    "--collect-all", "clr_loader",
     "--collect-data", "certifi",
     $LauncherPath
 )

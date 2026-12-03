@@ -49,7 +49,7 @@ Open **`http://127.0.0.1:5000`** in your browser.
 ```
 *(Or double-click `windows\build_exe.bat`.)*
 
-This automatically creates a local `.build-venv-win` virtual environment, installs dependencies + PyInstaller, generates `windows\AppIcon.ico`, and outputs a standalone **`dist\360Central.exe`**.
+This automatically creates a local `.build-venv-win` virtual environment, installs dependencies + `pywebview` (Microsoft Edge WebView2 host) + PyInstaller, generates `windows\AppIcon.ico`, and outputs a standalone **`dist\360Central.exe`**.
 
 * **Optional build flags:**
   * `.\windows\build_exe.ps1 -OneDir` — builds a faster-starting folder bundle (`dist\360Central\360Central.exe` + `_internal\`) instead of a single-file `.exe`.
@@ -57,7 +57,7 @@ This automatically creates a local `.build-venv-win` virtual environment, instal
   * `.\windows\build_exe.ps1 -Console` — keeps a console window attached for debugging.
   * `.\windows\build_exe.ps1 -Python "C:\Path\To\python.exe"` — selects a specific Python 3.10+ interpreter.
 * **Running `360Central.exe`:**
-  * Double-click `360Central.exe` to start the embedded local server, add a **system tray icon**, and open 360Central in a dedicated desktop app window (Microsoft Edge / Chrome `--app` mode, falling back to your default browser).
+  * Double-click `360Central.exe` to open a **native dark Windows desktop window** (embedded Microsoft Edge WebView2 with the 360Central title-bar/taskbar icon, `#0d1117` dark title bar, splash screen, and system tray icon — no browser tabs or URL bar). Falls back to your default browser automatically if WebView2 Runtime is unavailable or if `--browser` is passed.
   * App data and caches live in `%LOCALAPPDATA%\360Central`, default downloads in `%USERPROFILE%\Downloads\360Central`, and backend logs in `%LOCALAPPDATA%\360Central\logs\backend.log`.
   * **Portable mode:** Pass `--portable` or place an empty `portable.txt` file next to `360Central.exe` to store `data/`, `downloads/`, and logs alongside the executable.
   * **CLI options:** `--port <N>`, `--browser` (open in default browser instead of app window), `--no-browser` (start in tray only), `--portable`, `--data-dir <PATH>`, `--download-dir <PATH>`.

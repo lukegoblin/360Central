@@ -1,0 +1,102 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+*'
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. 0.0.1)'
+        required: true
+        default: '0.0.1'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Build 360Central.exe
+        shell: pwsh
+        run: .\windows\build_exe.ps1
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 360Central-windows
+          path: dist/360Central.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (.dmg)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Build 360Central.dmg
+        run: |
+          chmod +x macos/build_dmg.sh
+          ./macos/build_dmg.sh
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 360Central-macos
+          path: dist/360Central.dmg
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built applications
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify release assets
+        run: ls -lh release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          cat <<EOF > release_notes.md
+          Native desktop builds of **360Central ${RELEASE_TAG}** for Windows and macOS:
+
+          - **Windows (\`360Central.exe\`)**: Standalone native dark Windows desktop app (embedded Microsoft Edge WebView2, 360Central title-bar/taskbar/tray icon, native Explorer pickers, portable mode, and one-click Administrator restart for FAT32 Drive Builder).
+          - **macOS (\`360Central.dmg\`)**: Native Cocoa + \`WKWebView\` \`.app\` bundle (drag **360Central** to **Applications**; on first launch right-click → **Open** if Gatekeeper prompts).
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/360Central.exe release-assets/360Central.dmg --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              release-assets/360Central.exe \
+              release-assets/360Central.dmg \
+              --title "360Central $RELEASE_TAG" \
+              --notes-file release_notes.md
+          fi

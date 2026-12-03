@@ -6,7 +6,7 @@ This document explains how **360Central** is structured, how binary parsing, GOD
 
 ## 1. Architecture Overview
 
-360Central is a zero-build, local-first Python/Flask application with a vanilla ES6 single-page dashboard, plus optional standalone desktop builds for **Windows** (PyInstaller `.exe` + Win32 system tray + Edge/Chrome app window) and **macOS** (Cocoa + `WKWebView` `.app`/`.dmg`):
+360Central is a zero-build, local-first Python/Flask application with a vanilla ES6 single-page dashboard, plus optional standalone native desktop builds for **Windows** (PyInstaller `.exe` + dark Win10/11 Edge WebView2 window + Win32 system tray) and **macOS** (Cocoa + `WKWebView` `.app`/`.dmg`):
 
 ```text
 360Central/
@@ -21,7 +21,7 @@ This document explains how **360Central** is structured, how binary parsing, GOD
 │   ├── app.js              # Central360 SPA controller (state, event delegation, polling, background cover hydration)
 │   └── style.css           # Responsive, overflow-safe dark CSS design system
 ├── windows/
-│   ├── launcher.py         # Standalone Windows .exe entrypoint (embedded Werkzeug server, Win32 tray, Edge/Chrome app window, single-instance, portable mode)
+│   ├── launcher.py         # Standalone Windows .exe entrypoint (embedded Werkzeug server, native dark Edge WebView2 window, Win32 tray, single-instance restore, portable mode)
 │   ├── make_icon.py        # Pure-Python multi-resolution AppIcon.ico generator (16–256 px)
 │   ├── version_info.txt    # Windows PE Version Info metadata resource
 │   ├── build_exe.ps1       # End-to-end PyInstaller Windows .exe builder (-OneDir, -Zip, -Console, -Python)
@@ -99,7 +99,7 @@ Both target classes implement the same interface (`copy_file`, `copy_directory`,
 * **FAT32-Safe Download Staging (`_download_worker`):** Any download targeting a FAT32 drive (`_is_fat32_volume`), FTP, Auto-Sort, an archive, or an Xbox ISO stages in `cache/staging` on the host SSD first before converting/extracting and moving onto the target drive via `safe_move_file`. Oversized non-Xbox >4 GB archives extract onto FAT32; un-splittable >4 GB raw files save to `downloads/LargeFiles` on the host with a warning.
 * **Nested ROM Folder Isolation (`api_unified_library`):** Adds every top-level drive directory and all 40 Salvia console paths (including nested `fbneo/neocd`, `fbneo/megadrive`, and `mame2003/roms`) to `protected_dirs` so nested folders are never double-scanned.
 * **Native Pickers:** Uses Win32 `IFileOpenDialog` COM (in a dedicated STA thread, with PowerShell `System.Windows.Forms` fallback) on Windows (defaulting to This PC / `shell:MyComputerFolder` for drive pickers), AppleScript (`osascript`) on macOS (defaulting to `/Volumes` for drive pickers), and subprocess `tkinter` on Linux so GUI main-thread constraints never crash Flask worker threads and frozen `.exe`/`.app` builds never depend on Tkinter.
-* **Windows Desktop Packaging (`windows/`):** `windows/launcher.py` runs the Flask WSGI app inside Werkzeug's threaded `make_server` for clean shutdown, redirects `stdout`/`stderr` safely to a rotating log file when built with `--windowed`, enforces single-instance handoff via `instance.json` + `/api/health`, exposes a zero-dependency Win32 `Shell_NotifyIconW` system tray menu (including one-click UAC elevation via `ShellExecuteW(..., "runas", ...)`), and launches Edge/Chrome in isolated `--app` window mode (minimizing to tray if transfers are active when the window closes). All Windows helper CLI calls (`7z`, `bsdtar`, `iso2god`, `format`, `fat32format`) pass `CREATE_NO_WINDOW` and also check next to `360Central.exe` (`_find_bundled_or_path_cli`).
+* **Windows Desktop Packaging (`windows/`):** `windows/launcher.py` sets an explicit `AppUserModelID` (`360Central.Desktop.App`), opens a native dark-themed Windows 10/11 window (`DWMWA_USE_IMMERSIVE_DARK_MODE` + `#0d1117` caption + `AppIcon.ico` title-bar/taskbar icons) embedding **Microsoft Edge WebView2** via `pywebview` (matching macOS `WKWebView` with splash screen, error screen, persistent `webview2` storage, and external-link interception), runs Flask inside Werkzeug's threaded `make_server`, redirects `stdout`/`stderr` safely to a rotating log file when built with `--windowed`, restores/focuses the existing window on duplicate launches via `instance.json` + `WM_RESTORE_WINDOW`, and hosts a zero-dependency Win32 `Shell_NotifyIconW` system tray menu (minimizing to tray when closed during active transfers, with one-click UAC elevation via `ShellExecuteW(..., "runas", ...)`). All Windows helper CLI calls (`7z`, `bsdtar`, `iso2god`, `format`, `fat32format`) pass `CREATE_NO_WINDOW` and also check next to `360Central.exe` (`_find_bundled_or_path_cli`).
 
 ### REST API Summary
 
