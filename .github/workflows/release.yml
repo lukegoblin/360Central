@@ -93,7 +93,7 @@ jobs:
 
       - name: Restore cached xsdk toolchain & runtime
         id: xsdk-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/xsdk-gcc
@@ -124,6 +124,15 @@ jobs:
 
           cd "$HOME/xsdk"
           PATH="$HOME/xsdk-gcc/bin:$PATH" make -j"$(nproc)" build/libxsdk.a build/libxsdk_plugin.a build/host/libxsc.so TOOLCHAIN="$HOME/xsdk-gcc/bin/powerpc-xsdk-elf-"
+
+      - name: Save xsdk toolchain & runtime cache
+        if: steps.xsdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/xsdk-gcc
+            ~/xsdk
+          key: xsdk-ubuntu24-${{ env.XSDK_REF }}-v1
 
       - name: Package Salvia Direct-Boot Source Bridge Archive
         run: |

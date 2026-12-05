@@ -6,7 +6,7 @@
 #include <cstring>
 
 #ifdef __XSDK__
-#include "360Central_shaders.h"
+#include "c360central_shaders.h"
 #include "xsdk/log.h"
 #include "xsdk/present.h"
 #endif

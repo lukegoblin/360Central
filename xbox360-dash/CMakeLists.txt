@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(360Central LANGUAGES C CXX)
+project(c360central LANGUAGES C CXX)
 
 if(NOT XSDK)
     message(FATAL_ERROR
@@ -9,7 +9,8 @@ endif()
 
 set(C360_XEX_VERSION "0.0.4.0" CACHE STRING "Four-part XEX2 version (major.minor.build.qfe)")
 
-add_executable(360Central
+# Target name must start with a letter so xsdk_add_shaders generates a valid C/C++ #ifndef guard.
+add_executable(c360central
     src/main.cpp
     src/core/config.cpp
     src/core/library_db.cpp
@@ -37,18 +38,18 @@ add_executable(360Central
     src/ui/theme_engine.cpp
 )
 
-set_target_properties(360Central PROPERTIES
+set_target_properties(c360central PROPERTIES
     CXX_STANDARD 17
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS ON
 )
 
-target_include_directories(360Central PRIVATE
+target_include_directories(c360central PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
 )
 
-target_compile_options(360Central PRIVATE
+target_compile_options(c360central PRIVATE
     -O2
     -Wall
     -Wextra
@@ -56,15 +57,22 @@ target_compile_options(360Central PRIVATE
     -Wno-sign-compare
 )
 
-# Compile GLSL 4.50 shaders into ${CMAKE_CURRENT_BINARY_DIR}/360Central_shaders.h
-xsdk_add_shaders(360Central
+# Compile GLSL 4.50 shaders into ${CMAKE_CURRENT_BINARY_DIR}/c360central_shaders.h
+xsdk_add_shaders(c360central
     shaders/ui_quad.vert
     shaders/ui_tex.frag
 )
 
-# Pack ELF into retail-kernel XEX2 (360Central.xex)
-xsdk_add_xex(360Central
+# Pack ELF into retail-kernel XEX2 (c360central.xex) and copy to 360Central.xex
+xsdk_add_xex(c360central
     TITLE_ID 0x360C0001
     NAME "360Central"
     VERSION "${C360_XEX_VERSION}"
+)
+
+add_custom_command(TARGET c360central POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "$<TARGET_FILE_DIR:c360central>/c360central.xex"
+        "$<TARGET_FILE_DIR:c360central>/360Central.xex"
+    VERBATIM
 )

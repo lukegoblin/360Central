@@ -83,7 +83,7 @@ jobs:
 
       - name: Restore cached xsdk toolchain & runtime
         id: xsdk-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/xsdk-gcc
@@ -115,15 +115,32 @@ jobs:
           cd "$HOME/xsdk"
           PATH="$HOME/xsdk-gcc/bin:$PATH" make -j"$(nproc)" build/libxsdk.a build/libxsdk_plugin.a build/host/libxsc.so TOOLCHAIN="$HOME/xsdk-gcc/bin/powerpc-xsdk-elf-"
 
+      - name: Save xsdk toolchain & runtime cache
+        if: steps.xsdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/xsdk-gcc
+            ~/xsdk
+          key: xsdk-ubuntu24-${{ env.XSDK_REF }}-v1
+
       - name: Compile & Package 360Central.xex (xsdk)
         run: |
           chmod +x xbox360-dash/scripts/build_xsdk.sh
+          set +e
           PATH="$HOME/xsdk-gcc/bin:$PATH" ./xbox360-dash/scripts/build_xsdk.sh \
             --xsdk-root "$HOME/xsdk" \
             --xsdk-toolchain "$HOME/xsdk-gcc" \
             --version "0.0.4" \
             --out dist/360Central-Xbox360.zip \
-            --cache-copy ""
+            --cache-copy "" 2>&1 | tee /tmp/xsdk_build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            tail -n 25 /tmp/xsdk_build.log | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$rc"
+          fi
 
       - name: Verify XEX2 binary & ZIP contents
         run: |
