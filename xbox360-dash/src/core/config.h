@@ -6,13 +6,22 @@
 
 namespace c360 {
 
-// Fixed-width integer typedefs safe across VS2010/XDK (C++03) and modern MSVC/Win32
+// Fixed-width integer typedefs safe across VS2010/XDK (C++03), Win32 MSVC, and POSIX host tests
 typedef unsigned char      u8;
 typedef unsigned short     u16;
 typedef unsigned int       u32;
-typedef unsigned __int64   u64;
 typedef signed int         s32;
+#if defined(_MSC_VER)
+typedef unsigned __int64   u64;
 typedef signed __int64     s64;
+#define C360_SNPRINTF(buf, sz, ...) _snprintf_s((buf), (sz), _TRUNCATE, __VA_ARGS__)
+#define C360_PRIu64 "%I64u"
+#else
+typedef unsigned long long u64;
+typedef signed long long   s64;
+#define C360_SNPRINTF(buf, sz, ...) std::snprintf((buf), (sz), __VA_ARGS__)
+#define C360_PRIu64 "%llu"
+#endif
 
 // Endian-independent binary helpers (Xbox 360 PPC is Big-Endian, Win32 x86 is Little-Endian)
 inline u16 ReadBE16(const u8* p) {
@@ -84,10 +93,23 @@ struct DashboardSettings {
     int schema_version;
     std::string theme;
     std::string default_view;        // "all", "xbox360", "xbla", "xbox_og", "retro", "homebrew", "favorites", "recent"
-    std::string layout_mode;         // "grid" or "coverflow"
+    std::string layout_mode;         // "grid", "coverflow", or "blades"
     std::string sort_mode;           // "title", "recent", "console", "size"
     std::string last_item_id;
     std::string salvia_handoff_path;
+    bool salvia_auto_resume;
+    bool auto_scrape_covers;
+    std::vector<std::string> custom_scan_paths;
+    std::vector<std::string> custom_categories;
+    bool ftp_enabled;
+    int ftp_port;
+    std::string ftp_user;
+    std::string ftp_pass;
+    bool fan_manual_override;
+    int fan_manual_percent;
+    int fan_target_cpu_c;
+    int fan_target_gpu_c;
+    int fan_target_edram_c;
     bool companion_enabled;
     std::string companion_host;
     int companion_port;
@@ -101,6 +123,7 @@ struct ConsoleDefinition {
     std::string name;
     std::string folder;              // e.g. "snes", "n64", "xbox360"
     std::string roms_subdir;         // sub-folder under Apps/Salvia/roms/ (empty for xbox360/xbox_og)
+    std::string salvia_core;         // canonical libretro core name (e.g. "snes9x_libretro")
     bool is_salvia;
     bool keep_zip_as_rom;
     std::vector<std::string> readable_extensions; // lowercase ".sfc", ".z64", etc.
@@ -144,12 +167,15 @@ bool SaveDashboardSettings(const std::string& dash_dir, const DashboardSettings&
 bool LoadConsoleManifest(const std::string& consoles_json_path, std::vector<ConsoleDefinition>& out_consoles);
 void PopulateFallbackConsoles(std::vector<ConsoleDefinition>& out_consoles);
 
-// Filesystem & string utilities (cross-platform Xbox 360 / Win32)
+// Filesystem & string utilities (cross-platform Xbox 360 / Win32 / POSIX host tests)
 bool FileExists(const std::string& path);
 bool DirExists(const std::string& path);
 bool EnsureDir(const std::string& path);
+bool DeleteFilePath(const std::string& path);
+bool AtomicWriteTextFile(const std::string& path, const std::string& content);
 std::string JoinPath(const std::string& base, const std::string& rel);
 std::string NormalizeSlashes(const std::string& path);
+std::string NormalizeXboxSlashes(const std::string& path);
 std::string ToLowerAscii(const std::string& s);
 std::string TrimAscii(const std::string& s);
 std::string StripExtension(const std::string& filename);
@@ -168,6 +194,7 @@ bool ListDirectory(const std::string& dir_path, std::vector<DirEntry>& out_entri
 // Minimal, zero-dependency JSON helpers (C++03 / VS2010 safe)
 bool ExtractJsonStringField(const std::string& json_text, const char* key, std::string& out_value);
 bool ExtractJsonIntField(const std::string& json_text, const char* key, int& out_value);
+bool ExtractJsonU64Field(const std::string& json_text, const char* key, u64& out_value);
 bool ExtractJsonBoolField(const std::string& json_text, const char* key, bool& out_value);
 std::string EscapeJsonString(const std::string& s);
 

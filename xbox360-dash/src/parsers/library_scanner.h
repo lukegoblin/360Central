@@ -30,7 +30,8 @@ void ScanAllMountedDrives(
     const TxbmConfig& txbm,
     const std::vector<ConsoleDefinition>& consoles,
     std::vector<LibraryItem>& out_items,
-    ScanProgress* progress_out = NULL
+    ScanProgress* progress_out = NULL,
+    const std::vector<std::string>* custom_scan_paths = NULL
 );
 
 // Non-blocking background library scanner so 60fps UI boots instantly from library.db
@@ -43,7 +44,8 @@ public:
     void Start(
         const std::vector<MountedDriveInfo>& drives,
         const TxbmConfig& txbm,
-        const std::vector<ConsoleDefinition>& consoles
+        const std::vector<ConsoleDefinition>& consoles,
+        const std::vector<std::string>* custom_scan_paths = NULL
     );
 
     bool IsRunning() const;

@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "blades-retro",
+  "name": "Blades-Inspired",
+  "author": "360Central",
+  "default_layout": "blades",
+  "grid_cols": 4,
+  "colors": {
+    "bg_primary": "#FF14191F",
+    "bg_secondary": "#FF1F2730",
+    "bg_elevated": "#FF2B3540",
+    "border": "#FF4B5B6B",
+    "accent": "#FF7ED321",
+    "accent_soft": "#FF264718",
+    "xbox_green": "#FF9BE64B",
+    "warning": "#FFF5A623",
+    "danger": "#FFFF5A5F",
+    "text_primary": "#FFF5F8FA",
+    "text_muted": "#FFAAB7C4",
+    "scrim": "#CC0A0E12"
+  }
+}

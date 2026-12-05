@@ -31,6 +31,7 @@ public:
 #endif
 
     void BeginFrame();
+    void Invalidate(const std::string& item_id);
     void Clear();
 
     size_t CurrentBytes() const { return current_bytes_; }

@@ -43,8 +43,13 @@ struct LibraryItem {
     u32 content_type;          // STFS content type (0x00007000, 0x000D0000, etc.)
     u8  disc_number;           // 1-based disc number
     u8  disc_count;            // Total discs
+    u8  active_disc_index;     // 0-based active disc index when disc_count > 1
     u16 dlc_count;             // Detected DLC packages for this Title ID
     u16 tu_count;              // Detected Title Updates for this Title ID
+
+    std::vector<std::string> disc_paths;   // Ordered launch paths for multi-disc titles (Disc 1..N)
+    std::vector<std::string> disc_labels;  // Display labels ("Disc 1", "Disc 2", ...)
+    std::string custom_category;           // Optional user-assigned category ("Co-op", "Backlog", ...)
 
     u64 size_bytes;
     u64 mtime_unix;
@@ -75,6 +80,8 @@ public:
     LibraryItem* FindById(const std::string& id);
     const LibraryItem* FindById(const std::string& id) const;
     bool ToggleFavorite(const std::string& id);
+    bool SetActiveDisc(const std::string& id, u8 disc_index);
+    bool SetCustomCategory(const std::string& id, const std::string& category_name);
     bool RecordLaunch(const std::string& id, u64 now_unix);
 
     // Filter & sort views for the 60fps UI
@@ -92,6 +99,9 @@ public:
 
     // Collect distinct retro console keys present in the library (sorted alphabetically)
     void GetPopulatedRetroConsoles(std::vector<std::string>& out_keys) const;
+
+    // Collect distinct user-assigned custom categories present in the library (sorted alphabetically)
+    void GetPopulatedCustomCategories(std::vector<std::string>& out_cats) const;
 
 private:
     std::vector<LibraryItem> items_;

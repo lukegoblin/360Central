@@ -41,6 +41,19 @@ void TextureCache::BeginFrame() {
     loads_this_frame_ = 0;
 }
 
+void TextureCache::Invalidate(const std::string& item_id) {
+    std::map<std::string, Entry>::iterator it = entries_.find(item_id);
+    if (it == entries_.end()) return;
+    current_bytes_ -= it->second.bytes;
+#ifdef _XBOX
+    if (it->second.texture) {
+        it->second.texture->Release();
+        it->second.texture = NULL;
+    }
+#endif
+    entries_.erase(it);
+}
+
 void TextureCache::Clear() {
 #ifdef _XBOX
     for (std::map<std::string, Entry>::iterator it = entries_.begin(); it != entries_.end(); ++it) {

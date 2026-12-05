@@ -1,0 +1,540 @@
+#include "asset_loader.h"
+#include "services/title_updates.h"
+
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <set>
+
+#if defined(_XBOX)
+#include <xtl.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
+namespace c360 {
+
+AssetScraperConfig::AssetScraperConfig()
+    : xboxunity_base_url("http://xboxunity.net"),
+      libretro_base_url("http://thumbnails.libretro.com"),
+      enabled(true) {}
+
+std::string MapConsoleToLibretroSystem(const std::string& console_key) {
+    struct MapRow {
+        const char* key;
+        const char* libretro_sys;
+    };
+    static const MapRow kMap[] = {
+        { "xbox360",         "Microsoft - Xbox 360" },
+        { "xbox_og",         "Microsoft - Xbox" },
+        { "ps1",             "Sony - PlayStation" },
+        { "snes",            "Nintendo - Super Nintendo Entertainment System" },
+        { "nes",             "Nintendo - Nintendo Entertainment System" },
+        { "n64",             "Nintendo - Nintendo 64" },
+        { "gba",             "Nintendo - Game Boy Advance" },
+        { "gb",              "Nintendo - Game Boy Color" },
+        { "megadrive",       "Sega - Mega Drive - Genesis" },
+        { "sega_cd",         "Sega - Mega-CD - Sega CD" },
+        { "sega32x",         "Sega - 32X" },
+        { "gamegear",        "Sega - Game Gear" },
+        { "mastersystem",    "Sega - Master System - Mark III" },
+        { "pce",             "NEC - PC Engine - TurboGrafx 16" },
+        { "pce_cd",          "NEC - PC Engine CD - TurboGrafx-CD" },
+        { "pcfx",            "NEC - PC-FX" },
+        { "wonderswan",      "Bandai - WonderSwan Color" },
+        { "virtualboy",      "Nintendo - Virtual Boy" },
+        { "atarilynx",       "Atari - Lynx" },
+        { "atari2600",       "Atari - 2600" },
+        { "atari5200",       "Atari - 5200" },
+        { "atari800",        "Atari - 8-bit" },
+        { "c64",             "Commodore - 64" },
+        { "amiga500",        "Commodore - Amiga" },
+        { "amiga1200",       "Commodore - Amiga" },
+        { "amigacd32",       "Commodore - CD32" },
+        { "dos",             "DOS" },
+        { "scummvm",         "ScummVM" },
+        { "arcade",          "FBNeo - Arcade Games" },
+        { "fbneo_megadrive", "Sega - Mega Drive - Genesis" },
+        { "mame2003",        "MAME" },
+        { "neo_geo_cd",      "SNK - Neo Geo CD" },
+        { "msx",             "Microsoft - MSX" },
+        { "msx2",            "Microsoft - MSX2" },
+        { "ngp",             "SNK - Neo Geo Pocket Color" },
+        { "ngp_beetle",      "SNK - Neo Geo Pocket Color" },
+        { "spectrum",        "Sinclair - ZX Spectrum" },
+        { "x68000",          "Sharp - X68000" },
+        { "3do",             "The 3DO Company - 3DO" },
+        { "cannonball",      "Cannonball" },
+        { "prboom",          "DOOM" },
+        { "quake",           "Quake" },
+    };
+
+    std::string k = ToLowerAscii(console_key);
+    const size_t n = sizeof(kMap) / sizeof(kMap[0]);
+    for (size_t i = 0; i < n; ++i) {
+        if (k == kMap[i].key) return std::string(kMap[i].libretro_sys);
+    }
+    return "";
+}
+
+static std::string PercentEncodePathSeg(const std::string& raw) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(raw.size() * 2);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0x0F]);
+            out.push_back(kHex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+std::string EncodeLibretroFilenameUrl(const std::string& title) {
+    std::string clean;
+    clean.reserve(title.size());
+    for (size_t i = 0; i < title.size(); ++i) {
+        char c = title[i];
+        if (c == '&' || c == '*' || c == '/' || c == ':' || c == '`' ||
+            c == '<' || c == '>' || c == '?' || c == '\\' || c == '|' || c == '"') {
+            clean.push_back('_');
+        } else {
+            clean.push_back(c);
+        }
+    }
+    return PercentEncodePathSeg(TrimAscii(clean));
+}
+
+static std::string BuildAssetStemFromTitle(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ') {
+            out.push_back('_');
+        }
+    }
+    if (out.size() > 64) out.resize(64);
+    return out;
+}
+
+std::string BuildCoverCachePath(
+    const std::string& assets_dir,
+    const std::string& target_drive,
+    const LibraryItem& item,
+    const std::string& ext
+) {
+    std::string stem;
+    if (item.title_id != 0) {
+        stem = item.console_key + "_" + FormatHexU32(item.title_id) + "_boxart";
+    } else {
+        std::string clean = BuildAssetStemFromTitle(item.title);
+        if (clean.empty()) clean = "rom";
+        stem = item.console_key + "_" + clean + "_boxart";
+    }
+
+    std::string filename = stem + ext;
+    if (ToLowerAscii(target_drive).compare(0, 3, "hdd") == 0) {
+        filename = SanitizeFatxName(filename);
+    }
+    return JoinPath(assets_dir, filename);
+}
+
+static std::string DetectImageExtension(const std::vector<u8>& bytes) {
+    if (bytes.size() < 8) return "";
+    if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) return ".png";
+    if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) return ".jpg";
+    if (bytes[0] == 'B' && bytes[1] == 'M') return ".bmp";
+    if (bytes[0] == 'D' && bytes[1] == 'D' && bytes[2] == 'S' && bytes[3] == ' ') return ".dds";
+    return "";
+}
+
+static bool SaveValidatedImage(
+    const std::vector<u8>& bytes,
+    const AssetScraperConfig& cfg,
+    const LibraryItem& item,
+    std::string& out_saved_path
+) {
+    std::string ext = DetectImageExtension(bytes);
+    if (ext.empty()) return false;
+
+    EnsureDir(cfg.assets_cache_dir);
+    std::string dest = BuildCoverCachePath(cfg.assets_cache_dir, cfg.target_drive, item, ext);
+    std::string tmp = dest + ".part";
+    {
+        std::ofstream ofs(tmp.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) return false;
+        ofs.write(reinterpret_cast<const char*>(&bytes[0]), static_cast<std::streamsize>(bytes.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            DeleteFilePath(tmp);
+            return false;
+        }
+    }
+    if (FileExists(dest)) DeleteFilePath(dest);
+    if (std::rename(tmp.c_str(), dest.c_str()) != 0) {
+        // Fallback direct write
+        DeleteFilePath(tmp);
+        std::ofstream fb(dest.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!fb.is_open()) return false;
+        fb.write(reinterpret_cast<const char*>(&bytes[0]), static_cast<std::streamsize>(bytes.size()));
+        if (!fb.good()) return false;
+    }
+    out_saved_path = dest;
+    return true;
+}
+
+bool AsyncAssetScraper::ScrapeSingleCover(
+    const AssetScraperConfig& cfg,
+    const LibraryItem& item,
+    std::string& out_saved_path
+) {
+    out_saved_path.clear();
+    if (cfg.assets_cache_dir.empty()) return false;
+
+    // 1. Xbox 360 / XBLA / Original Xbox -> XboxUnity Cover API
+    if (item.title_id != 0 &&
+        (item.category == CAT_XBOX360 || item.category == CAT_XBLA || item.category == CAT_XBOX_OG)) {
+        std::string base = cfg.xboxunity_base_url;
+        while (!base.empty() && base[base.size() - 1] == '/') base.erase(base.size() - 1);
+        std::string tid_hex = FormatHexU32(item.title_id);
+
+        // Query CoverInfo.php for official CoverID
+        std::vector<u8> info_body;
+        if (HttpGetBytes(base + "/Resources/Lib/CoverInfo.php?titleid=" + tid_hex,
+                         info_body, NULL, NULL, 512 * 1024, 8000) &&
+            !info_body.empty()) {
+            std::string json_txt(reinterpret_cast<const char*>(&info_body[0]), info_body.size());
+            std::string cover_id;
+            if (!ExtractJsonStringField(json_txt, "CoverID", cover_id)) {
+                int cid_i = 0;
+                if (ExtractJsonIntField(json_txt, "CoverID", cid_i) && cid_i > 0) {
+                    char cbuf[32];
+                    C360_SNPRINTF(cbuf, sizeof(cbuf), "%d", cid_i);
+                    cover_id = cbuf;
+                }
+            }
+            if (!cover_id.empty()) {
+                std::vector<u8> img_bytes;
+                if (HttpGetBytes(base + "/Resources/Lib/CoverDownload.php?id=" + cover_id + "&size=small",
+                                 img_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
+                    if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Fallback: XboxUnity Title Icon endpoint
+        std::vector<u8> icon_bytes;
+        if (HttpGetBytes(base + "/Resources/Lib/Icon.php?tid=" + tid_hex,
+                         icon_bytes, NULL, NULL, 1024 * 1024, 8000)) {
+            if (SaveValidatedImage(icon_bytes, cfg, item, out_saved_path)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 2. Retro ROM -> Libretro Thumbnails
+    if (item.category == CAT_RETRO) {
+        std::string sys_name = MapConsoleToLibretroSystem(item.console_key);
+        if (sys_name.empty()) return false;
+
+        std::string base = cfg.libretro_base_url;
+        while (!base.empty() && base[base.size() - 1] == '/') base.erase(base.size() - 1);
+
+        std::string sys_enc = PercentEncodePathSeg(sys_name);
+        std::vector<std::string> candidate_titles;
+        candidate_titles.push_back(item.title);
+        // Fallback: if title has no region tag like "(USA)", try appending "(USA)"
+        if (item.title.find('(') == std::string::npos) {
+            candidate_titles.push_back(item.title + " (USA)");
+        }
+
+        for (size_t i = 0; i < candidate_titles.size(); ++i) {
+            std::string url = base + "/" + sys_enc + "/Named_Boxarts/" +
+                              EncodeLibretroFilenameUrl(candidate_titles[i]) + ".png";
+            std::vector<u8> img_bytes;
+            if (HttpGetBytes(url, img_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
+                if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+// ============ AsyncAssetScraper Worker Thread ============
+
+struct AsyncAssetScraper::Impl {
+    AssetScraperConfig cfg;
+    std::deque<LibraryItem> queue;
+    std::set<std::string> seen_ids;
+    std::vector<ScrapedAssetResult> completed;
+    size_t completed_count;
+    size_t failed_count;
+    volatile bool running;
+    volatile bool stop_requested;
+    volatile bool busy;
+
+#if defined(_XBOX) || defined(_WIN32)
+    CRITICAL_SECTION lock;
+    HANDLE thread_handle;
+#else
+    pthread_mutex_t lock;
+    pthread_t thread_handle;
+    bool has_thread;
+#endif
+
+    Impl()
+        : completed_count(0),
+          failed_count(0),
+          running(false),
+          stop_requested(false),
+          busy(false)
+#if defined(_XBOX) || defined(_WIN32)
+        , thread_handle(NULL)
+#else
+        , has_thread(false)
+#endif
+    {
+#if defined(_XBOX) || defined(_WIN32)
+        InitializeCriticalSection(&lock);
+#else
+        pthread_mutex_init(&lock, NULL);
+#endif
+    }
+
+    ~Impl() {
+#if defined(_XBOX) || defined(_WIN32)
+        DeleteCriticalSection(&lock);
+#else
+        pthread_mutex_destroy(&lock);
+#endif
+    }
+
+    void Lock() {
+#if defined(_XBOX) || defined(_WIN32)
+        EnterCriticalSection(&lock);
+#else
+        pthread_mutex_lock(&lock);
+#endif
+    }
+
+    void Unlock() {
+#if defined(_XBOX) || defined(_WIN32)
+        LeaveCriticalSection(&lock);
+#else
+        pthread_mutex_unlock(&lock);
+#endif
+    }
+};
+
+static void SleepMsLocal(int ms) {
+#if defined(_XBOX) || defined(_WIN32)
+    Sleep(static_cast<DWORD>(ms));
+#else
+    usleep(static_cast<useconds_t>(ms * 1000));
+#endif
+}
+
+void AsyncAssetScraper::WorkerLoop(AsyncAssetScraper::Impl* impl) {
+    while (!impl->stop_requested) {
+        LibraryItem next_item;
+        bool has_job = false;
+        AssetScraperConfig cfg_copy;
+
+        impl->Lock();
+        if (!impl->queue.empty()) {
+            next_item = impl->queue.front();
+            impl->queue.pop_front();
+            cfg_copy = impl->cfg;
+            impl->busy = true;
+            has_job = true;
+        }
+        impl->Unlock();
+
+        if (!has_job) {
+            SleepMsLocal(40);
+            continue;
+        }
+
+        std::string saved_path;
+        bool ok = AsyncAssetScraper::ScrapeSingleCover(cfg_copy, next_item, saved_path);
+
+        impl->Lock();
+        if (ok && !saved_path.empty()) {
+            ScrapedAssetResult res;
+            res.item_id = next_item.id;
+            res.cover_path = saved_path;
+            res.ok = true;
+            impl->completed.push_back(res);
+            ++impl->completed_count;
+        } else {
+            ++impl->failed_count;
+        }
+        impl->busy = false;
+        impl->Unlock();
+    }
+    impl->running = false;
+}
+
+#if defined(_XBOX) || defined(_WIN32)
+unsigned long __stdcall AsyncAssetScraper::ThreadProc(void* param) {
+    WorkerLoop(reinterpret_cast<AsyncAssetScraper::Impl*>(param));
+    return 0;
+}
+#else
+void* AsyncAssetScraper::ThreadProc(void* param) {
+    WorkerLoop(reinterpret_cast<AsyncAssetScraper::Impl*>(param));
+    return NULL;
+}
+#endif
+
+AsyncAssetScraper::AsyncAssetScraper() : impl_(new Impl()) {}
+
+AsyncAssetScraper::~AsyncAssetScraper() {
+    Stop();
+    delete impl_;
+}
+
+void AsyncAssetScraper::Start(const AssetScraperConfig& cfg) {
+    Stop();
+    impl_->Lock();
+    impl_->cfg = cfg;
+    impl_->stop_requested = false;
+    impl_->running = cfg.enabled;
+    impl_->Unlock();
+
+    if (!cfg.enabled) return;
+
+#if defined(_XBOX) || defined(_WIN32)
+    DWORD tid = 0;
+    impl_->thread_handle = CreateThread(NULL, 128 * 1024, AsyncAssetScraper::ThreadProc, impl_, 0, &tid);
+#ifdef _XBOX
+    if (impl_->thread_handle) {
+        XSetThreadProcessor(impl_->thread_handle, 5);
+        SetThreadPriority(impl_->thread_handle, THREAD_PRIORITY_BELOW_NORMAL);
+    }
+#endif
+    if (!impl_->thread_handle) {
+        impl_->running = false;
+    }
+#else
+    if (pthread_create(&impl_->thread_handle, NULL, AsyncAssetScraper::ThreadProc, impl_) == 0) {
+        impl_->has_thread = true;
+    } else {
+        impl_->running = false;
+    }
+#endif
+}
+
+void AsyncAssetScraper::Stop() {
+    impl_->stop_requested = true;
+#if defined(_XBOX) || defined(_WIN32)
+    if (impl_->thread_handle) {
+        WaitForSingleObject(impl_->thread_handle, 5000);
+        CloseHandle(impl_->thread_handle);
+        impl_->thread_handle = NULL;
+    }
+#else
+    if (impl_->has_thread) {
+        pthread_join(impl_->thread_handle, NULL);
+        impl_->has_thread = false;
+    }
+#endif
+    impl_->running = false;
+}
+
+bool AsyncAssetScraper::RequestCover(const LibraryItem& item) {
+    if (!impl_->running) return false;
+    if (!item.cover_path.empty() && FileExists(item.cover_path)) return false;
+    if (item.category == CAT_HOMEBREW) return false;
+
+    impl_->Lock();
+    if (impl_->seen_ids.find(item.id) != impl_->seen_ids.end()) {
+        impl_->Unlock();
+        return false;
+    }
+    if (impl_->queue.size() >= 256) {
+        impl_->Unlock();
+        return false;
+    }
+    impl_->seen_ids.insert(item.id);
+    impl_->queue.push_back(item);
+    impl_->Unlock();
+    return true;
+}
+
+size_t AsyncAssetScraper::EnqueueMissingCovers(const std::vector<LibraryItem>& items, size_t max_enqueue) {
+    size_t added = 0;
+    for (size_t i = 0; i < items.size() && added < max_enqueue; ++i) {
+        if (RequestCover(items[i])) ++added;
+    }
+    return added;
+}
+
+bool AsyncAssetScraper::TakeCompleted(std::vector<ScrapedAssetResult>& out_results) {
+    out_results.clear();
+    impl_->Lock();
+    if (!impl_->completed.empty()) {
+        out_results.swap(impl_->completed);
+    }
+    impl_->Unlock();
+    return !out_results.empty();
+}
+
+void AsyncAssetScraper::WaitUntilIdle() {
+    for (int i = 0; i < 400; ++i) {
+        impl_->Lock();
+        bool idle = impl_->queue.empty() && !impl_->busy;
+        impl_->Unlock();
+        if (idle || !impl_->running) return;
+        SleepMsLocal(25);
+    }
+}
+
+size_t AsyncAssetScraper::PendingCount() const {
+    impl_->Lock();
+    size_t n = impl_->queue.size() + (impl_->busy ? 1 : 0);
+    impl_->Unlock();
+    return n;
+}
+
+size_t AsyncAssetScraper::CompletedCount() const {
+    impl_->Lock();
+    size_t n = impl_->completed_count;
+    impl_->Unlock();
+    return n;
+}
+
+size_t AsyncAssetScraper::FailedCount() const {
+    impl_->Lock();
+    size_t n = impl_->failed_count;
+    impl_->Unlock();
+    return n;
+}
+
+bool AsyncAssetScraper::IsRunning() const {
+    return impl_->running;
+}
+
+} // namespace c360

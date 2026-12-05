@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<xex>
+  <format>
+    <compressed />
+  </format>
+  <mediatypes>
+    <allpackages />
+  </mediatypes>
+  <titleid id="0x360C0002" />
+  <privileges>
+    <systemdll />
+  </privileges>
+</xex>

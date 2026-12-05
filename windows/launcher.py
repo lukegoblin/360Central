@@ -12,6 +12,7 @@ Entry point for the standalone Windows executable (`360Central.exe`).
 """
 
 import argparse
+import base64
 import ctypes
 from ctypes import wintypes
 import html as html_lib
@@ -28,7 +29,7 @@ import urllib.request
 import webbrowser
 
 APP_NAME = '360Central'
-APP_VERSION = '4.0.0'
+APP_VERSION = '0.0.4'
 APP_USER_MODEL_ID = '360Central.Desktop.App'
 
 IS_FROZEN = bool(getattr(sys, 'frozen', False))
@@ -44,41 +45,54 @@ else:
 
 # ============ Splash & Error HTML (matches macos/360CentralApp.m) ============
 
-SPLASH_HTML = """<!doctype html>
+def _build_splash_html():
+    logo_html = ''
+    for cand in (
+        os.path.join(RESOURCE_DIR, 'static', 'app_logo.png'),
+        os.path.join(EXE_DIR, 'static', 'app_logo.png'),
+    ):
+        if os.path.isfile(cand):
+            try:
+                with open(cand, 'rb') as f:
+                    b64 = base64.b64encode(f.read()).decode('ascii')
+                logo_html = f'<img class="logo" src="data:image/png;base64,{b64}" alt="360Central">'
+                break
+            except OSError:
+                pass
+    return f"""<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
 <style>
-  html, body {
+  html, body {{
     margin: 0; height: 100vh; overflow: hidden;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     background: #0d1117; color: #e6edf3;
     font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
     user-select: none;
-  }
-  .logo { width: 54px; height: 54px; margin-bottom: 18px; }
-  .spin {
+  }}
+  .logo {{ max-width: 230px; width: 62%; height: auto; margin-bottom: 20px; display: block; }}
+  .spin {{
     width: 28px; height: 28px;
     border: 3px solid #30363d; border-top-color: #3fb950;
     border-radius: 50%; animation: spin 0.7s linear infinite;
     margin-bottom: 14px;
-  }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  strong { font-size: 16px; font-weight: 600; letter-spacing: 0.2px; }
-  p { color: #8b949e; font-size: 13px; margin: 6px 0 0; }
+  }}
+  @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+  strong {{ font-size: 16px; font-weight: 600; letter-spacing: 0.2px; }}
+  p {{ color: #8b949e; font-size: 13px; margin: 6px 0 0; }}
 </style>
 </head>
 <body>
-  <svg class="logo" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
-    <rect x="4" y="4" width="56" height="56" rx="13" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
-    <circle cx="32" cy="32" r="16.5" fill="none" stroke="#3fb950" stroke-width="3.6"/>
-    <path d="M21 21 L43 43 M43 21 L21 43" fill="none" stroke="#e6edf3" stroke-width="3.4" stroke-linecap="round"/>
-  </svg>
+  {logo_html}
   <div class="spin"></div>
   <strong>Starting 360Central...</strong>
   <p>Initializing local library &amp; tools</p>
 </body>
 </html>"""
+
+
+SPLASH_HTML = _build_splash_html()
 
 
 def _build_error_html(title, detail, log_path):
@@ -1125,6 +1139,14 @@ def main(argv=None):
 
         # Run Win32 tray icon on its own dedicated message-loop thread
         threading.Thread(target=tray.run_message_loop, name='c360-tray', daemon=True).start()
+
+        # Allow Bluetooth WebAudio playback without blocking on user gesture
+        existing_wv2_args = os.environ.get('WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS', '')
+        if '--autoplay-policy=' not in existing_wv2_args:
+            os.environ['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = (
+                (existing_wv2_args + ' ' if existing_wv2_args else '')
+                + '--autoplay-policy=no-user-gesture-required'
+            )
 
         webview.settings['OPEN_EXTERNAL_LINKS_IN_BROWSER'] = True
         webview.settings['ALLOW_DOWNLOADS'] = True

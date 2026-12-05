@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>360Central</title>
     <meta name="theme-color" content="#0d1117">
-    <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='favicon.svg') }}">
+    <link rel="icon" type="image/png" href="{{ url_for('static', filename='app_icon.png') }}">
     <link rel="alternate icon" href="/favicon.ico">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
@@ -16,16 +16,13 @@
             <div class="header-left">
                 <button type="button" class="brand-home-btn" id="brandHomeBtn" title="360Central — Go to Discover">
                     <span class="brand-logo-wrap">
-                        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                            <circle cx="12" cy="12" r="10"/>
-                            <path d="M7 7l10 10M17 7L7 17"/>
-                        </svg>
-                        <span class="brand-title">360Central</span>
+                        <img src="{{ url_for('static', filename='app_logo.png') }}" alt="360Central" class="brand-logo-img">
                     </span>
                 </button>
             </div>
 
             <div class="header-actions">
+                <button type="button" class="target-chip" id="openQuickStartHeaderBtn" title="Open First-Use Quick-Start Guide">? Quick Start</button>
                 <button type="button" class="queue-header-chip" id="headerQueueChip" style="display: none;" title="Open Download Queue">Queue: 0</button>
                 <button type="button" class="target-chip" id="headerTargetChip" title="Active storage target — click to configure Paths &amp; Target">Local</button>
 
@@ -54,6 +51,15 @@
                         </div>
 
                         <div class="profile-dropdown-divider"></div>
+
+                        <button type="button" class="profile-dropdown-item" id="openQuickStartBtn" role="menuitem">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                <circle cx="12" cy="12" r="10"/>
+                                <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/>
+                                <line x1="12" y1="17" x2="12.01" y2="17"/>
+                            </svg>
+                            <span>Quick Start Guide</span>
+                        </button>
 
                         <button type="button" class="profile-dropdown-item" id="openHistoryBtn" role="menuitem">
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -161,6 +167,9 @@
                         <button type="button" class="mode-btn active" data-mode="all">All</button>
                         <button type="button" class="mode-btn" data-mode="games">Games</button>
                         <button type="button" class="mode-btn" data-mode="packs">Packs</button>
+                        <button type="button" class="mode-btn" data-mode="dlc">DLCs</button>
+                        <button type="button" class="mode-btn" data-mode="compat">Compat Packs</button>
+                        <button type="button" class="mode-btn" data-mode="tu">Title Updates</button>
                     </div>
 
                     <!-- Standard Search Meta -->
@@ -408,7 +417,7 @@
                 <div class="panel-header-row">
                     <div>
                         <h2>Import &amp; Convert Local Games</h2>
-                        <p class="subtitle">Xbox 360 ISOs convert automatically to GOD in <code>Games Xbox360</code>. Xbox OG ISOs extract to <code>Games Xbox</code>. XBLA/DLC/TU route to <code>Content</code>.</p>
+                        <p class="subtitle">Xbox 360 ISOs convert automatically to GOD in <code>Games Xbox360</code>, Xbox OG ISOs extract to <code>Games Xbox</code>, XBLA/DLC/TU route to <code>Content</code>, and retro ROMs auto-sort into <code>Apps/Salvia/roms</code>.</p>
                     </div>
                 </div>
 
@@ -455,13 +464,28 @@
 
         <!-- ==================== TAB 4: DRIVE BUILDER ==================== -->
         <section id="viewBuilder" class="view-section" style="display: none;">
-            <div class="builder-grid">
-                <!-- Card 1: Playable Drive Formatter + BadBuilder + Aurora + Salvia -->
+            <!-- Sub-Tab Navigation Bar: Clean Essentials vs Companion vs Advanced -->
+            <div class="builder-subnav" role="tablist" aria-label="Drive Builder sections">
+                <button type="button" class="builder-subtab active" data-builder-tab="drive" role="tab" aria-selected="true">
+                    <span>Playable Drive</span>
+                </button>
+                <button type="button" class="builder-subtab" data-builder-tab="companion" role="tab" aria-selected="false">
+                    <span>Companion &amp; Audio/Video</span>
+                    <span class="builder-subtab-dot" id="builderCompanionDot" style="display: none;"></span>
+                </button>
+                <button type="button" class="builder-subtab" data-builder-tab="advanced" role="tab" aria-selected="false">
+                    <span>Advanced</span>
+                </button>
+            </div>
+
+            <!-- SUB-TAB 1: PLAYABLE DRIVE (Simple, New-User-Friendly Setup) -->
+            <div class="builder-pane" data-builder-pane="drive">
+                <!-- Card 1: Playable Drive Formatter + BadBuilder + 360Central + Salvia + BIOS -->
                 <div class="panel">
                     <div class="panel-header-row">
                         <div>
                             <h2>Playable Drive Builder</h2>
-                            <p class="subtitle">Format USB/HDD to FAT32, install BadBuilder exploit + <code>Apps/Aurora</code> + <code>Apps/Salvia</code>, and create all drive &amp; ROM folders.</p>
+                            <p class="subtitle">Format USB/HDD to FAT32, install BadBuilder exploit + <code>Apps/360Central</code> + <code>Apps/Salvia</code> (optional Aurora), and create all drive &amp; ROM folders.</p>
                         </div>
                     </div>
 
@@ -488,33 +512,25 @@
                         <div class="form-group">
                             <label for="drvBootstrap">Post-Exploit Bootstrap</label>
                             <select id="drvBootstrap">
-                                <option value="xeunshackle">XeUnshackle</option>
+                                <option value="xeunshackle_max" selected>XeUnshackle-Max (Seamless Auto-Boot — No BACK Press)</option>
+                                <option value="xeunshackle">XeUnshackle (Standard)</option>
                                 <option value="freemyxe">FreeMyXe</option>
                                 <option value="none">None</option>
                             </select>
                         </div>
                     </div>
 
-                    <div class="two-col">
-                        <div class="form-group">
-                            <label for="drvDefaultBoot">Default Boot (launch.ini)</label>
-                            <select id="drvDefaultBoot">
-                                <option value="aurora">Aurora Dashboard</option>
-                                <option value="salvia">Salvia 360</option>
-                                <option value="xexmenu">XeXMenu</option>
-                            </select>
-                        </div>
-                        <div class="form-group">
-                            <label for="drvLabel">FAT32 Volume Label</label>
-                            <input type="text" id="drvLabel" value="XBOX360" maxlength="11">
-                        </div>
+                    <div class="form-group">
+                        <label for="drvLabel">FAT32 Volume Label</label>
+                        <input type="text" id="drvLabel" value="XBOX360" maxlength="11">
                     </div>
 
                     <div class="checks-grid">
-                        <label class="check-label"><input type="checkbox" id="drvIncAurora" checked> Aurora Dashboard (<code>Apps/Aurora</code>)</label>
-                        <label class="check-label"><input type="checkbox" id="drvIncSalvia" checked> Salvia 360 (<code>Apps/Salvia/roms</code>)</label>
+                        <label class="check-label"><input type="checkbox" id="drvInc360Central" checked> 360Central Dashboard (<code>Apps/360Central</code>)</label>
+                        <label class="check-label"><input type="checkbox" id="drvIncSalvia" checked> Salvia 360 Retro Emulators (<code>Apps/Salvia/roms</code>)</label>
+                        <label class="check-label"><input type="checkbox" id="drvIncludeBios" checked> Salvia 360 BIOS Updater (auto-downloads missing BIOS files)</label>
                         <label class="check-label"><input type="checkbox" id="drvIncXexMenu" checked> XeXMenu 1.2</label>
-                        <label class="check-label"><input type="checkbox" id="drvIncNandFlasher"> Simple 360 NAND Flasher</label>
+                        <label class="check-label"><input type="checkbox" id="drvSyncCovers" checked> Sync PC covers to drive</label>
                         <label class="check-label"><input type="checkbox" id="drvAutoMap" checked> Auto-map all 360Central paths</label>
                     </div>
 
@@ -530,10 +546,32 @@
                         </div>
                     </div>
 
-                    <!-- Optional Local Zip Overrides -->
+                    <!-- Advanced Drive Options & Optional Local Zip Overrides -->
                     <details class="overrides-details">
-                        <summary>Optional Local .zip Overrides (Offline / Custom Homebrew / 17559 Update)</summary>
+                        <summary>Advanced Drive Options &amp; Local .zip Overrides (Default Boot, Aurora, NAND Flasher, Offline Zips)</summary>
                         <div class="overrides-body">
+                            <div class="two-col" style="grid-column: 1 / -1;">
+                                <div class="form-group">
+                                    <label for="drvDefaultBoot">Default Boot (launch.ini)</label>
+                                    <select id="drvDefaultBoot">
+                                        <option value="360central" selected>360Central Dashboard (Recommended — Default)</option>
+                                        <option value="aurora">Aurora Dashboard</option>
+                                        <option value="salvia">Salvia 360</option>
+                                        <option value="xexmenu">XeXMenu</option>
+                                    </select>
+                                </div>
+                                <div class="form-group">
+                                    <label for="drvSalviaMode">Salvia 360 Retro Backend</label>
+                                    <select id="drvSalviaMode">
+                                        <option value="direct_boot">Direct-Boot Handoff (360Central Bridge)</option>
+                                        <option value="stock">Stock Upstream Salvia (Menu Mode)</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="checks-grid" style="grid-column: 1 / -1;">
+                                <label class="check-label"><input type="checkbox" id="drvIncAurora"> Also install Aurora Dashboard (<code>Apps/Aurora</code>)</label>
+                                <label class="check-label"><input type="checkbox" id="drvIncNandFlasher"> Simple 360 NAND Flasher</label>
+                            </div>
                             <div class="form-group">
                                 <label for="ovExploit">Exploit .zip</label>
                                 <div class="inline-field">
@@ -549,6 +587,13 @@
                                 </div>
                             </div>
                             <div class="form-group">
+                                <label for="ovDashboard">360Central Dashboard .zip / .xex</label>
+                                <div class="inline-field">
+                                    <input type="text" id="ovDashboard" placeholder="Uses local 360Central-Xbox360-local.zip if built">
+                                    <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ovDashboard">Pick</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
                                 <label for="ovAurora">Aurora .zip</label>
                                 <div class="inline-field">
                                     <input type="text" id="ovAurora" placeholder="Auto-download latest release">
@@ -556,11 +601,29 @@
                                 </div>
                             </div>
                             <div class="form-group">
-                                <label for="ovSalvia">Salvia 360 .zip</label>
+                                <label for="ovSalvia">Salvia 360 .zip (Stock or Combined)</label>
                                 <div class="inline-field">
                                     <input type="text" id="ovSalvia" placeholder="Auto-download latest release">
                                     <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ovSalvia">Pick</button>
                                 </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="ovSalviaDirectBoot">Salvia 360 Direct-Boot Bridge .zip (Optional)</label>
+                                <div class="inline-field">
+                                    <input type="text" id="ovSalviaDirectBoot" placeholder="Uses local Salvia-DirectBoot-Xbox360-local.zip if built">
+                                    <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ovSalviaDirectBoot">Pick</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="ovSalviaBios">Salvia 360 BIOS Pack .zip (Optional offline override)</label>
+                                <div class="inline-field">
+                                    <input type="text" id="ovSalviaBios" placeholder="Leave blank to search Internet Archive automatically">
+                                    <button type="button" class="btn btn-sm btn-outline" data-pick-zip="ovSalviaBios">Pick</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="ovBiosQuery">Salvia BIOS Search Keywords (Optional)</label>
+                                <input type="text" id="ovBiosQuery" placeholder="Default: retroarch bios / libretro system bios">
                             </div>
                             <div class="form-group">
                                 <label for="ovXexMenu">XeXMenu .zip</label>
@@ -595,6 +658,82 @@
 
                     <button type="button" class="btn btn-primary btn-full" id="drvBuildBtn">Build Playable Drive</button>
                     <div id="drvBuildOutput" class="result-output"></div>
+                </div>
+            </div>
+
+            <!-- SUB-TAB 3: ADVANCED (XDK Build/Deploy, Salvia Direct-Boot, Aurora Migration & Original Xbox HddX) -->
+            <div class="builder-pane" data-builder-pane="advanced" style="display: none;">
+                <!-- Card 3: 360Central Native Xbox 360 Dashboard (XDK Build & Deploy) -->
+                <div class="panel dash-build-panel" style="margin-top: 0;">
+                <div class="panel-header-row">
+                    <div>
+                        <div class="dash-panel-title-row">
+                            <h2>360Central Xbox 360 Dashboard (XDK Build &amp; Deploy)</h2>
+                            <span id="dashToolchainBadge" class="dash-toolchain-badge">Checking toolchain...</span>
+                        </div>
+                        <p class="subtitle">Compile <code>xbox360-dash/360Central.xex</code> with your local Microsoft Xbox 360 SDK (VS2010 / XDK) or deploy a prebuilt package into <code>Apps/360Central/</code> without touching existing games, ROMs, or Aurora.</p>
+                    </div>
+                    <button type="button" class="btn btn-sm btn-outline" id="dashCheckToolchainBtn">Check Toolchain</button>
+                </div>
+
+                <div id="dashToolchainBox" class="sub-card">
+                    <p class="subtitle">Inspecting local XDK / MSBuild v4.0 environment...</p>
+                </div>
+
+                <div id="salviaBridgeStatusBox" class="sub-card" style="margin-top: 10px;">
+                    <p class="subtitle">Checking Salvia 360 Direct-Boot Handoff status on target drive...</p>
+                </div>
+
+                <div class="two-col">
+                    <div class="form-group">
+                        <label for="dashBuildConfig">XDK Build Configuration</label>
+                        <select id="dashBuildConfig">
+                            <option value="Release">Release (Xbox 360)</option>
+                            <option value="Debug">Debug (Xbox 360)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="dashCustomPkgInput">Package Override (optional prebuilt <code>.zip</code> or <code>.xex</code>)</label>
+                        <div class="inline-field">
+                            <input type="text" id="dashCustomPkgInput" placeholder="Uses latest local build by default">
+                            <button type="button" class="btn btn-sm btn-outline" data-pick-zip="dashCustomPkgInput">Pick</button>
+                        </div>
+                    </div>
+                </div>
+
+                <label class="check-label" style="margin-bottom: 12px;">
+                    <input type="checkbox" id="dashSetDefaultBoot">
+                    <span>Also set <code>Apps\360Central\360Central.xex</code> as default boot in <code>launch.ini</code> (backs up existing <code>launch.ini</code> to <code>launch.ini.aurora.bak</code> first)</span>
+                </label>
+
+                <div class="btn-row" style="flex-wrap: wrap;">
+                    <button type="button" class="btn btn-primary" id="dashBuildXexBtn">Build 360Central.xex</button>
+                    <button type="button" class="btn btn-outline" id="dashDeployDashBtn">Deploy to Target Drive</button>
+                    <button type="button" class="btn btn-outline" id="dashSyncCoversBtn">Sync Covers to Drive</button>
+                </div>
+
+                <!-- Non-Destructive "Replace Aurora with 360Central" Migrator (Local USB/HDD & Aurora FTP) -->
+                <div class="sub-card" style="margin-top: 14px;">
+                    <div class="panel-header-row" style="margin-bottom: 8px;">
+                        <div>
+                            <h3 style="margin: 0; font-size: 1rem;">Replace Aurora with 360Central (Non-Destructive)</h3>
+                            <p class="subtitle" style="margin-top: 3px;">Upgrade an existing Aurora USB/HDD or live Aurora FTP console in one click — backs up <code>launch.ini</code> to <code>launch.ini.bak</code>, keeps <code>Apps/Aurora/</code> intact, and touches <strong>0 games, ROMs, saves, or DLC</strong>.</p>
+                        </div>
+                        <button type="button" class="btn btn-sm btn-outline" id="dashInspectMigrationBtn">Inspect Target</button>
+                    </div>
+                    <div id="dashMigrationPreview" class="subtitle" style="margin-bottom: 10px;">Click <strong>Inspect Target</strong> to preview migration steps for your selected USB drive or active FTP console.</div>
+                    <label class="check-label" style="margin-bottom: 10px;">
+                        <input type="checkbox" id="dashMigrateSyncCovers" checked>
+                        <span>Also sync PC-prefetched covers into <code>Apps/360Central/cache/assets/</code> so first boot has full boxart</span>
+                    </label>
+                    <div class="btn-row" style="flex-wrap: wrap;">
+                        <button type="button" class="btn btn-primary" id="dashReplaceAuroraBtn">Replace Aurora with 360Central</button>
+                        <button type="button" class="btn btn-outline" id="dashRestoreAuroraBtn">Restore Aurora</button>
+                    </div>
+                </div>
+
+                <pre id="dashBuildLogBox" class="dash-build-log" style="display: none;"></pre>
+                <div id="dashDeployOutput" class="result-output"></div>
                 </div>
 
                 <!-- Card 2: Original Xbox HddX Compatibility & Maintenance -->
@@ -635,52 +774,69 @@
                 </div>
             </div>
 
-            <!-- Card 3: 360Central Native Xbox 360 Dashboard (XDK Build & Deploy) -->
-            <div class="panel dash-build-panel">
+            <!-- SUB-TAB 2: PC COMPANION & AUDIO/VIDEO STREAM RECEIVER -->
+            <div class="builder-pane" data-builder-pane="companion" style="display: none;">
+            <!-- Card 4: Windows & macOS PC Companion LAN Server (Phase 5) -->
+            <div class="panel dash-build-panel" style="margin-top: 0;">
                 <div class="panel-header-row">
                     <div>
                         <div class="dash-panel-title-row">
-                            <h2>360Central Xbox 360 Dashboard (XDK Build &amp; Deploy)</h2>
-                            <span id="dashToolchainBadge" class="dash-toolchain-badge">Checking toolchain...</span>
+                            <h2>Console Companion Server (Xbox 360 LAN Bridge)</h2>
+                            <span id="companionStatusBadge" class="dash-toolchain-badge">Disabled</span>
                         </div>
-                        <p class="subtitle">Compile <code>xbox360-dash/360Central.xex</code> with your local Microsoft Xbox 360 SDK (VS2010 / XDK) or deploy a prebuilt package into <code>Apps/360Central/</code> without touching existing games, ROMs, or Aurora.</p>
+                        <p class="subtitle">Pair your Xbox 360 over Wi-Fi/Ethernet so the TV dashboard can browse Internet Archive, run AI Chat, and offload heavy Xbox 360 ISO&rarr;GOD / Xbox OG / <code>.7z</code> conversions directly to this Windows/macOS machine.</p>
                     </div>
-                    <button type="button" class="btn btn-sm btn-outline" id="dashCheckToolchainBtn">Check Toolchain</button>
+                    <button type="button" class="btn btn-sm btn-primary" id="companionToggleBtn">Enable Companion Server</button>
                 </div>
 
-                <div id="dashToolchainBox" class="sub-card">
-                    <p class="subtitle">Inspecting local XDK / MSBuild v4.0 environment...</p>
+                <div id="companionConfigBox" class="sub-card">
+                    <p class="subtitle">Click <strong>Enable Companion Server</strong> to start UDP LAN discovery (port <code>36000</code>) and display your 6-digit Xbox 360 pairing PIN.</p>
                 </div>
 
-                <div class="two-col">
-                    <div class="form-group">
-                        <label for="dashBuildConfig">XDK Build Configuration</label>
-                        <select id="dashBuildConfig">
-                            <option value="Release">Release (Xbox 360)</option>
-                            <option value="Debug">Debug (Xbox 360)</option>
-                        </select>
-                    </div>
-                    <div class="form-group">
-                        <label for="dashCustomPkgInput">Package Override (optional prebuilt <code>.zip</code> or <code>.xex</code>)</label>
-                        <div class="inline-field">
-                            <input type="text" id="dashCustomPkgInput" placeholder="Uses latest local build by default">
-                            <button type="button" class="btn btn-sm btn-outline" data-pick-zip="dashCustomPkgInput">Pick</button>
+                <div class="btn-row" style="margin-top: 10px; flex-wrap: wrap;">
+                    <button type="button" class="btn btn-sm btn-outline" id="companionRegenPinBtn">New 6-Digit PIN</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="companionSyncWishlistBtn">Sync &amp; Start Xbox Wishlist</button>
+                </div>
+                <div id="companionPairedList" style="margin-top: 10px;"></div>
+                <div id="companionActionOutput" class="result-output"></div>
+            </div>
+
+            <!-- Card 5: Xbox 360 Network Audio (PC/Mac Bluetooth Bridge) & Video Stream Receiver -->
+            <div class="panel dash-build-panel" style="margin-top: 16px;">
+                <div class="panel-header-row">
+                    <div>
+                        <div class="dash-panel-title-row">
+                            <h2>Xbox 360 Audio (Bluetooth Bridge) &amp; Video Receiver</h2>
+                            <span id="streamRxBadge" class="dash-toolchain-badge">Stopped</span>
                         </div>
+                        <p class="subtitle">Receive live 48 kHz stereo audio from your Xbox 360 over Wi-Fi/Ethernet and play it directly through this PC/Mac&rsquo;s <strong>Bluetooth headphones or speakers</strong> — plus optional live video viewing toggled inside the 360Central Xbox dashboard.</p>
                     </div>
+                    <button type="button" class="btn btn-sm btn-primary" id="streamRxToggleBtn">Start Receiver</button>
                 </div>
 
-                <label class="check-label" style="margin-bottom: 12px;">
-                    <input type="checkbox" id="dashSetDefaultBoot">
-                    <span>Also set <code>Apps\360Central\360Central.xex</code> as default boot in <code>launch.ini</code> (backs up existing <code>launch.ini</code> to <code>launch.ini.aurora.bak</code> first)</span>
-                </label>
-
-                <div class="btn-row">
-                    <button type="button" class="btn btn-primary" id="dashBuildXexBtn">Build 360Central.xex</button>
-                    <button type="button" class="btn btn-outline" id="dashDeployDashBtn">Deploy to Target Drive</button>
+                <div id="streamRxStatusBox" class="sub-card">
+                    <p class="subtitle">Click <strong>Start Receiver</strong> to listen for Xbox 360 audio (UDP <code>36002</code>) and video (TCP <code>36003</code>).</p>
                 </div>
 
-                <pre id="dashBuildLogBox" class="dash-build-log" style="display: none;"></pre>
-                <div id="dashDeployOutput" class="result-output"></div>
+                <div class="btn-row" style="margin-top: 10px; flex-wrap: wrap; align-items: center;">
+                    <button type="button" class="btn btn-sm btn-primary" id="streamListenAudioBtn">Listen on PC / Bluetooth Output</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="streamMuteAudioBtn">Mute</button>
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--text-secondary);">
+                        Vol
+                        <input type="range" id="streamVolumeSlider" min="0" max="100" value="90" style="width:90px;">
+                    </label>
+                    <div style="flex:1; min-width:120px; max-width:220px; height:10px; background:var(--bg-elevated); border-radius:6px; overflow:hidden;" title="Live Xbox 360 Stereo Audio Level">
+                        <div id="streamAudioVuFill" style="width:0%; height:100%; background:#3fb950; transition:width 80ms linear;"></div>
+                    </div>
+                    <button type="button" class="btn btn-sm btn-outline" id="streamToggleVideoBtn">Show Video Feed</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="streamFullscreenVideoBtn">Fullscreen</button>
+                </div>
+
+                <div id="streamVideoWrap" class="sub-card" style="display:none; margin-top:10px; text-align:center;">
+                    <img id="streamVideoImg" alt="Xbox 360 Live Video Stream" style="max-width:100%; max-height:380px; border-radius:8px; background:#000;">
+                </div>
+                <div id="streamRxOutput" class="result-output"></div>
+            </div>
             </div>
         </section>
     </main>
@@ -978,6 +1134,49 @@
                 <div class="btn-row">
                     <button type="button" class="btn btn-outline btn-sm" data-close-modal="aiSettingsModal">Close</button>
                     <button type="button" class="btn btn-primary btn-sm" id="saveAiSettingsBtn">Save AI Settings</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Xbox 360 Full Experience Add-ons Modal (Title Updates, Compatibility Packs & DLCs) -->
+    <div class="modal" id="xbox360AddonsModal">
+        <div class="modal-content modal-lg">
+            <div class="modal-header">
+                <div>
+                    <h3 id="addonsModalTitle">Xbox 360 Full Experience Add-ons</h3>
+                    <p class="subtitle" id="addonsModalSubtitle">Title Updates (XboxUnity), Compatibility Packs &amp; DLCs</p>
+                </div>
+                <button type="button" class="modal-close" data-close-modal="xbox360AddonsModal" aria-label="Close">&times;</button>
+            </div>
+            <div class="modal-body" id="addonsModalBody">
+                <div class="loading-box"><span class="spinner"></span><p>Searching XboxUnity &amp; Internet Archive...</p></div>
+            </div>
+            <div class="modal-footer modal-footer-between">
+                <span class="modal-summary" id="addonsModalStatus">Ready</span>
+                <div class="btn-row">
+                    <button type="button" class="btn btn-outline btn-sm" data-close-modal="xbox360AddonsModal">Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Interactive Spotlight Walkthrough Tour -->
+    <div class="tour-overlay" id="tourOverlay" aria-hidden="true">
+        <div class="tour-backdrop-click" id="tourBackdropClick"></div>
+        <div class="tour-spotlight" id="tourSpotlight"></div>
+        <div class="tour-popover" id="tourPopover" role="dialog" aria-modal="true" aria-labelledby="tourTitle">
+            <div class="tour-popover-top">
+                <span class="tour-step-pill" id="tourStepCounter">Step 1 of 6</span>
+                <button type="button" class="tour-skip-btn" id="tourSkipBtn">Skip</button>
+            </div>
+            <h3 class="tour-title" id="tourTitle">Welcome to 360Central</h3>
+            <p class="tour-body" id="tourBody"></p>
+            <div class="tour-popover-footer">
+                <div class="tour-dots" id="tourDots"></div>
+                <div class="btn-row">
+                    <button type="button" class="btn btn-outline btn-sm" id="tourBackBtn">Back</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="tourNextBtn">Next</button>
                 </div>
             </div>
         </div>

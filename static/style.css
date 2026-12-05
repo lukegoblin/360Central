@@ -104,6 +104,13 @@ code {
     flex-shrink: 0;
 }
 
+.brand-logo-img {
+    height: 30px;
+    width: auto;
+    display: block;
+    object-fit: contain;
+}
+
 .brand-title {
     font-size: 1.04rem;
     font-weight: 700;
@@ -468,6 +475,11 @@ code {
     margin-bottom: 14px;
 }
 
+.panel-header-row > div {
+    min-width: 0;
+    flex: 1 1 260px;
+}
+
 .sub-card {
     background: var(--bg-primary);
     border: 1px solid var(--border-color);
@@ -475,6 +487,7 @@ code {
     padding: 14px;
     margin-bottom: 14px;
     min-width: 0;
+    overflow-wrap: anywhere;
 }
 
 .sub-card h4 {
@@ -1319,6 +1332,213 @@ code {
     margin-bottom: 6px;
 }
 
+/* Drive Builder Sub-Navigation Tabs */
+.builder-subnav {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 6px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+}
+
+.builder-subtab {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 8px 14px;
+    border-radius: var(--radius);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.builder-subtab:hover {
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+}
+
+.builder-subtab.active {
+    background: rgba(88, 166, 255, 0.14);
+    border-color: rgba(88, 166, 255, 0.45);
+    color: var(--text-primary);
+    font-weight: 600;
+}
+
+.builder-subtab-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--success);
+    box-shadow: 0 0 6px rgba(63, 185, 80, 0.7);
+}
+
+.builder-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+}
+
+/* Interactive Spotlight Walkthrough Tour */
+.tour-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 1100;
+    display: none;
+    pointer-events: none;
+}
+
+.tour-overlay.active {
+    display: block;
+    pointer-events: auto;
+}
+
+.tour-backdrop-click {
+    position: fixed;
+    inset: 0;
+    z-index: 1100;
+    background: transparent;
+}
+
+.tour-spotlight {
+    position: fixed;
+    z-index: 1101;
+    border-radius: 12px;
+    pointer-events: none;
+    box-shadow:
+        0 0 0 9999px rgba(5, 8, 14, 0.72),
+        0 0 0 2px rgba(88, 166, 255, 0.95),
+        0 0 28px rgba(88, 166, 255, 0.42);
+    transition:
+        top 320ms cubic-bezier(0.22, 1, 0.36, 1),
+        left 320ms cubic-bezier(0.22, 1, 0.36, 1),
+        width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+        height 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tour-spotlight::after {
+    content: '';
+    position: absolute;
+    inset: -5px;
+    border-radius: 15px;
+    border: 2px solid rgba(88, 166, 255, 0.7);
+    animation: tourRingPulse 1.9s ease-in-out infinite;
+}
+
+@keyframes tourRingPulse {
+    0%, 100% {
+        transform: scale(1);
+        opacity: 0.75;
+    }
+    50% {
+        transform: scale(1.018);
+        opacity: 0.25;
+    }
+}
+
+.tour-popover {
+    position: fixed;
+    z-index: 1102;
+    width: min(370px, calc(100vw - 28px));
+    padding: 16px 18px;
+    border-radius: 14px;
+    background: rgba(22, 27, 34, 0.96);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid rgba(88, 166, 255, 0.42);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
+    transition:
+        top 280ms cubic-bezier(0.22, 1, 0.36, 1),
+        left 280ms cubic-bezier(0.22, 1, 0.36, 1),
+        opacity 180ms ease;
+}
+
+.tour-popover-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 8px;
+}
+
+.tour-step-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    background: rgba(88, 166, 255, 0.16);
+    color: var(--accent);
+    border: 1px solid rgba(88, 166, 255, 0.38);
+}
+
+.tour-skip-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    font-size: 0.8rem;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 3px 6px;
+    border-radius: 6px;
+    transition: color 120ms ease, background 120ms ease;
+}
+
+.tour-skip-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-tertiary);
+}
+
+.tour-title {
+    margin: 0 0 6px 0;
+    font-size: 0.98rem;
+    font-weight: 650;
+    color: var(--text-primary);
+}
+
+.tour-body {
+    margin: 0 0 14px 0;
+    font-size: 0.84rem;
+    line-height: 1.48;
+    color: var(--text-secondary);
+}
+
+.tour-popover-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.tour-dots {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.tour-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--border-color);
+    transition: width 200ms ease, background 200ms ease;
+}
+
+.tour-dot.active {
+    width: 18px;
+    border-radius: 999px;
+    background: var(--accent);
+}
+
 /* Drive Builder */
 .builder-grid {
     display: grid;
@@ -1900,6 +2120,14 @@ code {
 .login-card .logo h1 {
     font-size: 1.45rem;
     margin-bottom: 3px;
+}
+
+.login-logo-img {
+    max-width: 248px;
+    width: 100%;
+    height: auto;
+    display: block;
+    margin: 0 auto 12px;
 }
 
 .login-card .logo p {

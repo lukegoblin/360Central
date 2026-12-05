@@ -20,8 +20,8 @@ This directory contains the native C++ Xbox 360 dashboard (`360Central.xex`) bui
 
 ## Option 1: One-Click Build from 360Central Desktop App (Windows)
 
-1. Open **360Central** on Windows and navigate to **Drive Builder**.
-2. Expand **360Central Xbox 360 Dashboard (XDK Build & Deploy)**.
+1. Open **360Central** on Windows and navigate to **Drive Builder → Advanced**.
+2. Open **360Central Xbox 360 Dashboard (XDK Build & Deploy)**.
 3. Confirm the toolchain badge reads **XDK Ready** (shows detected `%XEDK%` & `MSBuild.exe`).
 4. Click **Build `360Central.xex`** to compile and package `cache/packages/360Central-Xbox360-local.zip`.
 5. Click **Deploy to Drive** to install `Apps/360Central/` onto your USB/HDD (or active FTP target) without touching existing games or ROMs.
@@ -45,12 +45,14 @@ This directory contains the native C++ Xbox 360 dashboard (`360Central.xex`) bui
 
 ## Option 3: Visual Studio 2010 IDE
 
-1. Open `xbox360-dash\360CentralDash.sln` in Visual Studio 2010.
+1. Open `xbox360-dash\360CentralDash.sln` in Visual Studio 2010 (includes both `360CentralDash` and the optional resident `360CentralPlugin` Guide/Bluetooth-audio plugin).
 2. Select **`Release | Xbox 360`** (or **`Debug | Xbox 360`**).
-3. Build Solution (`F7`). Output is written to `xbox360-dash\Xbox 360\Release\360Central.xex`.
+3. Build Solution (`F7`). Outputs are written to `xbox360-dash\Xbox 360\Release\360Central.xex` and `xbox360-plugin\Xbox 360\Release\360CentralPlugin.xex`.
 4. Package for deployment:
    ```powershell
-   python xbox360-dash\scripts\package_dash.py --xex "xbox360-dash\Xbox 360\Release\360Central.xex"
+   python xbox360-dash\scripts\package_dash.py `
+     --xex "xbox360-dash\Xbox 360\Release\360Central.xex" `
+     --plugin-xex "xbox360-plugin\Xbox 360\Release\360CentralPlugin.xex"
    ```
 
 ---
@@ -63,7 +65,10 @@ Microsoft's Xbox 360 XDK compiler (`cl.exe` / `link.exe` / `imagexex.exe` / MSBu
 
 ---
 
-## Phase 0 Boot Harness Controls (Hardware & Xenia)
+## Dashboard Quick Controls (Hardware & Xenia)
 
-- **Start + Back (simultaneously):** Exit cleanly back to the Xbox 360 dashboard (`XLaunchNewImage("", 0)`).
-- **A Button:** Rescan mounted drives (`Hdd1:`, `Usb0:`, `Usb1:`, `Usb2:`, `HddX:`) and reload `.txbm` v5 config.
+- **LB / RB:** Switch category filters (All, Xbox 360, XBLA, OG Xbox, Salvia Retro, Favorites, Recent).
+- **A Button:** Launch game (direct-boots Salvia ROMs via `salvia_handoff.json`; multi-disc picker for multi-disc titles).
+- **Y Button:** Open Game Details (Title Updates, DLC, Trainers/Cheats, Multi-Disc, LiNK System Link).
+- **Start:** Open Quick Menu (Library Rescan, Cover Scraper, File Manager, Built-in FTP & SMC Fan Control, DashLaunch & Live Blocking Editor, Themes, PC Companion / Discover, Audio Bluetooth Bridge & Video Stream).
+- **Back:** Toggle Grid / List view or return from overlays.

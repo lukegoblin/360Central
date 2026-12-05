@@ -192,6 +192,8 @@ $pyiArgs = @(
     "--hidden-import", "app",
     "--hidden-import", "xbox360_manager",
     "--hidden-import", "ai_assistant",
+    "--hidden-import", "companion_server",
+    "--hidden-import", "stream_receiver",
     "--hidden-import", "clr",
     "--hidden-import", "webview.platforms.winforms",
     "--hidden-import", "webview.platforms.edgechromium",

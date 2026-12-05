@@ -40,6 +40,7 @@ static void MountSymbolicLink(const char* drive_link, const char* device_path) {
 #else
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace c360 {
@@ -63,15 +64,26 @@ TxbmConfig::TxbmConfig()
 
 DashboardSettings::DashboardSettings()
     : schema_version(1),
-      theme("github-dark"),
+      theme("360central-dark"),
       default_view("all"),
       layout_mode("grid"),
       sort_mode("title"),
       last_item_id(""),
       salvia_handoff_path("Apps/Salvia/salvia_handoff.json"),
+      salvia_auto_resume(false),
+      auto_scrape_covers(true),
+      ftp_enabled(true),
+      ftp_port(21),
+      ftp_user("xboxftp"),
+      ftp_pass("xboxftp"),
+      fan_manual_override(false),
+      fan_manual_percent(55),
+      fan_target_cpu_c(65),
+      fan_target_gpu_c(65),
+      fan_target_edram_c(65),
       companion_enabled(true),
       companion_host(""),
-      companion_port(5050),
+      companion_port(36001),
       companion_token("") {}
 
 ConsoleDefinition::ConsoleDefinition()
@@ -89,7 +101,7 @@ DirEntry::DirEntry()
       size_bytes(0),
       mtime_unix(0) {}
 
-std::string NormalizeSlashes(const std::string& path) {
+std::string NormalizeXboxSlashes(const std::string& path) {
     std::string out = path;
     for (size_t i = 0; i < out.size(); ++i) {
         if (out[i] == '/') out[i] = '\\';
@@ -100,14 +112,34 @@ std::string NormalizeSlashes(const std::string& path) {
     return out;
 }
 
+std::string NormalizeSlashes(const std::string& path) {
+#if defined(_XBOX) || defined(_WIN32)
+    return NormalizeXboxSlashes(path);
+#else
+    std::string out = path;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (out[i] == '\\') out[i] = '/';
+    }
+    while (out.size() > 1 && out[out.size() - 1] == '/') {
+        out.erase(out.size() - 1);
+    }
+    return out;
+#endif
+}
+
 std::string JoinPath(const std::string& base, const std::string& rel) {
     if (base.empty()) return NormalizeSlashes(rel);
     if (rel.empty()) return NormalizeSlashes(base);
     std::string b = NormalizeSlashes(base);
     std::string r = NormalizeSlashes(rel);
-    while (!b.empty() && b[b.size() - 1] == '\\') b.erase(b.size() - 1);
-    while (!r.empty() && r[0] == '\\') r.erase(0, 1);
-    return b + "\\" + r;
+#if defined(_XBOX) || defined(_WIN32)
+    const char sep = '\\';
+#else
+    const char sep = '/';
+#endif
+    while (!b.empty() && b[b.size() - 1] == sep) b.erase(b.size() - 1);
+    while (!r.empty() && r[0] == sep) r.erase(0, 1);
+    return b + sep + r;
 }
 
 std::string ToLowerAscii(const std::string& s) {
@@ -128,14 +160,14 @@ std::string TrimAscii(const std::string& s) {
 
 std::string BaseName(const std::string& path) {
     std::string n = NormalizeSlashes(path);
-    size_t pos = n.find_last_of('\\');
+    size_t pos = n.find_last_of("\\/");
     if (pos == std::string::npos) return n;
     return n.substr(pos + 1);
 }
 
 std::string DirName(const std::string& path) {
     std::string n = NormalizeSlashes(path);
-    size_t pos = n.find_last_of('\\');
+    size_t pos = n.find_last_of("\\/");
     if (pos == std::string::npos) return "";
     return n.substr(0, pos);
 }
@@ -198,18 +230,18 @@ std::string FormatSizeHuman(u64 bytes) {
         ++idx;
     }
     if (idx >= 3) {
-        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.2f %s", val, units[idx]);
+        C360_SNPRINTF(buf, sizeof(buf), "%.2f %s", val, units[idx]);
     } else if (idx >= 1) {
-        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%.1f %s", val, units[idx]);
+        C360_SNPRINTF(buf, sizeof(buf), "%.1f %s", val, units[idx]);
     } else {
-        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%llu B", static_cast<unsigned long long>(bytes));
+        C360_SNPRINTF(buf, sizeof(buf), C360_PRIu64 " B", static_cast<u64>(bytes));
     }
     return std::string(buf);
 }
 
 std::string FormatHexU32(u32 value) {
     char buf[16];
-    _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%08X", value);
+    C360_SNPRINTF(buf, sizeof(buf), "%08X", value);
     return std::string(buf);
 }
 
@@ -248,7 +280,13 @@ bool EnsureDir(const std::string& path) {
     std::string accum;
     for (size_t i = 0; i < norm.size(); ++i) {
         accum.push_back(norm[i]);
-        if (norm[i] == '\\' && accum.size() > 3) {
+        bool is_sep = (norm[i] == '\\' || norm[i] == '/');
+#if defined(_XBOX) || defined(_WIN32)
+        size_t min_prefix = 3;
+#else
+        size_t min_prefix = 1;
+#endif
+        if (is_sep && accum.size() > min_prefix) {
             std::string sub = accum.substr(0, accum.size() - 1);
             if (!DirExists(sub)) {
 #if defined(_XBOX) || defined(_WIN32)
@@ -265,6 +303,58 @@ bool EnsureDir(const std::string& path) {
     mkdir(norm.c_str(), 0755);
 #endif
     return DirExists(norm);
+}
+
+bool DeleteFilePath(const std::string& path) {
+    std::string norm = NormalizeSlashes(path);
+    if (!FileExists(norm)) return true;
+#if defined(_XBOX) || defined(_WIN32)
+    SetFileAttributesA(norm.c_str(), FILE_ATTRIBUTE_NORMAL);
+    return DeleteFileA(norm.c_str()) != 0;
+#else
+    return std::remove(norm.c_str()) == 0;
+#endif
+}
+
+bool AtomicWriteTextFile(const std::string& path, const std::string& content) {
+    std::string norm = NormalizeSlashes(path);
+    std::string parent = DirName(norm);
+    if (!parent.empty()) EnsureDir(parent);
+
+    std::string tmp_path = norm + ".tmp";
+    {
+        std::ofstream ofs(tmp_path.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) return false;
+        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            DeleteFilePath(tmp_path);
+            return false;
+        }
+    }
+
+#if defined(_XBOX) || defined(_WIN32)
+    // Xbox 360 FATX / FAT32 MoveFileA fails if destination exists; remove destination first
+    if (FileExists(norm)) {
+        DeleteFilePath(norm);
+    }
+    if (MoveFileA(tmp_path.c_str(), norm.c_str()) != 0) {
+        return true;
+    }
+    // Fallback direct write if rename fails on unusual filesystem
+    DeleteFilePath(tmp_path);
+    std::ofstream fallback(norm.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!fallback.is_open()) return false;
+    fallback.write(content.data(), static_cast<std::streamsize>(content.size()));
+    return fallback.good();
+#else
+    if (std::rename(tmp_path.c_str(), norm.c_str()) == 0) {
+        return true;
+    }
+    DeleteFilePath(tmp_path);
+    return false;
+#endif
 }
 
 #if defined(_XBOX) || defined(_WIN32)
@@ -304,7 +394,27 @@ bool ListDirectory(const std::string& dir_path, std::vector<DirEntry>& out_entri
     FindClose(h);
     return true;
 #else
-    return false;
+    std::string base = NormalizeSlashes(dir_path);
+    if (base.empty()) return false;
+    DIR* dp = opendir(base.c_str());
+    if (!dp) return false;
+    struct dirent* ent = NULL;
+    while ((ent = readdir(dp)) != NULL) {
+        std::string name(ent->d_name);
+        if (name == "." || name == "..") continue;
+        DirEntry e;
+        e.name = name;
+        e.full_path = JoinPath(base, name);
+        struct stat st;
+        if (stat(e.full_path.c_str(), &st) == 0) {
+            e.is_dir = S_ISDIR(st.st_mode);
+            e.size_bytes = e.is_dir ? 0ULL : static_cast<u64>(st.st_size);
+            e.mtime_unix = st.st_mtime > 0 ? static_cast<u64>(st.st_mtime) : 0ULL;
+        }
+        out_entries.push_back(e);
+    }
+    closedir(dp);
+    return true;
 #endif
 }
 
@@ -351,6 +461,27 @@ bool ExtractJsonIntField(const std::string& json_text, const char* key, int& out
     long val = std::strtol(json_text.c_str() + start, &endptr, 10);
     if (endptr == json_text.c_str() + start) return false;
     out_value = static_cast<int>(val);
+    return true;
+}
+
+bool ExtractJsonU64Field(const std::string& json_text, const char* key, u64& out_value) {
+    std::string pattern = std::string("\"") + key + "\"";
+    size_t pos = json_text.find(pattern);
+    if (pos == std::string::npos) return false;
+    pos = json_text.find(':', pos + pattern.size());
+    if (pos == std::string::npos) return false;
+    size_t start = pos + 1;
+    while (start < json_text.size() && std::isspace(static_cast<unsigned char>(json_text[start]))) {
+        ++start;
+    }
+    if (start >= json_text.size() || !std::isdigit(static_cast<unsigned char>(json_text[start]))) return false;
+    u64 val = 0;
+    size_t i = start;
+    while (i < json_text.size() && std::isdigit(static_cast<unsigned char>(json_text[i]))) {
+        val = val * 10ULL + static_cast<u64>(json_text[i] - '0');
+        ++i;
+    }
+    out_value = val;
     return true;
 }
 
@@ -402,6 +533,8 @@ static void QueryDriveSpace(const std::string& root_path, u64& out_free, u64& ou
         out_free = avail.QuadPart;
         out_total = total.QuadPart;
     }
+#else
+    (void)root_path;
 #endif
 }
 
@@ -484,6 +617,39 @@ bool LoadTxbmFromDrives(const std::vector<MountedDriveInfo>& drives, TxbmConfig&
     return false;
 }
 
+static void ExtractJsonStringArrayPreserveCase(const std::string& obj_text, const char* key, std::vector<std::string>& out_arr) {
+    out_arr.clear();
+    std::string pattern = std::string("\"") + key + "\"";
+    size_t pos = obj_text.find(pattern);
+    if (pos == std::string::npos) return;
+    size_t open_b = obj_text.find('[', pos + pattern.size());
+    if (open_b == std::string::npos) return;
+    size_t close_b = obj_text.find(']', open_b + 1);
+    if (close_b == std::string::npos) return;
+
+    size_t cur = open_b + 1;
+    while (cur < close_b) {
+        size_t q1 = obj_text.find('"', cur);
+        if (q1 == std::string::npos || q1 >= close_b) break;
+        std::string item;
+        size_t i = q1 + 1;
+        for (; i < close_b; ++i) {
+            char c = obj_text[i];
+            if (c == '\\' && i + 1 < close_b) {
+                char nxt = obj_text[++i];
+                if (nxt == '\\' || nxt == '"' || nxt == '/') item.push_back(nxt);
+                else item.push_back(nxt);
+            } else if (c == '"') {
+                break;
+            } else {
+                item.push_back(c);
+            }
+        }
+        if (!item.empty()) out_arr.push_back(item);
+        cur = i + 1;
+    }
+}
+
 bool LoadDashboardSettings(const std::string& dash_dir, DashboardSettings& out_settings) {
     out_settings = DashboardSettings();
     std::string cfg_path = JoinPath(dash_dir, "dashboard.json");
@@ -500,6 +666,19 @@ bool LoadDashboardSettings(const std::string& dash_dir, DashboardSettings& out_s
     ExtractJsonStringField(text, "sort_mode", out_settings.sort_mode);
     ExtractJsonStringField(text, "last_item_id", out_settings.last_item_id);
     ExtractJsonStringField(text, "salvia_handoff_path", out_settings.salvia_handoff_path);
+    ExtractJsonBoolField(text, "salvia_auto_resume", out_settings.salvia_auto_resume);
+    ExtractJsonBoolField(text, "auto_scrape_covers", out_settings.auto_scrape_covers);
+    ExtractJsonStringArrayPreserveCase(text, "custom_scan_paths", out_settings.custom_scan_paths);
+    ExtractJsonStringArrayPreserveCase(text, "custom_categories", out_settings.custom_categories);
+    ExtractJsonBoolField(text, "ftp_enabled", out_settings.ftp_enabled);
+    ExtractJsonIntField(text, "ftp_port", out_settings.ftp_port);
+    ExtractJsonStringField(text, "ftp_user", out_settings.ftp_user);
+    ExtractJsonStringField(text, "ftp_pass", out_settings.ftp_pass);
+    ExtractJsonBoolField(text, "fan_manual_override", out_settings.fan_manual_override);
+    ExtractJsonIntField(text, "fan_manual_percent", out_settings.fan_manual_percent);
+    ExtractJsonIntField(text, "fan_target_cpu_c", out_settings.fan_target_cpu_c);
+    ExtractJsonIntField(text, "fan_target_gpu_c", out_settings.fan_target_gpu_c);
+    ExtractJsonIntField(text, "fan_target_edram_c", out_settings.fan_target_edram_c);
     ExtractJsonBoolField(text, "enabled", out_settings.companion_enabled);
     ExtractJsonStringField(text, "host", out_settings.companion_host);
     ExtractJsonIntField(text, "port", out_settings.companion_port);
@@ -522,6 +701,29 @@ bool SaveDashboardSettings(const std::string& dash_dir, const DashboardSettings&
     ofs << "  \"sort_mode\": \"" << EscapeJsonString(s.sort_mode) << "\",\n";
     ofs << "  \"last_item_id\": \"" << EscapeJsonString(s.last_item_id) << "\",\n";
     ofs << "  \"salvia_handoff_path\": \"" << EscapeJsonString(s.salvia_handoff_path) << "\",\n";
+    ofs << "  \"salvia_auto_resume\": " << (s.salvia_auto_resume ? "true" : "false") << ",\n";
+    ofs << "  \"auto_scrape_covers\": " << (s.auto_scrape_covers ? "true" : "false") << ",\n";
+    ofs << "  \"custom_scan_paths\": [";
+    for (size_t i = 0; i < s.custom_scan_paths.size(); ++i) {
+        if (i > 0) ofs << ", ";
+        ofs << "\"" << EscapeJsonString(s.custom_scan_paths[i]) << "\"";
+    }
+    ofs << "],\n";
+    ofs << "  \"custom_categories\": [";
+    for (size_t i = 0; i < s.custom_categories.size(); ++i) {
+        if (i > 0) ofs << ", ";
+        ofs << "\"" << EscapeJsonString(s.custom_categories[i]) << "\"";
+    }
+    ofs << "],\n";
+    ofs << "  \"ftp_enabled\": " << (s.ftp_enabled ? "true" : "false") << ",\n";
+    ofs << "  \"ftp_port\": " << s.ftp_port << ",\n";
+    ofs << "  \"ftp_user\": \"" << EscapeJsonString(s.ftp_user) << "\",\n";
+    ofs << "  \"ftp_pass\": \"" << EscapeJsonString(s.ftp_pass) << "\",\n";
+    ofs << "  \"fan_manual_override\": " << (s.fan_manual_override ? "true" : "false") << ",\n";
+    ofs << "  \"fan_manual_percent\": " << s.fan_manual_percent << ",\n";
+    ofs << "  \"fan_target_cpu_c\": " << s.fan_target_cpu_c << ",\n";
+    ofs << "  \"fan_target_gpu_c\": " << s.fan_target_gpu_c << ",\n";
+    ofs << "  \"fan_target_edram_c\": " << s.fan_target_edram_c << ",\n";
     ofs << "  \"companion\": {\n";
     ofs << "    \"enabled\": " << (s.companion_enabled ? "true" : "false") << ",\n";
     ofs << "    \"host\": \"" << EscapeJsonString(s.companion_host) << "\",\n";
@@ -619,6 +821,7 @@ bool LoadConsoleManifest(const std::string& consoles_json_path, std::vector<Cons
         def.key = key;
         ExtractJsonStringField(block, "name", def.name);
         ExtractJsonStringField(block, "folder", def.folder);
+        ExtractJsonStringField(block, "salvia_core", def.salvia_core);
         ExtractJsonBoolField(block, "keep_zip_as_rom", def.keep_zip_as_rom);
 
         std::string group;
@@ -664,37 +867,53 @@ void PopulateFallbackConsoles(std::vector<ConsoleDefinition>& out_consoles) {
         const char* key;
         const char* name;
         const char* subdir;
+        const char* core;
         const char* exts;
         bool zip_rom;
     };
     static const FallbackRow kRows[] = {
-        { "xbox360",    "Xbox 360",          "",           ".xex,.iso",              false },
-        { "xbox_og",    "Original Xbox",     "",           ".xbe,.iso",              false },
-        { "nes",        "NES",               "nes",        ".nes,.unf,.fds,.zip",    false },
-        { "snes",       "SNES",              "snes",       ".sfc,.smc,.swc,.fig",    false },
-        { "n64",        "Nintendo 64",       "n64",        ".z64,.n64,.v64",         false },
-        { "gb",         "Game Boy / Color",  "gb",         ".gb,.gbc,.sgb",          false },
-        { "gba",        "Game Boy Advance",  "gba",        ".gba",                   false },
-        { "megadrive",  "Sega Genesis",      "megadrive",  ".md,.gen,.bin,.smd",     false },
-        { "sega_cd",    "Sega CD",           "sega_cd",    ".cue,.chd,.iso",         false },
-        { "sega32x",    "Sega 32X",          "sega32x",    ".32x,.bin",              false },
-        { "mastersystem","Master System",    "mastersystem",".sms,.sg",              false },
-        { "gamegear",   "Game Gear",         "gamegear",   ".gg",                    false },
-        { "ps1",        "PlayStation 1",     "ps1",        ".cue,.chd,.pbp,.m3u,.iso",false },
-        { "pce",        "PC Engine / TG-16", "pce",        ".pce,.sgx",              false },
-        { "pce_cd",     "PC Engine CD",      "pce_cd",     ".cue,.chd",              false },
-        { "arcade",     "Arcade (FBNeo)",    "arcade",     ".zip",                   true  },
-        { "mame2003",   "MAME 2003-Plus",    "mame2003",   ".zip",                   true  },
-        { "neo_geo_cd", "Neo Geo CD",        "neo_geo_cd", ".cue,.chd",              false },
-        { "ngp_beetle", "Neo Geo Pocket",    "ngp_beetle", ".ngp,.ngc,.zip",         true  },
-        { "atari2600",  "Atari 2600",        "atari2600",  ".a26,.bin",              false },
-        { "atari7800",  "Atari 7800",        "atari7800",  ".a78,.bin",              false },
-        { "atarilynx",  "Atari Lynx",        "atarilynx",  ".lnx",                   false },
-        { "wonderswan", "WonderSwan",        "wonderswan", ".ws,.wsc",               false },
-        { "virtualboy", "Virtual Boy",       "virtualboy", ".vb",                    false },
-        { "coleco",     "ColecoVision",      "coleco",     ".col,.rom",              false },
-        { "dos",        "MS-DOS",            "dos",        ".exe,.com,.bat,.zip",    true  },
-        { "prboom",     "Doom (PrBoom)",     "prboom",     ".wad",                   false },
+        { "xbox360",        "Xbox 360",                   "",                 "",                              ".xex,.iso",               false },
+        { "xbox_og",        "Original Xbox",              "",                 "",                              ".xbe,.iso",               false },
+        { "3do",            "3DO",                        "3do",              "opera_libretro",                ".iso,.bin,.cue,.chd",     false },
+        { "amiga500",       "Amiga 500",                  "amiga500",         "puae_libretro",                 ".adf,.hdf,.lha,.zip",     false },
+        { "amiga1200",      "Amiga 1200",                 "amiga1200",        "puae_libretro",                 ".adf,.hdf,.lha,.zip",     false },
+        { "amigacd32",      "Amiga CD32",                 "amigacd32",        "puae_libretro",                 ".cue,.iso,.chd,.lha",     false },
+        { "atari800",       "Atari 8-bit",                "atari800",         "atari800_libretro",             ".atr,.xfd,.car,.zip",     false },
+        { "atari2600",      "Atari 2600",                 "atari2600",        "stella2014_libretro",           ".a26,.bin,.zip",          false },
+        { "atari5200",      "Atari 5200",                 "atari5200",        "atari800_libretro",             ".a52,.bin,.zip",          false },
+        { "atarilynx",      "Atari Lynx",                 "atarilynx",        "handy_libretro",                ".lnx,.lyx,.zip",          false },
+        { "c64",            "Commodore 64",               "c64",              "vice_x64_libretro",             ".d64,.t64,.prg,.zip",     false },
+        { "cannonball",     "Cannonball",                 "cannonball",       "cannonball_libretro",           ".game",                   false },
+        { "dos",            "MS-DOS",                     "dos",              "dosbox_pure_libretro",          ".zip,.dosz,.exe,.com,.bat", true },
+        { "arcade",         "Arcade (FBNeo)",             "fbneo",            "fbneo_libretro",                ".zip,.7z,.cue,.chd",      true  },
+        { "neo_geo_cd",     "NeoGeo CD (FBNeo)",          "fbneo/neocd",      "fbneo_libretro",                ".cue,.ccd,.chd",          false },
+        { "fbneo_megadrive","Megadrive (FBNeo)",          "fbneo/megadrive",  "fbneo_libretro",                ".zip",                    true  },
+        { "gb",             "Game Boy / Color",           "gb",               "gambatte_libretro",             ".gb,.gbc,.dmg,.zip",      false },
+        { "gba",            "Game Boy Advance",           "gba",              "vba_next_libretro",             ".gba,.zip",               false },
+        { "megadrive",      "Megadrive / Genesis",        "Genesis",          "genesis_plus_gx_libretro",      ".md,.gen,.bin,.smd,.zip", false },
+        { "gamegear",       "Game Gear",                  "gg",               "genesis_plus_gx_libretro",      ".gg,.zip",                false },
+        { "mame2003",       "M.A.M.E (2003)",             "mame2003/roms",    "mame2003_plus_libretro",        ".zip",                    true  },
+        { "sega_cd",        "Sega CD",                    "megacd",           "genesis_plus_gx_libretro",      ".cue,.chd,.iso,.m3u",     false },
+        { "msx",            "MSX (FBNeo)",                "msx",              "fbneo_libretro",                ".zip",                    true  },
+        { "msx2",           "MSX2 (BlueMSX)",             "msx2",             "bluemsx_libretro",              ".rom,.mx1,.mx2,.dsk,.zip",false },
+        { "n64",            "Nintendo 64",                "n64",              "mupen64plus_next_libretro",     ".z64,.n64,.zip",          false },
+        { "nes",            "Nintendo NES / Famicom",     "nes",              "fceumm_libretro",               ".nes,.fds,.unf,.zip",     false },
+        { "ngp",            "NeoGeo Pocket (FBNeo)",      "ngp",              "fbneo_libretro",                ".zip",                    true  },
+        { "ngp_beetle",     "NeoGeo Pocket (Beetle)",     "ngp-beetle",       "mednafen_ngp_libretro",         ".ngp,.ngc,.ngpc,.zip",    false },
+        { "pce",            "PC Engine / TG-16",          "pce",              "mednafen_pce_fast_libretro",    ".pce,.zip",               false },
+        { "pce_cd",         "PC Engine CD",               "pcecd",            "mednafen_pce_fast_libretro",    ".cue,.chd,.m3u,.pce",     false },
+        { "pcfx",           "PC-FX / SuperGrafx",         "pcfx",             "mednafen_supergrafx_libretro",  ".pce,.sgx,.zip",          false },
+        { "prboom",         "Doom Engine (PrBoom)",       "prboom",           "prboom_libretro",               ".wad",                    false },
+        { "ps1",            "PlayStation 1",              "psx",              "pcsx_rearmed_libretro",         ".cue,.chd,.pbp,.m3u,.iso,.bin", false },
+        { "quake",          "Quake 1 Engine",             "quake",            "tyrquake_libretro",             ".pak",                    false },
+        { "scummvm",        "SCUMMVM",                    "scummvm",          "scummvm_libretro",              ".scummvm,.svm",           false },
+        { "sega32x",        "Sega 32X",                   "sega32x",          "picodrive_libretro",            ".32x,.zip",               false },
+        { "mastersystem",   "Master System / SG-1000",    "sms",              "genesis_plus_gx_libretro",      ".sms,.sg,.zip",           false },
+        { "snes",           "Super Nintendo",             "snes",             "snes9x_libretro",               ".sfc,.smc,.swc,.fig,.zip",false },
+        { "spectrum",       "ZX Spectrum (FBNeo)",        "spectrum",         "fbneo_libretro",                ".zip",                    true  },
+        { "virtualboy",     "Virtual Boy",                "virtualboy",       "mednafen_vb_libretro",          ".vb,.vboy,.zip",          false },
+        { "wonderswan",     "WonderSwan / Color",         "wonderswan",       "mednafen_wswan_libretro",       ".ws,.wsc,.zip",           false },
+        { "x68000",         "Sharp X68000",               "x68000",           "px68k_libretro",                ".dim,.hdf,.m3u,.xdf",     false },
     };
 
     const size_t n = sizeof(kRows) / sizeof(kRows[0]);
@@ -704,6 +923,7 @@ void PopulateFallbackConsoles(std::vector<ConsoleDefinition>& out_consoles) {
         c.name = kRows[i].name;
         c.folder = kRows[i].subdir;
         c.roms_subdir = kRows[i].subdir;
+        c.salvia_core = kRows[i].core;
         c.is_salvia = (kRows[i].subdir[0] != '\0');
         c.keep_zip_as_rom = kRows[i].zip_rom;
 

@@ -225,11 +225,118 @@ def encode_ico_dib(size, rgba):
     return bih + bytes(xor_mask) + bytes(and_mask)
 
 
+def _paeth(a, b, c):
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def _decode_rgba_png(png_path):
+    """Pure-stdlib RGBA8 PNG decoder (supports non-interlaced 8-bit RGB/RGBA PNGs)."""
+    with open(png_path, 'rb') as f:
+        data = f.read()
+    if data[:8] != b'\x89PNG\r\n\x1a\n':
+        return None
+    pos = 8
+    w = h = bpp = 0
+    ctype = 0
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        ln, tag = struct.unpack_from('>I4s', data, pos)
+        payload = data[pos + 8:pos + 8 + ln]
+        pos += 12 + ln
+        if tag == b'IHDR':
+            w, h, bit_depth, ctype, comp, filt, interlace = struct.unpack('>IIBBBBB', payload)
+            if bit_depth != 8 or ctype not in (2, 6) or interlace != 0:
+                return None
+            bpp = 4 if ctype == 6 else 3
+        elif tag == b'IDAT':
+            idat.extend(payload)
+        elif tag == b'IEND':
+            break
+    if not w or not h or not idat:
+        return None
+    raw = zlib.decompress(bytes(idat))
+    stride = w * bpp
+    recon = bytearray(h * stride)
+    in_off = 0
+    for y in range(h):
+        ftype = raw[in_off]
+        in_off += 1
+        row_start = y * stride
+        prev_start = (y - 1) * stride
+        for x in range(stride):
+            v = raw[in_off + x]
+            a = recon[row_start + x - bpp] if x >= bpp else 0
+            b = recon[prev_start + x] if y > 0 else 0
+            c = recon[prev_start + x - bpp] if (y > 0 and x >= bpp) else 0
+            if ftype == 0:
+                r = v
+            elif ftype == 1:
+                r = (v + a) & 0xFF
+            elif ftype == 2:
+                r = (v + b) & 0xFF
+            elif ftype == 3:
+                r = (v + ((a + b) >> 1)) & 0xFF
+            elif ftype == 4:
+                r = (v + _paeth(a, b, c)) & 0xFF
+            else:
+                return None
+            recon[row_start + x] = r
+        in_off += stride
+    if bpp == 4:
+        return w, h, bytes(recon)
+    rgba = bytearray(w * h * 4)
+    for i in range(w * h):
+        rgba[i * 4:i * 4 + 3] = recon[i * 3:i * 3 + 3]
+        rgba[i * 4 + 3] = 255
+    return w, h, bytes(rgba)
+
+
+def _downscale_rgba(src_w, src_h, src_rgba, dst_sz):
+    """Area-averaged RGBA box downscaler for crisp multi-resolution Windows ICO sizes."""
+    out = bytearray(dst_sz * dst_sz * 4)
+    sx = src_w / float(dst_sz)
+    sy = src_h / float(dst_sz)
+    for dy in range(dst_sz):
+        y0 = int(dy * sy)
+        y1 = max(y0 + 1, min(src_h, int((dy + 1) * sy)))
+        for dx in range(dst_sz):
+            x0 = int(dx * sx)
+            x1 = max(x0 + 1, min(src_w, int((dx + 1) * sx)))
+            r = g = b = a = cnt = 0
+            for yy in range(y0, y1):
+                row_off = yy * src_w * 4
+                for xx in range(x0, x1):
+                    idx = row_off + xx * 4
+                    aa = src_rgba[idx + 3]
+                    r += src_rgba[idx] * aa
+                    g += src_rgba[idx + 1] * aa
+                    b += src_rgba[idx + 2] * aa
+                    a += aa
+                    cnt += 1
+            o = (dy * dst_sz + dx) * 4
+            if a > 0 and cnt > 0:
+                out[o]     = min(255, int(r / a))
+                out[o + 1] = min(255, int(g / a))
+                out[o + 2] = min(255, int(b / a))
+                out[o + 3] = min(255, int(a / cnt))
+    return bytes(out)
+
+
 def generate_ico(output_path):
     sizes = (16, 32, 48, 64, 128, 256)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    master_png = os.path.join(repo_root, 'static', 'app_icon.png')
+    decoded = _decode_rgba_png(master_png) if os.path.isfile(master_png) else None
+
     images = []
     for sz in sizes:
-        rgba = render_rgba(sz)
+        rgba = _downscale_rgba(decoded[0], decoded[1], decoded[2], sz) if decoded else render_rgba(sz)
         # Use 32-bit DIB for classic small sizes (max Win32/tray compatibility) and PNG for hi-res
         payload = encode_ico_dib(sz, rgba) if sz <= 64 else encode_png(sz, rgba)
         images.append((sz, payload))

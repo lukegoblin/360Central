@@ -69,7 +69,8 @@
         "3do"
       ],
       "folder": "3do",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "opera_libretro"
     },
     "amiga500": {
       "name": "Amiga 500",
@@ -125,7 +126,8 @@
       ],
       "folder": "amiga500",
       "group": "salvia",
-      "keep_multi_file_archive": true
+      "keep_multi_file_archive": true,
+      "salvia_core": "puae_libretro"
     },
     "amiga1200": {
       "name": "Amiga 1200",
@@ -181,7 +183,8 @@
       ],
       "folder": "amiga1200",
       "group": "salvia",
-      "keep_multi_file_archive": true
+      "keep_multi_file_archive": true,
+      "salvia_core": "puae_libretro"
     },
     "amigacd32": {
       "name": "Amiga CD32",
@@ -237,7 +240,8 @@
       ],
       "folder": "amigacd32",
       "group": "salvia",
-      "keep_multi_file_archive": true
+      "keep_multi_file_archive": true,
+      "salvia_core": "puae_libretro"
     },
     "atari800": {
       "name": "Atari 8-bit",
@@ -277,7 +281,8 @@
         "atari 8-bit"
       ],
       "folder": "atari800",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "atari800_libretro"
     },
     "atari2600": {
       "name": "Atari 2600",
@@ -298,7 +303,8 @@
         "atari 2600"
       ],
       "folder": "atari2600",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "stella2014_libretro"
     },
     "atari5200": {
       "name": "Atari 5200",
@@ -337,7 +343,8 @@
         "atari 5200"
       ],
       "folder": "atari5200",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "atari800_libretro"
     },
     "atarilynx": {
       "name": "Atari Lynx",
@@ -360,7 +367,8 @@
         "atari lynx"
       ],
       "folder": "atarilynx",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "handy_libretro"
     },
     "c64": {
       "name": "Commodore 64",
@@ -392,7 +400,8 @@
         "c64"
       ],
       "folder": "c64",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "vice_x64_libretro"
     },
     "cannonball": {
       "name": "Cannonball",
@@ -409,7 +418,8 @@
         "cannonball"
       ],
       "folder": "cannonball",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "cannonball_libretro"
     },
     "dos": {
       "name": "MS-DOS",
@@ -457,7 +467,8 @@
       ],
       "folder": "dos",
       "group": "salvia",
-      "keep_multi_file_archive": true
+      "keep_multi_file_archive": true,
+      "salvia_core": "dosbox_pure_libretro"
     },
     "arcade": {
       "name": "Arcade (FBNeo)",
@@ -482,7 +493,8 @@
       ],
       "folder": "fbneo",
       "group": "salvia",
-      "keep_zip_as_rom": true
+      "keep_zip_as_rom": true,
+      "salvia_core": "fbneo_libretro"
     },
     "neo_geo_cd": {
       "name": "NeoGeo CD (FBNeo)",
@@ -503,7 +515,8 @@
         "neo geo cd"
       ],
       "folder": "fbneo/neocd",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "fbneo_libretro"
     },
     "fbneo_megadrive": {
       "name": "Megadrive (FBNeo)",
@@ -520,7 +533,8 @@
       ],
       "folder": "fbneo/megadrive",
       "group": "salvia",
-      "keep_zip_as_rom": true
+      "keep_zip_as_rom": true,
+      "salvia_core": "fbneo_libretro"
     },
     "gb": {
       "name": "Game Boy / Color",
@@ -543,7 +557,8 @@
         "game boy color"
       ],
       "folder": "gb",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "gambatte_libretro"
     },
     "gba": {
       "name": "Game Boy Advance",
@@ -561,7 +576,8 @@
         "gba"
       ],
       "folder": "gba",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "vba_next_libretro"
     },
     "megadrive": {
       "name": "Megadrive / Genesis",
@@ -594,7 +610,8 @@
         "sega megadrive"
       ],
       "folder": "Genesis",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "genesis_plus_gx_libretro"
     },
     "gamegear": {
       "name": "Game Gear",
@@ -611,7 +628,8 @@
         "game gear"
       ],
       "folder": "gg",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "genesis_plus_gx_libretro"
     },
     "mame2003": {
       "name": "M.A.M.E (2003)",
@@ -629,7 +647,8 @@
       ],
       "folder": "mame2003/roms",
       "group": "salvia",
-      "keep_zip_as_rom": true
+      "keep_zip_as_rom": true,
+      "salvia_core": "mame2003_plus_libretro"
     },
     "sega_cd": {
       "name": "Sega CD",
@@ -656,7 +675,8 @@
         "megacd"
       ],
       "folder": "megacd",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "genesis_plus_gx_libretro"
     },
     "msx": {
       "name": "MSX (FBNeo)",
@@ -673,7 +693,8 @@
       ],
       "folder": "msx",
       "group": "salvia",
-      "keep_zip_as_rom": true
+      "keep_zip_as_rom": true,
+      "salvia_core": "fbneo_libretro"
     },
     "msx2": {
       "name": "MSX / MSX2 / MSX2+ (BlueMSX)",
@@ -711,7 +732,8 @@
         "msx"
       ],
       "folder": "msx2",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "bluemsx_libretro"
     },
     "n64": {
       "name": "Nintendo 64",
@@ -731,7 +753,8 @@
         "n64"
       ],
       "folder": "n64",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "mupen64plus_next_libretro"
     },
     "nes": {
       "name": "Nintendo NES / Famicom",
@@ -756,7 +779,8 @@
         "famicom"
       ],
       "folder": "nes",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "fceumm_libretro"
     },
     "ngp": {
       "name": "NeoGeo Pocket (FBNeo)",
@@ -773,7 +797,8 @@
       ],
       "folder": "ngp",
       "group": "salvia",
-      "keep_zip_as_rom": true
+      "keep_zip_as_rom": true,
+      "salvia_core": "fbneo_libretro"
     },
     "ngp_beetle": {
       "name": "NeoGeo Pocket (Beetle)",
@@ -797,7 +822,8 @@
         "neo geo pocket"
       ],
       "folder": "ngp-beetle",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "mednafen_ngp_libretro"
     },
     "pce": {
       "name": "PC Engine / TurboGrafx-16",
@@ -815,7 +841,8 @@
         "turbografx"
       ],
       "folder": "pce",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "mednafen_pce_fast_libretro"
     },
     "pce_cd": {
       "name": "PC Engine CD / TurboGrafx-CD",
@@ -843,7 +870,8 @@
         "turbografx cd"
       ],
       "folder": "pcecd",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "mednafen_pce_fast_libretro"
     },
     "pcfx": {
       "name": "PC-FX / SuperGrafx",
@@ -864,7 +892,8 @@
         "supergrafx"
       ],
       "folder": "pcfx",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "mednafen_supergrafx_libretro"
     },
     "prboom": {
       "name": "Doom Engine (PrBoom)",
@@ -881,7 +910,8 @@
         "prboom"
       ],
       "folder": "prboom",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "prboom_libretro"
     },
     "ps1": {
       "name": "PlayStation 1",
@@ -916,7 +946,8 @@
         "playstation"
       ],
       "folder": "psx",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "pcsx_rearmed_libretro"
     },
     "quake": {
       "name": "Quake 1 Engine",
@@ -932,7 +963,8 @@
         "quake"
       ],
       "folder": "quake",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "tyrquake_libretro"
     },
     "scummvm": {
       "name": "SCUMMVM",
@@ -951,7 +983,8 @@
         "scumm"
       ],
       "folder": "scummvm",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "scummvm_libretro"
     },
     "sega32x": {
       "name": "Sega 32X",
@@ -969,7 +1002,8 @@
         "sega32x"
       ],
       "folder": "sega32x",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "picodrive_libretro"
     },
     "mastersystem": {
       "name": "Master System / SG-1000",
@@ -991,7 +1025,8 @@
         "sg-1000"
       ],
       "folder": "sms",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "genesis_plus_gx_libretro"
     },
     "snes": {
       "name": "Super Nintendo / Super Famicom",
@@ -1024,7 +1059,8 @@
         "super famicom"
       ],
       "folder": "snes",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "snes9x_libretro"
     },
     "spectrum": {
       "name": "ZX Spectrum (FBNeo)",
@@ -1041,7 +1077,8 @@
       ],
       "folder": "spectrum",
       "group": "salvia",
-      "keep_zip_as_rom": true
+      "keep_zip_as_rom": true,
+      "salvia_core": "fbneo_libretro"
     },
     "virtualboy": {
       "name": "Virtual Boy",
@@ -1062,7 +1099,8 @@
         "virtual boy"
       ],
       "folder": "virtualboy",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "mednafen_vb_libretro"
     },
     "wonderswan": {
       "name": "WonderSwan / Color",
@@ -1082,7 +1120,8 @@
         "wonder swan"
       ],
       "folder": "wonderswan",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "mednafen_wswan_libretro"
     },
     "x68000": {
       "name": "Sharp X68000",
@@ -1119,7 +1158,8 @@
         "sharp x68000"
       ],
       "folder": "x68000",
-      "group": "salvia"
+      "group": "salvia",
+      "salvia_core": "px68k_libretro"
     }
   }
 }

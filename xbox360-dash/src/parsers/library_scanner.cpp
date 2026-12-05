@@ -1,4 +1,5 @@
 #include "library_scanner.h"
+#include "launcher/multi_disc.h"
 #include "stfs_parser.h"
 #include "xex_xbe_parser.h"
 
@@ -439,7 +440,8 @@ void ScanAllMountedDrives(
     const TxbmConfig& txbm,
     const std::vector<ConsoleDefinition>& consoles,
     std::vector<LibraryItem>& out_items,
-    ScanProgress* progress_out
+    ScanProgress* progress_out,
+    const std::vector<std::string>* custom_scan_paths
 ) {
     out_items.clear();
     if (progress_out) {
@@ -465,7 +467,9 @@ void ScanAllMountedDrives(
         ScanStfsContentTree(root, JoinPath(root, txbm.content_path), assets_dir, out_items, dlc_counts, tu_counts);
 
         if (progress_out) progress_out->current_stage = "Scanning Xbox 360 Games (" + root + ")";
-        ScanXbox360GamesFolder(root, JoinPath(root, txbm.xbox360_games_path), assets_dir, out_items);
+        std::string games360_dir = JoinPath(root, txbm.xbox360_games_path);
+        ScanStfsContentTree(root, games360_dir, assets_dir, out_items, dlc_counts, tu_counts);
+        ScanXbox360GamesFolder(root, games360_dir, assets_dir, out_items);
 
         if (progress_out) progress_out->current_stage = "Scanning Original Xbox (" + root + ")";
         ScanXboxOgFolder(root, JoinPath(root, txbm.xbox_og_path), assets_dir, out_items);
@@ -496,6 +500,28 @@ void ScanAllMountedDrives(
         }
     }
 
+    // Scan user-configured custom scan paths (GOD / loose .xex / OG Xbox .xbe / homebrew)
+    if (custom_scan_paths && !custom_scan_paths->empty()) {
+        std::string fallback_root = !txbm.source_drive.empty()
+            ? txbm.source_drive
+            : (!drives.empty() ? drives[0].mount_name : "");
+        std::string assets_dir = !fallback_root.empty()
+            ? JoinPath(fallback_root, txbm.assets_cache_path)
+            : "";
+        for (size_t p = 0; p < custom_scan_paths->size(); ++p) {
+            std::string cpath = TrimAscii((*custom_scan_paths)[p]);
+            if (cpath.empty() || !DirExists(cpath)) continue;
+            if (progress_out) {
+                progress_out->current_stage = "Scanning custom path: " + BaseName(cpath);
+                progress_out->folders_scanned += 1;
+            }
+            ScanStfsContentTree(fallback_root, cpath, assets_dir, out_items, dlc_counts, tu_counts);
+            ScanXbox360GamesFolder(fallback_root, cpath, assets_dir, out_items);
+            ScanXboxOgFolder(fallback_root, cpath, assets_dir, out_items);
+            ScanHomebrewFolder(fallback_root, cpath, assets_dir, out_items);
+        }
+    }
+
     // Attach DLC and Title Update counts back onto their parent Xbox 360 / XBLA titles
     for (size_t i = 0; i < out_items.size(); ++i) {
         if (out_items[i].title_id != 0 &&
@@ -507,10 +533,13 @@ void ScanAllMountedDrives(
         }
     }
 
+    // Collapse multi-disc Xbox 360 games and multi-disc Retro sets (.m3u or Disc 1..N) into single cards
+    GroupMultiDiscItems(out_items);
+
     if (progress_out) {
+        progress_out->items_found = static_cast<u32>(out_items.size());
         progress_out->running = false;
         progress_out->completed = true;
-        progress_out->items_found = static_cast<u32>(out_items.size());
         progress_out->current_stage = "Scan complete";
     }
 }
@@ -521,6 +550,7 @@ struct AsyncLibraryScanner::Impl {
     std::vector<MountedDriveInfo> drives;
     TxbmConfig txbm;
     std::vector<ConsoleDefinition> consoles;
+    std::vector<std::string> custom_scan_paths;
     std::vector<LibraryItem> results;
     ScanProgress progress;
     bool has_results;
@@ -556,7 +586,10 @@ static DWORD WINAPI ScannerThreadProc(LPVOID param) {
     AsyncLibraryScanner::Impl* impl = reinterpret_cast<AsyncLibraryScanner::Impl*>(param);
     std::vector<LibraryItem> found;
     ScanProgress local_prog;
-    ScanAllMountedDrives(impl->drives, impl->txbm, impl->consoles, found, &local_prog);
+    ScanAllMountedDrives(
+        impl->drives, impl->txbm, impl->consoles, found, &local_prog,
+        impl->custom_scan_paths.empty() ? NULL : &impl->custom_scan_paths
+    );
 
     EnterCriticalSection(&impl->lock);
     impl->results.swap(found);
@@ -578,7 +611,8 @@ AsyncLibraryScanner::~AsyncLibraryScanner() {
 void AsyncLibraryScanner::Start(
     const std::vector<MountedDriveInfo>& drives,
     const TxbmConfig& txbm,
-    const std::vector<ConsoleDefinition>& consoles
+    const std::vector<ConsoleDefinition>& consoles,
+    const std::vector<std::string>* custom_scan_paths
 ) {
     if (IsRunning()) return;
 
@@ -593,6 +627,8 @@ void AsyncLibraryScanner::Start(
     impl_->drives = drives;
     impl_->txbm = txbm;
     impl_->consoles = consoles;
+    if (custom_scan_paths) impl_->custom_scan_paths = *custom_scan_paths;
+    else impl_->custom_scan_paths.clear();
     impl_->results.clear();
     impl_->has_results = false;
     impl_->progress = ScanProgress();
@@ -611,7 +647,7 @@ void AsyncLibraryScanner::Start(
 #endif
 #else
     impl_->progress.running = true;
-    ScanAllMountedDrives(drives, txbm, consoles, impl_->results, &impl_->progress);
+    ScanAllMountedDrives(drives, txbm, consoles, impl_->results, &impl_->progress, custom_scan_paths);
     impl_->has_results = true;
 #endif
 }

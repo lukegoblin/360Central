@@ -128,6 +128,20 @@
     <ClCompile Include="src\ui\texture_cache.cpp" />
     <ClCompile Include="src\ui\dashboard_ui.cpp" />
     <ClCompile Include="src\launcher\launcher.cpp" />
+    <ClCompile Include="src\launcher\salvia_handoff.cpp" />
+    <ClCompile Include="src\launcher\multi_disc.cpp" />
+    <ClCompile Include="src\ui\theme_engine.cpp" />
+    <ClCompile Include="src\services\smc_hardware.cpp" />
+    <ClCompile Include="src\services\launch_ini.cpp" />
+    <ClCompile Include="src\services\file_manager.cpp" />
+    <ClCompile Include="src\services\ftp_server.cpp" />
+    <ClCompile Include="src\services\title_updates.cpp" />
+    <ClCompile Include="src\services\asset_loader.cpp" />
+    <ClCompile Include="src\services\companion_client.cpp" />
+    <ClCompile Include="src\services\direct_download.cpp" />
+    <ClCompile Include="src\services\trainers_cheats.cpp" />
+    <ClCompile Include="src\services\system_link.cpp" />
+    <ClCompile Include="src\services\stream_bridge.cpp" />
   </ItemGroup>
 
   <ItemGroup>
@@ -141,6 +155,20 @@
     <ClInclude Include="src\ui\texture_cache.h" />
     <ClInclude Include="src\ui\dashboard_ui.h" />
     <ClInclude Include="src\launcher\launcher.h" />
+    <ClInclude Include="src\launcher\salvia_handoff.h" />
+    <ClInclude Include="src\launcher\multi_disc.h" />
+    <ClInclude Include="src\ui\theme_engine.h" />
+    <ClInclude Include="src\services\smc_hardware.h" />
+    <ClInclude Include="src\services\launch_ini.h" />
+    <ClInclude Include="src\services\file_manager.h" />
+    <ClInclude Include="src\services\ftp_server.h" />
+    <ClInclude Include="src\services\title_updates.h" />
+    <ClInclude Include="src\services\asset_loader.h" />
+    <ClInclude Include="src\services\companion_client.h" />
+    <ClInclude Include="src\services\direct_download.h" />
+    <ClInclude Include="src\services\trainers_cheats.h" />
+    <ClInclude Include="src\services\system_link.h" />
+    <ClInclude Include="src\services\stream_bridge.h" />
   </ItemGroup>
 
   <ItemGroup>

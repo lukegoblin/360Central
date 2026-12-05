@@ -9,7 +9,16 @@
 namespace c360 {
 
 static const char kDbMagic[8] = { 'C', '3', '6', '0', 'D', 'B', '0', '1' };
-static const u32  kDbVersion  = 1;
+static const u32  kDbVersion  = 2;
+
+struct PreservedUserMeta {
+    bool favorite;
+    u32 play_count;
+    u64 last_played;
+    u8 active_disc_index;
+    std::string custom_category;
+    std::string cover_path;
+};
 
 LibraryItem::LibraryItem()
     : category(CAT_XBOX360),
@@ -19,6 +28,7 @@ LibraryItem::LibraryItem()
       content_type(0),
       disc_number(1),
       disc_count(1),
+      active_disc_index(0),
       dlc_count(0),
       tu_count(0),
       size_bytes(0),
@@ -149,6 +159,16 @@ bool LibraryDb::Save(const std::string& db_path) const {
         AppendU64(buf, it.size_bytes);
         AppendU64(buf, it.mtime_unix);
         AppendU64(buf, it.last_played_unix);
+
+        // v2 extensions: active_disc_index, custom_category, multi-disc paths & labels
+        buf.push_back(it.active_disc_index);
+        AppendStr(buf, it.custom_category);
+        u8 dcount = static_cast<u8>(it.disc_paths.size() > 32 ? 32 : it.disc_paths.size());
+        buf.push_back(dcount);
+        for (u8 d = 0; d < dcount; ++d) {
+            AppendStr(buf, it.disc_paths[d]);
+            AppendStr(buf, d < it.disc_labels.size() ? it.disc_labels[d] : std::string(""));
+        }
     }
 
     // Write to temporary file first, then swap atomically
@@ -195,7 +215,7 @@ bool LibraryDb::Load(const std::string& db_path) {
     size_t pos = 8;
     u32 version = 0;
     u32 count = 0;
-    if (!ReadU32Safe(buf, pos, version) || version != kDbVersion) return false;
+    if (!ReadU32Safe(buf, pos, version) || (version != 1 && version != kDbVersion)) return false;
     if (!ReadU32Safe(buf, pos, count) || count > 200000) return false;
 
     items_.reserve(count);
@@ -228,23 +248,38 @@ bool LibraryDb::Load(const std::string& db_path) {
         if (!ReadU64Safe(buf, pos, it.mtime_unix)) return false;
         if (!ReadU64Safe(buf, pos, it.last_played_unix)) return false;
 
+        if (version >= 2) {
+            if (pos >= buf.size()) return false;
+            it.active_disc_index = buf[pos++];
+            if (!ReadStrSafe(buf, pos, it.custom_category)) return false;
+            if (pos >= buf.size()) return false;
+            u8 dcount = buf[pos++];
+            it.disc_paths.clear();
+            it.disc_labels.clear();
+            for (u8 d = 0; d < dcount; ++d) {
+                std::string dp, dl;
+                if (!ReadStrSafe(buf, pos, dp)) return false;
+                if (!ReadStrSafe(buf, pos, dl)) return false;
+                it.disc_paths.push_back(dp);
+                it.disc_labels.push_back(dl);
+            }
+        }
+
         items_.push_back(it);
     }
     return true;
 }
 
 void LibraryDb::MergeScannedItems(const std::vector<LibraryItem>& scanned) {
-    struct UserMeta {
-        bool favorite;
-        u32 play_count;
-        u64 last_played;
-    };
-    std::map<std::string, UserMeta> preserved;
+    std::map<std::string, PreservedUserMeta> preserved;
     for (size_t i = 0; i < items_.size(); ++i) {
-        UserMeta m;
+        PreservedUserMeta m;
         m.favorite = items_[i].favorite;
         m.play_count = items_[i].play_count;
         m.last_played = items_[i].last_played_unix;
+        m.active_disc_index = items_[i].active_disc_index;
+        m.custom_category = items_[i].custom_category;
+        m.cover_path = items_[i].cover_path;
         preserved[items_[i].id] = m;
     }
 
@@ -255,11 +290,18 @@ void LibraryDb::MergeScannedItems(const std::vector<LibraryItem>& scanned) {
         if (seen.find(scanned[i].id) != seen.end()) continue;
         seen[scanned[i].id] = true;
         LibraryItem copy = scanned[i];
-        std::map<std::string, UserMeta>::const_iterator mit = preserved.find(copy.id);
+        std::map<std::string, PreservedUserMeta>::const_iterator mit = preserved.find(copy.id);
         if (mit != preserved.end()) {
             copy.favorite = mit->second.favorite;
             copy.play_count = mit->second.play_count;
             copy.last_played_unix = mit->second.last_played;
+            if (mit->second.active_disc_index < copy.disc_count) {
+                copy.active_disc_index = mit->second.active_disc_index;
+            }
+            copy.custom_category = mit->second.custom_category;
+            if (copy.cover_path.empty() && !mit->second.cover_path.empty() && FileExists(mit->second.cover_path)) {
+                copy.cover_path = mit->second.cover_path;
+            }
         }
         items_.push_back(copy);
     }
@@ -283,6 +325,23 @@ bool LibraryDb::ToggleFavorite(const std::string& id) {
     LibraryItem* it = FindById(id);
     if (!it) return false;
     it->favorite = !it->favorite;
+    return true;
+}
+
+bool LibraryDb::SetActiveDisc(const std::string& id, u8 disc_index) {
+    LibraryItem* it = FindById(id);
+    if (!it) return false;
+    u8 limit = !it->disc_paths.empty()
+        ? static_cast<u8>(it->disc_paths.size())
+        : (it->disc_count > 0 ? it->disc_count : 1);
+    it->active_disc_index = (disc_index < limit) ? disc_index : 0;
+    return true;
+}
+
+bool LibraryDb::SetCustomCategory(const std::string& id, const std::string& category_name) {
+    LibraryItem* it = FindById(id);
+    if (!it) return false;
+    it->custom_category = TrimAscii(category_name);
     return true;
 }
 
@@ -350,9 +409,13 @@ void LibraryDb::QueryIndices(
             if (it.category != CAT_RETRO) continue;
             if (!rc.empty() && rc != "all" && ToLowerAscii(it.console_key) != rc) continue;
         }
+        if (tab.compare(0, 4, "cat:") == 0) {
+            std::string want_cat = tab.substr(4);
+            if (ToLowerAscii(it.custom_category) != want_cat) continue;
+        }
 
         if (!q.empty()) {
-            std::string hay = ToLowerAscii(it.title + " " + it.console_name + " " + it.console_key);
+            std::string hay = ToLowerAscii(it.title + " " + it.console_name + " " + it.console_key + " " + it.custom_category);
             if (it.title_id != 0) {
                 hay += " " + ToLowerAscii(FormatHexU32(it.title_id));
             }
@@ -378,6 +441,19 @@ void LibraryDb::GetPopulatedRetroConsoles(std::vector<std::string>& out_keys) co
     }
     for (std::map<std::string, bool>::const_iterator it = seen.begin(); it != seen.end(); ++it) {
         out_keys.push_back(it->first);
+    }
+}
+
+void LibraryDb::GetPopulatedCustomCategories(std::vector<std::string>& out_cats) const {
+    out_cats.clear();
+    std::map<std::string, bool> seen;
+    for (size_t i = 0; i < items_.size(); ++i) {
+        if (!items_[i].custom_category.empty()) {
+            seen[items_[i].custom_category] = true;
+        }
+    }
+    for (std::map<std::string, bool>::const_iterator it = seen.begin(); it != seen.end(); ++it) {
+        out_cats.push_back(it->first);
     }
 }
 

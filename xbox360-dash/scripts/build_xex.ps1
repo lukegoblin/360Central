@@ -130,6 +130,32 @@ if (-not $builtXex) {
 $xexSize = (Get-Item $builtXex).Length
 Write-Host "Built XEX : $builtXex ($xexSize bytes)"
 
+# 5b. Also build optional resident Guide/Audio plugin (360CentralPlugin.xex) if present
+$builtPluginXex = $null
+$pluginVcxproj = Join-Path $RepoRoot "xbox360-plugin\360CentralPlugin.vcxproj"
+if (Test-Path $pluginVcxproj) {
+    Write-Host ""
+    Write-Host "[1b/2] Compiling 360CentralPlugin.xex (Guide branding + in-game Bluetooth audio)..."
+    $plugArgs = @(
+        $pluginVcxproj,
+        "/t:Build",
+        "/p:Configuration=$Configuration",
+        "/p:Platform=Xbox 360",
+        "/m",
+        "/v:minimal"
+    )
+    & $msbuildPath @plugArgs
+    if ($LASTEXITCODE -eq 0) {
+        $plugCandidate = Join-Path $RepoRoot "xbox360-plugin\Xbox 360\$Configuration\360CentralPlugin.xex"
+        if (Test-Path $plugCandidate) {
+            $builtPluginXex = $plugCandidate
+            Write-Host "Built Plug: $builtPluginXex ($((Get-Item $builtPluginXex).Length) bytes)"
+        }
+    } else {
+        Write-Warning "360CentralPlugin.vcxproj build failed (exit $LASTEXITCODE); continuing with Dashboard-only package."
+    }
+}
+
 if ($SkipPackage) {
     Write-Host "Skipping packaging (-SkipPackage specified)."
     exit 0
@@ -165,7 +191,11 @@ $packageScript = Join-Path $ScriptDir "package_dash.py"
 $outZip = Join-Path $RepoRoot "dist\360Central-Xbox360.zip"
 $cacheZip = Join-Path $RepoRoot "cache\packages\360Central-Xbox360-local.zip"
 
-& $pythonExe $packageScript --xex $builtXex --out $outZip --cache-copy $cacheZip
+$pkgArgs = @($packageScript, "--xex", $builtXex, "--out", $outZip, "--cache-copy", $cacheZip)
+if ($builtPluginXex) {
+    $pkgArgs += @("--plugin-xex", $builtPluginXex)
+}
+& $pythonExe @pkgArgs
 $pkgExit = $LASTEXITCODE
 if ($pkgExit -ne 0) {
     Write-Error "Packaging failed with exit code $pkgExit."

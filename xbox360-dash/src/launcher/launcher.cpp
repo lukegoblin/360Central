@@ -1,7 +1,5 @@
 #include "launcher.h"
-
-#include <fstream>
-#include <sstream>
+#include "launcher/multi_disc.h"
 
 #ifdef _XBOX
 #include <xtl.h>
@@ -37,7 +35,7 @@ static bool InvokeXamLaunchTitleEx(const char* launch_path, const char* mount_pa
 namespace c360 {
 
 std::string MapDrivePathToKernelDevice(const std::string& xbox_path) {
-    std::string norm = NormalizeSlashes(xbox_path);
+    std::string norm = NormalizeXboxSlashes(xbox_path);
     struct PrefixMap {
         const char* drive;
         const char* device;
@@ -62,63 +60,82 @@ std::string MapDrivePathToKernelDevice(const std::string& xbox_path) {
     return norm;
 }
 
-bool WriteSalviaHandoffFile(
-    const LibraryItem& rom_item,
-    const TxbmConfig& txbm,
-    const std::string& return_xex_path,
-    std::string& out_handoff_path
-) {
-    std::string base_drive = rom_item.drive_root.empty() ? txbm.source_drive : rom_item.drive_root;
-    std::string salvia_dir = JoinPath(base_drive, txbm.salvia_path);
-    EnsureDir(salvia_dir);
-
-    out_handoff_path = JoinPath(salvia_dir, "salvia_handoff.json");
-    std::ofstream ofs(out_handoff_path.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) return false;
-
-    u64 ts = CurrentUnixTimestamp();
-    ofs << "{\n";
-    ofs << "  \"version\": 1,\n";
-    ofs << "  \"console_key\": \"" << EscapeJsonString(rom_item.console_key) << "\",\n";
-    ofs << "  \"core\": \"\",\n";
-    ofs << "  \"rom_path\": \"" << EscapeJsonString(NormalizeSlashes(rom_item.launch_path)) << "\",\n";
-    ofs << "  \"return_xex\": \"" << EscapeJsonString(NormalizeSlashes(return_xex_path)) << "\",\n";
-    ofs << "  \"return_item_id\": \"" << EscapeJsonString(rom_item.id) << "\",\n";
-    ofs << "  \"timestamp_utc\": " << static_cast<unsigned long long>(ts) << ",\n";
-    ofs << "  \"auto_consume\": true\n";
-    ofs << "}\n";
-    return ofs.good();
-}
-
 LaunchResult LaunchLibraryItem(
     const LibraryItem& item,
     const TxbmConfig& txbm,
     const std::string& self_xex_path,
+    const std::vector<ConsoleDefinition>& consoles,
+    const SalviaBackendInfo* salvia_backend,
+    bool salvia_auto_resume,
     bool dry_run
 ) {
     LaunchResult res;
 
     if (item.launch_kind == LAUNCH_SALVIA_ROM) {
+        SalviaBackendInfo local_backend;
+        const SalviaBackendInfo* backend = salvia_backend;
+        if (!backend) {
+            std::vector<MountedDriveInfo> fallback_drives;
+            MountedDriveInfo d;
+            d.mount_name = item.drive_root.empty() ? txbm.source_drive : item.drive_root;
+            d.available = !d.mount_name.empty();
+            if (d.available) fallback_drives.push_back(d);
+            local_backend = DetectSalviaBackend(fallback_drives, txbm, d.mount_name);
+            backend = &local_backend;
+        }
+
+        std::string salvia_xex = backend->salvia_xex_path;
+        if (salvia_xex.empty()) {
+            std::string base_drive = item.drive_root.empty() ? txbm.source_drive : item.drive_root;
+            salvia_xex = JoinPath(JoinPath(base_drive, txbm.salvia_path), "Salvia.xex");
+        }
+        res.resolved_target = salvia_xex;
+
+        if (!dry_run && (backend->status == SALVIA_STATUS_MISSING || !FileExists(salvia_xex))) {
+            res.ok = false;
+            res.message = "Salvia.xex not found at " + salvia_xex + " (install Salvia 360 in Drive Builder)";
+            return res;
+        }
+
+        // For multi-disc retro games (PS1 / Sega CD / 3DO / Amiga), generate or reuse .m3u playlist
+        LibraryItem effective_rom = item;
+        if (item.disc_paths.size() >= 2) {
+            std::string m3u_path;
+            if (EnsureRetroM3uPlaylist(item, m3u_path)) {
+                effective_rom.launch_path = m3u_path;
+            } else {
+                effective_rom.launch_path = ResolveActiveDiscLaunchPath(item);
+            }
+        }
+
+        SalviaHandoffPayload payload;
         std::string handoff_path;
-        if (!WriteSalviaHandoffFile(item, txbm, self_xex_path, handoff_path)) {
+        if (!WriteSalviaHandoff(
+                effective_rom, txbm, consoles, *backend, self_xex_path,
+                salvia_auto_resume, payload, handoff_path)) {
             res.ok = false;
             res.message = "Failed to write Apps/Salvia/salvia_handoff.json";
             return res;
         }
         res.handoff_file = handoff_path;
+        res.salvia_core = payload.core;
 
-        std::string base_drive = item.drive_root.empty() ? txbm.source_drive : item.drive_root;
-        std::string salvia_xex = JoinPath(JoinPath(base_drive, txbm.salvia_path), "Salvia.xex");
-        res.resolved_target = salvia_xex;
-
-        if (!dry_run && !FileExists(salvia_xex)) {
-            res.ok = false;
-            res.message = "Salvia.xex not found at " + salvia_xex;
-            return res;
+        if (backend->status == SALVIA_STATUS_DIRECT_BOOT) {
+            res.salvia_direct_boot = true;
+            res.salvia_stock_fallback = false;
+            res.message = "Direct-booting in Salvia 360" +
+                          (payload.core.empty() ? std::string("") : (" [" + payload.core + "]")) +
+                          ": " + item.title;
+        } else {
+            // Graceful fallback for stock/unpatched Salvia.xex:
+            // handoff file was still written harmlessly and Salvia opens its normal menu.
+            res.salvia_direct_boot = false;
+            res.salvia_stock_fallback = true;
+            res.message = "Launching Salvia 360 (Stock Menu Mode — install Direct-Boot Salvia for 1-click ROM boot): " +
+                          item.title;
         }
 
         res.ok = true;
-        res.message = "Handing off to Salvia 360: " + item.title;
 #ifdef _XBOX
         if (!dry_run) {
             XLaunchNewImage(salvia_xex.c_str(), 0);
@@ -127,7 +144,14 @@ LaunchResult LaunchLibraryItem(
         return res;
     }
 
-    std::string target = NormalizeSlashes(item.launch_path);
+    // Prepare DashLaunch / swap.xex multi.ini when launching a multi-disc Xbox 360 game
+    if (item.category == CAT_XBOX360 && item.disc_paths.size() >= 2) {
+        std::vector<MountedDriveInfo> empty_drives;
+        std::string swap_ini, swap_note;
+        PrepareXbox360MultiDiscSwap(item, txbm, empty_drives, swap_ini, swap_note);
+    }
+
+    std::string target = NormalizeSlashes(ResolveActiveDiscLaunchPath(item));
     res.resolved_target = target;
 
     if (!dry_run && !FileExists(target)) {

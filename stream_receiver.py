@@ -1,0 +1,473 @@
+"""
+360Central Cross-Platform Xbox 360 Network Audio (PC/Mac Bluetooth Bridge)
+& Live Video Stream Receiver.
+
+Pure Python standard library (zero native PortAudio/PyAudio build dependencies):
+  - Receives low-latency 48 kHz 16-bit stereo PCM audio packets over UDP (port 36002, magic 'C360A1')
+    and streams them to the 360Central Desktop WebView's WebAudio player, which outputs directly
+    to Windows/macOS Bluetooth headphones, AirPods, or speakers.
+  - Receives optional live video frames over TCP (port 36003, magic 'C360V1', JPEG/RGB565/BMP)
+    and serves them as an MJPEG multipart stream for live viewing in the Desktop App.
+"""
+
+import collections
+import math
+import queue
+import socket
+import struct
+import threading
+import time
+
+AUDIO_MAGIC = b"C360A1"
+VIDEO_MAGIC = b"C360V1"
+DEFAULT_AUDIO_UDP_PORT = 36002
+DEFAULT_VIDEO_TCP_PORT = 36003
+
+CODEC_JPEG = 1
+CODEC_RGB565 = 2
+CODEC_BMP = 3
+
+
+def _rgb565_to_bmp(width, height, rgb565_bytes):
+    """Convert a raw little-endian RGB565 frame into an uncompressed 24-bit BMP (zero external deps)."""
+    expected = width * height * 2
+    if width <= 0 or height <= 0 or len(rgb565_bytes) < expected:
+        return b""
+    row_stride = (width * 3 + 3) & ~3
+    pad = b"\x00" * (row_stride - width * 3)
+    pixel_rows = bytearray()
+    # BMP stores rows bottom-to-top, BGR order
+    for y in range(height - 1, -1, -1):
+        row_off = y * width * 2
+        row = bytearray(width * 3)
+        dst = 0
+        for x in range(width):
+            lo = rgb565_bytes[row_off + x * 2]
+            hi = rgb565_bytes[row_off + x * 2 + 1]
+            px = lo | (hi << 8)
+            r = ((px >> 11) & 0x1F) * 255 // 31
+            g = ((px >> 5) & 0x3F) * 255 // 63
+            b = (px & 0x1F) * 255 // 31
+            row[dst] = b
+            row[dst + 1] = g
+            row[dst + 2] = r
+            dst += 3
+        pixel_rows.extend(row)
+        if pad:
+            pixel_rows.extend(pad)
+
+    img_size = len(pixel_rows)
+    file_size = 54 + img_size
+    bmp_header = struct.pack(
+        "<2sIHHI", b"BM", file_size, 0, 0, 54
+    ) + struct.pack(
+        "<IiiHHIIiiII", 40, width, height, 1, 24, 0, img_size, 2835, 2835, 0, 0
+    )
+    return bytes(bmp_header) + bytes(pixel_rows)
+
+
+def _compute_pcm_rms_level(pcm_bytes):
+    """Return normalized stereo RMS audio level in [0.0, 1.0] for live UI VU meter."""
+    n_samples = len(pcm_bytes) // 2
+    if n_samples <= 0:
+        return 0.0
+    step = max(1, n_samples // 128)
+    acc = 0.0
+    count = 0
+    for i in range(0, n_samples, step):
+        s = struct.unpack_from("<h", pcm_bytes, i * 2)[0]
+        acc += float(s * s)
+        count += 1
+    if count <= 0:
+        return 0.0
+    rms = math.sqrt(acc / count) / 32768.0
+    return min(1.0, rms * 2.2)
+
+
+def _recv_exact(sock, n_bytes, stop_event):
+    buf = bytearray()
+    while len(buf) < n_bytes and not stop_event.is_set():
+        try:
+            chunk = sock.recv(n_bytes - len(buf))
+        except socket.timeout:
+            continue
+        except OSError:
+            return b""
+        if not chunk:
+            return b""
+        buf.extend(chunk)
+    return bytes(buf) if len(buf) == n_bytes else b""
+
+
+class StreamReceiverManager:
+    """Manages UDP audio (48 kHz stereo s16le) and TCP video (JPEG/RGB565/BMP) receivers."""
+
+    def __init__(self, audio_port=DEFAULT_AUDIO_UDP_PORT, video_port=DEFAULT_VIDEO_TCP_PORT):
+        self._lock = threading.RLock()
+        self._audio_port = int(audio_port)
+        self._video_port = int(video_port)
+        self._running = False
+        self._stop = threading.Event()
+
+        self._audio_sock = None
+        self._audio_thread = None
+        self._audio_bound_port = 0
+        self._audio_error = ""
+
+        self._video_sock = None
+        self._video_thread = None
+        self._video_bound_port = 0
+        self._video_error = ""
+
+        # Live telemetry
+        self._audio_packets = 0
+        self._audio_dropped = 0
+        self._audio_bytes = 0
+        self._audio_last_seq = None
+        self._audio_last_rx = 0.0
+        self._audio_source_ip = ""
+        self._audio_sample_rate = 48000
+        self._audio_channels = 2
+        self._audio_level = 0.0
+        self._audio_rate_window = collections.deque(maxlen=64)
+
+        self._video_frames = 0
+        self._video_bytes = 0
+        self._video_last_rx = 0.0
+        self._video_source_ip = ""
+        self._video_width = 0
+        self._video_height = 0
+        self._video_codec = CODEC_JPEG
+        self._video_fps_window = collections.deque(maxlen=32)
+
+        # Connected HTTP audio stream subscribers (bounded per-client queues for low latency)
+        self._audio_subscribers = set()
+
+        # Latest video frame + condition variable for MJPEG subscribers
+        self._video_cond = threading.Condition(self._lock)
+        self._latest_frame_bytes = b""
+        self._latest_frame_mime = "image/jpeg"
+        self._latest_frame_seq = 0
+
+    def is_running(self):
+        with self._lock:
+            return self._running
+
+    def start(self, bind_host="0.0.0.0", audio_port=None, video_port=None):
+        with self._lock:
+            if self._running:
+                return self.get_status()
+            if audio_port is not None:
+                self._audio_port = int(audio_port)
+            if video_port is not None:
+                self._video_port = int(video_port)
+            self._stop.clear()
+            self._audio_error = ""
+            self._video_error = ""
+
+            # Bind UDP audio listener
+            asock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                asock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    asock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+                except OSError:
+                    pass
+                asock.bind((bind_host, self._audio_port))
+                asock.settimeout(0.25)
+                self._audio_sock = asock
+                self._audio_bound_port = asock.getsockname()[1]
+            except OSError as exc:
+                self._audio_error = str(exc)
+                try:
+                    asock.close()
+                except OSError:
+                    pass
+                self._audio_sock = None
+                self._audio_bound_port = 0
+
+            # Bind TCP video listener
+            vsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                vsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                vsock.bind((bind_host, self._video_port))
+                vsock.listen(4)
+                vsock.settimeout(0.25)
+                self._video_sock = vsock
+                self._video_bound_port = vsock.getsockname()[1]
+            except OSError as exc:
+                self._video_error = str(exc)
+                try:
+                    vsock.close()
+                except OSError:
+                    pass
+                self._video_sock = None
+                self._video_bound_port = 0
+
+            if self._audio_sock is None and self._video_sock is None:
+                return self.get_status()
+
+            self._running = True
+            if self._audio_sock is not None:
+                self._audio_thread = threading.Thread(
+                    target=self._audio_loop, name="Xbox360AudioRx", daemon=True
+                )
+                self._audio_thread.start()
+            if self._video_sock is not None:
+                self._video_thread = threading.Thread(
+                    target=self._video_accept_loop, name="Xbox360VideoRx", daemon=True
+                )
+                self._video_thread.start()
+            return self.get_status()
+
+    def stop(self):
+        self._stop.set()
+        with self._lock:
+            self._running = False
+            asock = self._audio_sock
+            vsock = self._video_sock
+            self._audio_sock = None
+            self._video_sock = None
+            self._audio_bound_port = 0
+            self._video_bound_port = 0
+            ath = self._audio_thread
+            vth = self._video_thread
+            self._audio_thread = None
+            self._video_thread = None
+            self._audio_level = 0.0
+            for q in list(self._audio_subscribers):
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+            self._video_cond.notify_all()
+
+        for s in (asock, vsock):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        for t in (ath, vth):
+            if t is not None and t.is_alive():
+                t.join(timeout=2.0)
+        return self.get_status()
+
+    def _audio_loop(self):
+        while not self._stop.is_set():
+            sock = self._audio_sock
+            if sock is None:
+                break
+            try:
+                data, addr = sock.recvfrom(8192)
+            except socket.timeout:
+                with self._lock:
+                    if time.time() - self._audio_last_rx > 0.6:
+                        self._audio_level = 0.0
+                continue
+            except OSError:
+                break
+
+            if len(data) <= 16 or data[:6] != AUDIO_MAGIC:
+                continue
+
+            _flags, seq, sr_div10, channels, bits = struct.unpack_from("<HIHBB", data, 6)
+            if bits != 16 or channels not in (1, 2):
+                continue
+            pcm = data[16:]
+            if len(pcm) < 4:
+                continue
+            # Ensure whole stereo/mono 16-bit samples
+            frame_align = channels * 2
+            rem = len(pcm) % frame_align
+            if rem:
+                pcm = pcm[:-rem]
+
+            now = time.time()
+            level = _compute_pcm_rms_level(pcm)
+
+            with self._lock:
+                # Reset rate window and sequence baseline after an idle gap or sender restart
+                new_session = (self._audio_last_rx > 0.0 and (now - self._audio_last_rx) > 1.5)
+                if new_session:
+                    self._audio_rate_window.clear()
+                    self._audio_last_seq = None
+                self._audio_packets += 1
+                self._audio_bytes += len(pcm)
+                self._audio_last_rx = now
+                self._audio_source_ip = addr[0]
+                self._audio_sample_rate = max(8000, int(sr_div10) * 10)
+                self._audio_channels = int(channels)
+                self._audio_level = level
+                self._audio_rate_window.append((now, len(pcm)))
+                if self._audio_last_seq is not None and seq > self._audio_last_seq + 1:
+                    gap = seq - self._audio_last_seq - 1
+                    if gap <= 500:
+                        self._audio_dropped += gap
+                self._audio_last_seq = seq
+                subs = list(self._audio_subscribers)
+
+            for q in subs:
+                try:
+                    q.put_nowait(pcm)
+                except queue.Full:
+                    # Drop oldest packet to keep Bluetooth latency strictly bounded
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        q.put_nowait(pcm)
+                    except queue.Full:
+                        pass
+
+    def _video_accept_loop(self):
+        while not self._stop.is_set():
+            sock = self._video_sock
+            if sock is None:
+                break
+            try:
+                conn, addr = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(
+                target=self._video_client_loop,
+                args=(conn, addr),
+                name=f"Xbox360VideoClient-{addr[0]}",
+                daemon=True,
+            ).start()
+
+    def _video_client_loop(self, conn, addr):
+        conn.settimeout(0.5)
+        try:
+            while not self._stop.is_set():
+                hdr = _recv_exact(conn, 16, self._stop)
+                if len(hdr) < 16:
+                    break
+                if hdr[:6] != VIDEO_MAGIC:
+                    break
+                codec, _flags, width, height, payload_len = struct.unpack_from("<BBHHI", hdr, 6)
+                if payload_len == 0 or payload_len > 2 * 1024 * 1024:
+                    break
+                payload = _recv_exact(conn, payload_len, self._stop)
+                if len(payload) < payload_len:
+                    break
+
+                frame_bytes = payload
+                frame_mime = "image/jpeg"
+                if codec == CODEC_RGB565:
+                    frame_bytes = _rgb565_to_bmp(width, height, payload)
+                    frame_mime = "image/bmp"
+                elif codec == CODEC_BMP:
+                    frame_mime = "image/bmp"
+                if not frame_bytes:
+                    continue
+
+                now = time.time()
+                with self._lock:
+                    if self._video_last_rx > 0.0 and (now - self._video_last_rx) > 2.5:
+                        self._video_fps_window.clear()
+                    self._video_frames += 1
+                    self._video_bytes += len(payload)
+                    self._video_last_rx = now
+                    self._video_source_ip = addr[0]
+                    self._video_width = int(width)
+                    self._video_height = int(height)
+                    self._video_codec = int(codec)
+                    self._video_fps_window.append(now)
+                    self._latest_frame_bytes = frame_bytes
+                    self._latest_frame_mime = frame_mime
+                    self._latest_frame_seq += 1
+                    self._video_cond.notify_all()
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def iter_audio_pcm_chunks(self):
+        """Generator yielding live s16le PCM chunks for HTTP streaming to WebAudio."""
+        q = queue.Queue(maxsize=24)
+        with self._lock:
+            self._audio_subscribers.add(q)
+        try:
+            while not self._stop.is_set():
+                try:
+                    chunk = q.get(timeout=0.5)
+                except queue.Empty:
+                    if not self.is_running():
+                        break
+                    continue
+                if chunk is None:
+                    break
+                yield chunk
+        finally:
+            with self._lock:
+                self._audio_subscribers.discard(q)
+
+    def iter_video_mjpeg_frames(self):
+        """Generator yielding multipart MJPEG/MBMP boundary frames for live desktop display."""
+        last_seq = -1
+        while not self._stop.is_set():
+            with self._lock:
+                if not self._running:
+                    break
+                if self._latest_frame_seq == last_seq:
+                    self._video_cond.wait(timeout=0.5)
+                if not self._running:
+                    break
+                if self._latest_frame_seq == last_seq or not self._latest_frame_bytes:
+                    continue
+                last_seq = self._latest_frame_seq
+                frame = self._latest_frame_bytes
+                mime = self._latest_frame_mime
+            header = (
+                f"--c360frame\r\n"
+                f"Content-Type: {mime}\r\n"
+                f"Content-Length: {len(frame)}\r\n\r\n"
+            ).encode("ascii")
+            yield header + frame + b"\r\n"
+
+    def get_status(self):
+        now = time.time()
+        with self._lock:
+            audio_active = self._running and (now - self._audio_last_rx) < 2.0 and self._audio_packets > 0
+            video_active = self._running and (now - self._video_last_rx) < 3.0 and self._video_frames > 0
+
+            audio_kbps = 0.0
+            if len(self._audio_rate_window) >= 2:
+                dt = self._audio_rate_window[-1][0] - self._audio_rate_window[0][0]
+                if dt > 0.05:
+                    total_b = sum(b for _, b in self._audio_rate_window)
+                    audio_kbps = round((total_b * 8.0) / (dt * 1000.0), 1)
+
+            video_fps = 0.0
+            if len(self._video_fps_window) >= 2:
+                dt = self._video_fps_window[-1] - self._video_fps_window[0]
+                if dt > 0.05:
+                    video_fps = round((len(self._video_fps_window) - 1) / dt, 1)
+
+            return {
+                "running": self._running,
+                "audio_port": self._audio_bound_port or self._audio_port,
+                "video_port": self._video_bound_port or self._video_port,
+                "audio_error": self._audio_error,
+                "video_error": self._video_error,
+                "audio_active": audio_active,
+                "audio_source_ip": self._audio_source_ip if audio_active else "",
+                "audio_sample_rate": self._audio_sample_rate,
+                "audio_channels": self._audio_channels,
+                "audio_packets": self._audio_packets,
+                "audio_dropped": self._audio_dropped,
+                "audio_kbps": audio_kbps if audio_active else 0.0,
+                "audio_level": round(self._audio_level if audio_active else 0.0, 3),
+                "audio_listeners": len(self._audio_subscribers),
+                "video_active": video_active,
+                "video_source_ip": self._video_source_ip if video_active else "",
+                "video_width": self._video_width if video_active else 0,
+                "video_height": self._video_height if video_active else 0,
+                "video_frames": self._video_frames,
+                "video_fps": video_fps if video_active else 0.0,
+            }

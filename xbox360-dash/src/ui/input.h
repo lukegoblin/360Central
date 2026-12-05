@@ -38,6 +38,7 @@ public:
     InputFrame Poll();
 
 private:
+#ifdef _XBOX
     u32 prev_buttons_;
     bool prev_lt_;
     bool prev_rt_;
@@ -45,6 +46,7 @@ private:
     int hold_down_;
     int hold_left_;
     int hold_right_;
+#endif
 
     static bool TickRepeat(bool held, int& counter);
 };

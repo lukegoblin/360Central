@@ -24,13 +24,16 @@ InputFrame::InputFrame()
       exit_chord(false) {}
 
 ControllerInput::ControllerInput()
+#ifdef _XBOX
     : prev_buttons_(0),
       prev_lt_(false),
       prev_rt_(false),
       hold_up_(0),
       hold_down_(0),
       hold_left_(0),
-      hold_right_(0) {}
+      hold_right_(0)
+#endif
+{}
 
 bool ControllerInput::TickRepeat(bool held, int& counter) {
     if (!held) {

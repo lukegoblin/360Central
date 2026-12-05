@@ -368,7 +368,11 @@ AGENT_TOOLS = [
                         'description': 'Words to exclude from titles (e.g. ["soundtrack", "manual", "magazine", "demo"]).',
                     },
                     'console': {'type': 'string', 'description': 'Console key (e.g. "n64", "ps1", "xbox360", "gba") or "all".'},
-                    'search_type': {'type': 'string', 'enum': ['all', 'games', 'packs'], 'description': 'Filter by games, packs, or all.'},
+                    'search_type': {
+                        'type': 'string',
+                        'enum': ['all', 'games', 'packs', 'dlc', 'compat', 'tu', 'addons'],
+                        'description': 'Filter by games, packs, dlc (DLC/map packs/expansions), compat (Xbox 360 compatibility/HD texture/install packs), tu (Title Updates), addons (all DLC/TU/compat), or all.',
+                    },
                     'sort_by': {'type': 'string', 'enum': ['downloads', 'relevance', 'date'], 'description': 'Sort order (default "downloads").'},
                     'page': {'type': 'integer', 'description': 'Results page (starts at 1).'},
                     'limit': {'type': 'integer', 'description': 'Max results (1-25).'},
@@ -677,6 +681,34 @@ AGENT_TOOLS = [
     {
         'type': 'function',
         'function': {
+            'name': 'find_xbox360_addons',
+            'description': (
+                'Find Xbox 360 Title Updates (from XboxUnity + Internet Archive), Compatibility Packs / HD Content Packs, '
+                'and DLCs / Expansions for a native Xbox 360 game. Can optionally install the latest verified XboxUnity '
+                'Title Update straight to Content/0000000000000000/<TitleID>/000B0000/.'
+            ),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'game_title': {'type': 'string', 'description': 'Xbox 360 game name (e.g. "Halo 3", "Grand Theft Auto V", "Battlefield 3").'},
+                    'title_id': {'type': 'string', 'description': 'Optional 8-hex Xbox 360 Title ID (auto-resolved from library if omitted).'},
+                    'addon_types': {
+                        'type': 'array',
+                        'items': {'type': 'string', 'enum': ['tu', 'compat', 'dlc']},
+                        'description': 'Which add-on categories to fetch (default: ["tu", "compat", "dlc"]).',
+                    },
+                    'install_latest_tu': {
+                        'type': 'boolean',
+                        'description': 'If true and a verified XboxUnity Title Update is found for the game Title ID, install it immediately.',
+                    },
+                },
+                'required': ['game_title'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
             'name': 'get_queue_status',
             'description': 'Check the current download queue: active, queued, paused, completed, and failed downloads (including any wrong-file warnings).',
             'parameters': {'type': 'object', 'properties': {}, 'required': []},
@@ -717,6 +749,10 @@ CHOOSING THE RIGHT SEARCH & DOWNLOAD WORKFLOW:
   * Call `search_archive` -> `inspect_archive_files` / `browse_archive_pack(compact=true, one_per_game=true, page=1, limit=250)` (advancing `page=2, 3...` if `has_more` is true) to inspect unique clean titles, then pass exact chosen files (`archive_prefix + inner_path`) to `queue_downloads`.
 - OPEN-ENDED STORAGE-BUDGET BULK REQUESTS (e.g. "find 100GB of popular N64 games and add them to my library"):
   * Use `collect_games_by_budget` (`auto_queue=true` when asked to add/download; `auto_queue=false` if only asked to list). Report exact counts and GB honestly if the available library is smaller than requested.
+- XBOX 360 DLCs, COMPATIBILITY PACKS & TITLE UPDATES (e.g. "get me the Halo 3 DLCs and Title Update", "find GTA V compatibility packs", or when installing a native Xbox 360 game):
+  * ALWAYS call `find_xbox360_addons(game_title=..., addon_types=["tu", "compat", "dlc"], install_latest_tu=true/false)`!
+  * Use `search_archive(console="xbox360", search_type="dlc"|"compat"|"tu"|"addons")` + `inspect_archive_files` to pick exact DLC or Compatibility Pack files and enqueue them with `queue_downloads` (360Central automatically places STFS `00000002` DLCs and `000B0000` TUs into the exact Xbox 360 `Content/0000000000000000/<TitleID>/` folder).
+  * Whenever you install a native Xbox 360 game, proactively check or offer to fetch its Title Updates, Compatibility Packs, and DLCs so the user gets the full experience.
 
 OTHER GUIDELINES:
 - Always call tools rather than guessing file names, pack contents, sizes, or library contents.
