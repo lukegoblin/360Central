@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "360Central .txbm v5 Drive Configuration",
+  "description": "Shared on-drive layout metadata read and written by both 360Central Desktop (Windows/macOS) and 360Central Xbox 360 Dashboard.",
+  "type": "object",
+  "required": ["version", "apps_path", "dashboard_path", "salvia_path", "roms_path", "xbox360_games_path", "xbox_og_path", "content_path"],
+  "properties": {
+    "version": { "type": "integer", "const": 5 },
+    "apps_path": { "type": "string", "default": "Apps" },
+    "dashboard_path": { "type": "string", "default": "Apps/360Central" },
+    "default_dashboard": { "type": "string", "enum": ["360central", "aurora", "salvia", "xexmenu"], "default": "360central" },
+    "assets_cache_path": { "type": "string", "default": "Apps/360Central/cache/assets" },
+    "aurora_path": { "type": "string", "default": "Apps/Aurora" },
+    "salvia_path": { "type": "string", "default": "Apps/Salvia" },
+    "badupdate_path": { "type": "string", "default": "BadUpdatePayload" },
+    "emulators_path": { "type": "string", "default": "Emulators" },
+    "xbox_og_path": { "type": "string", "default": "Games Xbox" },
+    "xbox360_games_path": { "type": "string", "default": "Games Xbox360" },
+    "homebrew_path": { "type": "string", "default": "Homebrew" },
+    "downloads_path": { "type": "string", "default": "Downloads" },
+    "content_path": { "type": "string", "default": "Content/0000000000000000" },
+    "roms_path": { "type": "string", "default": "Apps/Salvia/roms" },
+    "strip_system_update": { "type": "boolean", "default": true }
+  }
+}

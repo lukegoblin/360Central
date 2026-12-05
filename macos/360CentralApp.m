@@ -111,12 +111,23 @@
 }
 
 - (void)showSplashPage {
-    NSString *html = @"<!doctype html><html><head><meta charset='utf-8'>"
+    NSString *logoTag = @"";
+    NSString *resPath = [[NSBundle mainBundle] resourcePath];
+    NSString *logoPath = [resPath stringByAppendingPathComponent:@"backend/_internal/static/app_logo.png"];
+    NSData *logoData = [NSData dataWithContentsOfFile:logoPath];
+    if (logoData.length > 0) {
+        NSString *b64 = [logoData base64EncodedStringWithOptions:0];
+        logoTag = [NSString stringWithFormat:@"<img class='logo' src='data:image/png;base64,%@' alt='360Central'>", b64];
+    }
+    NSString *html = [NSString stringWithFormat:
+        @"<!doctype html><html><head><meta charset='utf-8'>"
         "<style>body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;"
         "background:#0d1117;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,sans-serif;}"
-        ".spin{width:30px;height:30px;border:3px solid #30363d;border-top-color:#3fb950;border-radius:50%;animation:s .7s linear infinite;margin-bottom:14px;}"
+        ".logo{max-width:230px;width:62%%;height:auto;margin-bottom:20px;display:block;}"
+        ".spin{width:30px;height:30px;border:3px solid #30363d;border-top-color:#3fb950;border-radius:50%%;animation:s .7s linear infinite;margin-bottom:14px;}"
         "@keyframes s{to{transform:rotate(360deg)}}p{color:#8b949e;font-size:13px;margin:6px 0 0;}</style></head>"
-        "<body><div class='spin'></div><strong>Starting 360Central...</strong><p>Initializing local library &amp; tools</p></body></html>";
+        "<body>%@<div class='spin'></div><strong>Starting 360Central...</strong><p>Initializing local library &amp; tools</p></body></html>",
+        logoTag];
     [self.webView loadHTMLString:html baseURL:nil];
 }
 
@@ -283,6 +294,7 @@
 
     WKWebViewConfiguration *wkCfg = [[WKWebViewConfiguration alloc] init];
     wkCfg.preferences.javaScriptCanOpenWindowsAutomatically = YES;
+    wkCfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
     self.webView = [[WKWebView alloc] initWithFrame:self.window.contentView.bounds configuration:wkCfg];
     self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.webView.navigationDelegate = self;

@@ -61,6 +61,11 @@ class Central360 {
         this.importJobId = null;
         this.importPoll = null;
 
+        // 360Central Xbox 360 Dashboard (XDK Build & Deploy) state
+        this.dashToolchain = null;
+        this.dashBuildJobId = null;
+        this.dashBuildPoll = null;
+
         this.init();
     }
 
@@ -74,6 +79,7 @@ class Central360 {
         this.loadLibrary();
         this.loadDownloadHistory(true);
         this.loadQueue();
+        this.maybeShowFirstUseGuide();
     }
 
     async loadConsoleConfig() {
@@ -128,6 +134,17 @@ class Central360 {
         document.addEventListener('click', (e) => {
             if (!profileMenu.contains(e.target)) this.closeProfileMenu();
         });
+        document.getElementById('openQuickStartHeaderBtn')?.addEventListener('click', () => {
+            this.startQuickStartTour(true);
+        });
+        document.getElementById('openQuickStartBtn')?.addEventListener('click', () => {
+            this.closeProfileMenu();
+            this.startQuickStartTour(true);
+        });
+        document.getElementById('tourSkipBtn')?.addEventListener('click', () => this.endQuickStartTour());
+        document.getElementById('tourBackdropClick')?.addEventListener('click', () => this.endQuickStartTour());
+        document.getElementById('tourBackBtn')?.addEventListener('click', () => this.stepQuickStartTour(-1));
+        document.getElementById('tourNextBtn')?.addEventListener('click', () => this.stepQuickStartTour(1));
         document.getElementById('openHistoryBtn').addEventListener('click', () => {
             this.closeProfileMenu();
             this.openHistoryModal();
@@ -285,6 +302,16 @@ class Central360 {
             if (card) this.openLibraryItemModal(card.dataset.itemId);
         });
         document.getElementById('libModalBody').addEventListener('click', (e) => {
+            const addonsBtn = e.target.closest('[data-lib-addons]');
+            if (addonsBtn && this.selectedLibraryItem) {
+                this.closeModal('libraryItemModal');
+                this.openXbox360AddonsModal(
+                    this.selectedLibraryItem.title || '',
+                    this.selectedLibraryItem.title_id || '',
+                    this.selectedLibraryItem.media_id || ''
+                );
+                return;
+            }
             const btn = e.target.closest('[data-lib-del]');
             if (btn) {
                 const paths = [btn.dataset.libDel];
@@ -321,6 +348,13 @@ class Central360 {
             }
         });
 
+        // Drive Builder sub-tab switcher (Playable Drive & BIOS | 360 Dashboard & Salvia | Companion & Audio/Video | Original Xbox HddX)
+        document.querySelectorAll('.builder-subtab').forEach(btn => {
+            btn.addEventListener('click', () => {
+                this.switchBuilderSubtab(btn.dataset.builderTab || 'drive');
+            });
+        });
+
         // Drive Builder & OG HddX events
         document.getElementById('drvBrowseBtn').addEventListener('click', async () => {
             const p = await this.browseFolderForInput(document.getElementById('drvPath'), null, { prefer_volumes: true });
@@ -331,6 +365,7 @@ class Central360 {
             if (!btn) return;
             document.getElementById('drvPath').value = btn.dataset.drivePath;
             this.inspectBuilderDrive();
+            this.loadSalviaBridgeStatus();
         });
         document.getElementById('drvInspectBtn').addEventListener('click', () => this.inspectBuilderDrive());
         document.getElementById('drvFormatFirst').addEventListener('change', (e) => {
@@ -350,6 +385,26 @@ class Central360 {
         document.getElementById('ogCheckStatusBtn').addEventListener('click', () => this.checkOgCompatStatus());
         document.getElementById('ogDeployCompatBtn').addEventListener('click', () => this.installOgCompat());
         document.getElementById('drvCleanSuBtn').addEventListener('click', () => this.cleanSystemUpdates());
+
+        // 360Central Xbox 360 Dashboard (XDK Build, Deploy, Replace Aurora & Cover Sync) events
+        document.getElementById('dashCheckToolchainBtn')?.addEventListener('click', () => this.loadDashboardToolchain());
+        document.getElementById('dashBuildXexBtn')?.addEventListener('click', () => this.startDashboardBuild());
+        document.getElementById('dashDeployDashBtn')?.addEventListener('click', () => this.deployDashboardToDrive());
+        document.getElementById('dashSyncCoversBtn')?.addEventListener('click', () => this.syncCoversToDrive());
+        document.getElementById('dashInspectMigrationBtn')?.addEventListener('click', () => this.inspectAuroraMigration());
+        document.getElementById('dashReplaceAuroraBtn')?.addEventListener('click', () => this.replaceAuroraWith360Central());
+        document.getElementById('dashRestoreAuroraBtn')?.addEventListener('click', () => this.restoreAuroraDashboard());
+        document.getElementById('companionToggleBtn')?.addEventListener('click', () => this.toggleCompanionServer());
+        document.getElementById('companionRegenPinBtn')?.addEventListener('click', () => this.regenerateCompanionPin());
+        document.getElementById('companionSyncWishlistBtn')?.addEventListener('click', () => this.syncCompanionWishlist());
+        document.getElementById('streamRxToggleBtn')?.addEventListener('click', () => this.toggleStreamReceiver());
+        document.getElementById('streamListenAudioBtn')?.addEventListener('click', () => this.toggleWebAudioPlayback());
+        document.getElementById('streamMuteAudioBtn')?.addEventListener('click', () => this.toggleWebAudioMute());
+        document.getElementById('streamVolumeSlider')?.addEventListener('input', (e) => this.setWebAudioVolume(Number(e.target.value) / 100));
+        document.getElementById('streamToggleVideoBtn')?.addEventListener('click', () => this.toggleStreamVideoFeed());
+        document.getElementById('streamFullscreenVideoBtn')?.addEventListener('click', () => {
+            document.getElementById('streamVideoImg')?.requestFullscreen?.();
+        });
 
         // History modal
         document.getElementById('historyFilterInput').addEventListener('input', () => this.renderDownloadHistory());
@@ -441,7 +496,10 @@ class Central360 {
         } else {
             this.stopAssetPoll();
         }
-        if (viewName === 'builder') this.loadDetectedDrives();
+        if (viewName === 'builder') {
+            this.loadDetectedDrives();
+            this.loadDashboardToolchain();
+        }
     }
 
     closeProfileMenu() {
@@ -1747,6 +1805,8 @@ class Central360 {
                 actionBtns.push(`<button type="button" class="btn btn-sm btn-primary" data-q-act="resume" data-qid="${this.escapeHtml(it.id)}">Resume</button>`);
             } else if (it.status === 'error' || it.status === 'cancelled') {
                 actionBtns.push(`<button type="button" class="btn btn-sm btn-outline" data-q-act="retry" data-qid="${this.escapeHtml(it.id)}">Retry</button>`);
+            } else if (it.status === 'completed' && it.addon_offer) {
+                actionBtns.push(`<button type="button" class="btn btn-sm btn-primary" data-q-act="addons" data-qid="${this.escapeHtml(it.id)}" title="Find Title Updates, Compatibility Packs & DLCs for the full experience">Get TUs / DLC / Compat</button>`);
             }
             actionBtns.push(`<button type="button" class="btn btn-sm btn-outline" data-q-act="remove" data-qid="${this.escapeHtml(it.id)}" title="Remove from queue">&times;</button>`);
 
@@ -1789,8 +1849,145 @@ class Central360 {
             else if (act === 'resume') await this.resumeQueueItem(qid);
             else if (act === 'retry') await this.retryQueueItem(qid);
             else if (act === 'remove') await this.removeQueueItem(qid);
+            else if (act === 'addons') {
+                const it = (this.queueItems || []).find(x => x.id === qid);
+                if (it && it.addon_offer) {
+                    await this.openXbox360AddonsModal(
+                        it.addon_offer.title_name || it.display_name,
+                        it.addon_offer.title_id || '',
+                        it.addon_offer.media_id || ''
+                    );
+                }
+            }
         } finally {
             btn.disabled = false;
+        }
+    }
+
+    async openXbox360AddonsModal(titleName, titleId = '', mediaId = '') {
+        const modal = document.getElementById('xbox360AddonsModal');
+        const titleEl = document.getElementById('addonsModalTitle');
+        const subEl = document.getElementById('addonsModalSubtitle');
+        const bodyEl = document.getElementById('addonsModalBody');
+        const stEl = document.getElementById('addonsModalStatus');
+        if (!modal || !bodyEl) return;
+
+        titleEl.textContent = `Full Experience Add-ons: ${titleName}`;
+        subEl.textContent = titleId
+            ? `Title ID ${titleId} · Checking XboxUnity Title Updates, Compatibility Packs & DLCs`
+            : 'Checking XboxUnity Title Updates, Compatibility Packs & DLCs';
+        bodyEl.innerHTML = '<div class="loading-box"><span class="spinner"></span><p>Searching XboxUnity &amp; Internet Archive for Title Updates, Compatibility Packs &amp; DLCs...</p></div>';
+        stEl.textContent = 'Loading...';
+        this.openModal('xbox360AddonsModal');
+
+        try {
+            const res = await fetch('/api/xbox360/addons-for-game', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ title_name: titleName, title_id: titleId, media_id: mediaId }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Failed to look up add-ons');
+
+            const tus = data.title_updates || [];
+            const compats = data.compat_packs || [];
+            const dlcs = data.dlcs || [];
+            const iaTus = data.ia_title_updates || [];
+
+            const renderIaList = (items, emptyMsg, modeKey) => {
+                if (!items.length) return `<p class="hint-line">${this.escapeHtml(emptyMsg)}</p>`;
+                return items.slice(0, 6).map(it => `
+                    <div class="list-row" style="padding: 8px 0; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 10px;">
+                        <div style="min-width: 0;">
+                            <div style="font-weight: 600;">${this.escapeHtml(it.title || it.identifier)}</div>
+                            <div class="hint-line">${this.escapeHtml(it.identifier)}${it.size ? ' · ' + this.formatSize(it.size) : ''}</div>
+                        </div>
+                        <button type="button" class="btn btn-sm btn-outline addon-open-discover-btn"
+                                data-query="${this.escapeHtml(it.title || titleName)}"
+                                data-mode="${this.escapeHtml(modeKey)}">Inspect in Discover</button>
+                    </div>
+                `).join('');
+            };
+
+            const tuHtml = tus.length
+                ? tus.slice(0, 6).map(tu => `
+                    <div class="list-row" style="padding: 8px 0; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 10px;">
+                        <div>
+                            <div style="font-weight: 600;">${this.escapeHtml(tu.display_name)}${tu.media_id_match ? ' <span class="badge badge-accent">Exact Media ID</span>' : ''}</div>
+                            <div class="hint-line">v${this.escapeHtml(tu.version || '?')} · ${this.escapeHtml(tu.filename)}${tu.size ? ' · ' + this.formatSize(tu.size) : ''}</div>
+                        </div>
+                        <button type="button" class="btn btn-sm btn-primary addon-install-tu-btn"
+                                data-tid="${this.escapeHtml(tu.title_id)}"
+                                data-tuid="${this.escapeHtml(tu.tuid)}"
+                                data-fn="${this.escapeHtml(tu.filename)}"
+                                data-url="${this.escapeHtml(tu.download_url)}">Install TU</button>
+                    </div>
+                `).join('')
+                : renderIaList(iaTus, 'No XboxUnity Title Updates found for this Title ID (or Title ID not detected yet).', 'tu');
+
+            bodyEl.innerHTML = `
+                <div class="sub-card" style="margin-bottom: 12px;">
+                    <h4>Title Updates (XboxUnity &amp; Internet Archive)</h4>
+                    ${tuHtml}
+                </div>
+                <div class="sub-card" style="margin-bottom: 12px;">
+                    <h4>Compatibility Packs &amp; HD Content Packs</h4>
+                    ${renderIaList(compats, 'No separate Compatibility Packs found for this title.', 'compat')}
+                </div>
+                <div class="sub-card">
+                    <h4>DLCs, Map Packs &amp; Expansions</h4>
+                    ${renderIaList(dlcs, 'No DLC packs found on Internet Archive for this title.', 'dlc')}
+                </div>
+            `;
+
+            bodyEl.querySelectorAll('.addon-install-tu-btn').forEach(b => {
+                b.addEventListener('click', async () => {
+                    b.disabled = true;
+                    b.textContent = 'Installing...';
+                    stEl.textContent = `Installing ${b.dataset.fn}...`;
+                    try {
+                        const r = await fetch('/api/xbox360/install-unity-tu', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                title_id: b.dataset.tid,
+                                tuid: b.dataset.tuid,
+                                filename: b.dataset.fn,
+                                download_url: b.dataset.url,
+                            }),
+                        });
+                        const out = await r.json();
+                        if (!r.ok || !out.ok) throw new Error(out.error || 'TU install failed');
+                        b.textContent = 'Installed';
+                        stEl.textContent = `Installed Title Update -> ${out.destination}`;
+                    } catch (err) {
+                        b.disabled = false;
+                        b.textContent = 'Retry Install';
+                        stEl.textContent = `Error: ${err.message}`;
+                    }
+                });
+            });
+
+            bodyEl.querySelectorAll('.addon-open-discover-btn').forEach(b => {
+                b.addEventListener('click', () => {
+                    this.closeModal('xbox360AddonsModal');
+                    this.switchView('discover');
+                    this.searchType = b.dataset.mode || 'dlc';
+                    document.querySelectorAll('.search-mode-tabs .mode-btn').forEach(m => {
+                        m.classList.toggle('active', m.dataset.mode === this.searchType);
+                    });
+                    const cf = document.getElementById('consoleFilter');
+                    if (cf) cf.value = 'xbox360';
+                    const si = document.getElementById('searchInput');
+                    if (si) si.value = b.dataset.query || titleName;
+                    this.performSearch(1);
+                });
+            });
+
+            stEl.textContent = `Found ${tus.length + iaTus.length} TU(s), ${compats.length} Compatibility Pack(s), ${dlcs.length} DLC result(s).`;
+        } catch (err) {
+            bodyEl.innerHTML = `<div class="error-text">${this.escapeHtml(err.message)}</div>`;
+            stEl.textContent = 'Lookup failed';
         }
     }
 
@@ -2119,6 +2316,7 @@ class Central360 {
                         ${item.total_size > 0 ? `<span><strong>Size:</strong> ${this.formatSize(item.total_size)}</span>` : ''}
                     </div>
                     ${item.dlc_only_warning ? '<div class="restricted-notice" style="margin-top: 8px;">DLC / Title Update only — install the base game GOD disc to launch in Aurora.</div>' : ''}
+                    ${item.console_key === 'xbox360' ? '<div style="margin-top: 10px;"><button type="button" class="btn btn-sm btn-primary" data-lib-addons="1">Find Title Updates, Compatibility Packs &amp; DLCs</button></div>' : ''}
 
                     <div class="assets-strip">
                         <div class="asset-thumb" id="assetTitleWrap">
@@ -2260,6 +2458,7 @@ class Central360 {
             xbox_og: 'Xbox Original ISO',
             god_folder: 'GOD Folder',
             xbox_og_folder: 'Xbox OG Folder',
+            salvia_rom: 'Retro ROM (Salvia)',
             archive: 'Archive (auto)',
             stfs_xbla: 'XBLA',
             stfs_dlc: 'DLC',
@@ -2271,11 +2470,14 @@ class Central360 {
 
         listEl.innerHTML = this.importQueue.map((item, idx) => {
             const info = item.info;
+            const badgeText = info.input_type === 'salvia_rom' && info.console_name
+                ? `Salvia · ${info.console_name}`
+                : (labels[info.input_type] || info.input_type);
             return `
                 <div class="list-row-card">
                     <div class="list-row-main">
                         <div class="list-row-top">
-                            <span class="badge badge-accent">${this.escapeHtml(labels[info.input_type] || info.input_type)}</span>
+                            <span class="badge badge-accent">${this.escapeHtml(badgeText)}</span>
                             ${info.title_id && info.title_id !== '00000000' ? `<span class="file-console">${this.escapeHtml(info.title_id)}</span>` : ''}
                             ${info.embedded_content_count > 0 ? `<span class="badge badge-pack">+${info.embedded_content_count} DLC</span>` : ''}
                             ${info.size ? `<span class="file-size">${this.formatSize(info.size)}</span>` : ''}
@@ -2445,17 +2647,25 @@ class Central360 {
                     volume_label: document.getElementById('drvLabel').value.trim() || 'XBOX360',
                     exploit: document.getElementById('drvExploit').value,
                     bootstrap: document.getElementById('drvBootstrap').value,
+                    include_360central: document.getElementById('drvInc360Central')?.checked ?? true,
                     include_aurora: document.getElementById('drvIncAurora').checked,
                     include_salvia: document.getElementById('drvIncSalvia').checked,
+                    include_salvia_bios: document.getElementById('drvIncludeBios')?.checked ?? true,
+                    bios_query: document.getElementById('ovBiosQuery')?.value.trim() || '',
+                    salvia_mode: document.getElementById('drvSalviaMode')?.value || 'direct_boot',
                     include_xexmenu: document.getElementById('drvIncXexMenu').checked,
                     include_nandflasher: document.getElementById('drvIncNandFlasher').checked,
+                    sync_covers: document.getElementById('drvSyncCovers')?.checked ?? true,
                     default_boot: document.getElementById('drvDefaultBoot').value,
                     auto_map_paths: document.getElementById('drvAutoMap').checked,
                     local_overrides: {
                         exploit: document.getElementById('ovExploit').value.trim(),
                         bootstrap: document.getElementById('ovBootstrap').value.trim(),
+                        dashboard: document.getElementById('ovDashboard')?.value.trim() || '',
                         aurora: document.getElementById('ovAurora').value.trim(),
                         salvia: document.getElementById('ovSalvia').value.trim(),
+                        salvia_direct_boot: document.getElementById('ovSalviaDirectBoot')?.value.trim() || '',
+                        salvia_bios: document.getElementById('ovSalviaBios')?.value.trim() || '',
                         xexmenu: document.getElementById('ovXexMenu')?.value.trim() || '',
                         nandflasher: document.getElementById('ovNandFlasher')?.value.trim() || '',
                         system_update: document.getElementById('ovSysUpdate').value.trim(),
@@ -2489,6 +2699,8 @@ class Central360 {
 
             await this.loadPathsAndTarget();
             this.loadLibrary();
+            this.loadSalviaBridgeStatus();
+            this.loadCompanionServerConfig();
         } catch (err) {
             out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
         } finally {
@@ -2549,6 +2761,957 @@ class Central360 {
         } finally {
             btn.disabled = false;
         }
+    }
+
+    // ============ 360CENTRAL XBOX 360 DASHBOARD (XDK BUILD & DEPLOY) ============
+
+    async loadDashboardToolchain() {
+        const badge = document.getElementById('dashToolchainBadge');
+        const box = document.getElementById('dashToolchainBox');
+        const buildBtn = document.getElementById('dashBuildXexBtn');
+        if (!badge || !box) return;
+
+        badge.textContent = 'Checking...';
+        badge.className = 'dash-toolchain-badge';
+        try {
+            const res = await fetch('/api/dashboard/toolchain');
+            const tc = await res.json();
+            if (!res.ok) throw new Error(tc.error || 'Toolchain check failed');
+            this.dashToolchain = tc;
+
+            if (tc.can_build_locally) {
+                badge.textContent = 'XDK Ready';
+                badge.className = 'dash-toolchain-badge ready';
+                if (buildBtn) buildBtn.disabled = false;
+            } else {
+                badge.textContent = tc.platform === 'Windows' ? 'XDK Not Found' : `${tc.platform} (Deploy Only)`;
+                badge.className = 'dash-toolchain-badge missing';
+                if (buildBtn) buildBtn.disabled = true;
+            }
+
+            const chips = [
+                `<span class="badge badge-guest">OS: ${this.escapeHtml(tc.platform || 'Unknown')}</span>`,
+                tc.xedk_dir
+                    ? `<span class="status-pill status-completed">XEDK Detected</span>`
+                    : `<span class="status-pill status-cancelled">XEDK Missing</span>`,
+                tc.msbuild_path
+                    ? `<span class="status-pill status-completed">MSBuild v4.0</span>`
+                    : `<span class="status-pill status-cancelled">MSBuild v4.0 Missing</span>`,
+                tc.local_package_path
+                    ? `<span class="status-pill status-completed">Local Package Ready (${this.formatSize(tc.local_package_size || 0)})</span>`
+                    : `<span class="badge badge-guest">No Local Build Yet</span>`,
+            ];
+
+            box.innerHTML = `
+                <div class="list-row-top" style="margin-bottom: 6px; flex-wrap: wrap;">
+                    ${chips.join('')}
+                </div>
+                <p class="subtitle">${this.escapeHtml(tc.note || '')}</p>
+                ${tc.local_package_path ? `<div class="comp-path" style="margin-top: 4px;" title="${this.escapeHtml(tc.local_package_path)}">Package: ${this.escapeHtml(tc.local_package_path)}</div>` : ''}
+            `;
+            this.loadSalviaBridgeStatus();
+            this.loadCompanionServerConfig();
+            this.loadStreamReceiverStatus();
+        } catch (err) {
+            badge.textContent = 'Check Failed';
+            badge.className = 'dash-toolchain-badge missing';
+            box.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    _getQuickStartTourSteps() {
+        return [
+            {
+                view: 'builder',
+                builderTab: 'drive',
+                selector: '#drvPath',
+                expandParent: '.form-group',
+                title: '1. Build Your Playable USB Drive',
+                body: 'Plug in a USB drive or external HDD, pick it here, and click Build Playable Drive below. It installs the dashboard, retro emulators, BIOS files, and all folders automatically.',
+            },
+            {
+                view: 'discover',
+                selector: '#viewDiscover .discover-card',
+                title: '2. Discover Games & Add-ons',
+                body: 'Search 42+ consoles on Internet Archive (games, packs, DLCs & Title Updates). Keep Auto-sort ON to convert Xbox 360 ISOs to GOD and sort every ROM automatically.',
+            },
+            {
+                view: 'import',
+                selector: '#viewImport .search-box',
+                title: '3. Import Games You Already Own',
+                body: 'Drop local Xbox 360 ISOs, Original Xbox games, or retro ROMs here — 360Central converts and installs them straight into the right folders.',
+            },
+            {
+                view: 'library',
+                selector: '#viewLibrary .panel-header-row',
+                title: '4. Browse Your Installed Library',
+                body: 'All installed Xbox 360, Original Xbox, and retro games show up here with auto-fetched cover art, file details, and Title Update / DLC lookups.',
+            },
+            {
+                view: 'builder',
+                builderTab: 'companion',
+                selector: '#viewBuilder [data-builder-pane="companion"]',
+                title: '5. Wireless Bluetooth Audio & Companion',
+                body: 'Pair your Xbox 360 over Wi-Fi/LAN for on-TV downloads, optional live video viewing, and playing Xbox 360 sound straight through your PC/Mac Bluetooth headphones.',
+            },
+            {
+                view: 'builder',
+                builderTab: 'drive',
+                selector: '[data-builder-tab="advanced"]',
+                title: '6. Where to Find Advanced Settings',
+                body: 'Power-user tools (custom XDK builds, Aurora migration, and Original Xbox HddX) live under Advanced right here — and manual folder paths or optional AI settings live in the Profile menu top-right.',
+            },
+        ];
+    }
+
+    maybeShowFirstUseGuide() {
+        try {
+            if (localStorage.getItem('c360_quickstart_seen_v1')) return;
+            setTimeout(() => this.startQuickStartTour(false), 320);
+        } catch (_) {}
+    }
+
+    startQuickStartTour(force = true) {
+        if (!force) {
+            try {
+                if (localStorage.getItem('c360_quickstart_seen_v1')) return;
+            } catch (_) {}
+        }
+        this._tourSteps = this._getQuickStartTourSteps();
+        this._tourIndex = 0;
+        this._tourActive = true;
+        const overlay = document.getElementById('tourOverlay');
+        if (!overlay) return;
+        overlay.classList.add('active');
+        overlay.setAttribute('aria-hidden', 'false');
+
+        if (!this._tourRepositionBound) {
+            this._tourRepositionBound = () => {
+                if (this._tourActive) this._positionQuickStartTour();
+            };
+            this._tourKeyBound = (e) => {
+                if (!this._tourActive) return;
+                if (e.key === 'Escape') this.endQuickStartTour();
+                else if (e.key === 'ArrowRight' || e.key === 'Enter') {
+                    e.preventDefault();
+                    this.stepQuickStartTour(1);
+                } else if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    this.stepQuickStartTour(-1);
+                }
+            };
+        }
+        window.addEventListener('resize', this._tourRepositionBound);
+        window.addEventListener('scroll', this._tourRepositionBound, true);
+        window.addEventListener('keydown', this._tourKeyBound);
+
+        this._renderQuickStartTourStep();
+    }
+
+    stepQuickStartTour(delta) {
+        if (!this._tourActive || !this._tourSteps) return;
+        const next = this._tourIndex + delta;
+        if (next < 0) return;
+        if (next >= this._tourSteps.length) {
+            this.endQuickStartTour();
+            return;
+        }
+        this._tourIndex = next;
+        this._renderQuickStartTourStep();
+    }
+
+    endQuickStartTour() {
+        this._tourActive = false;
+        try {
+            localStorage.setItem('c360_quickstart_seen_v1', '1');
+        } catch (_) {}
+        const overlay = document.getElementById('tourOverlay');
+        if (overlay) {
+            overlay.classList.remove('active');
+            overlay.setAttribute('aria-hidden', 'true');
+        }
+        if (this._tourRepositionBound) {
+            window.removeEventListener('resize', this._tourRepositionBound);
+            window.removeEventListener('scroll', this._tourRepositionBound, true);
+        }
+        if (this._tourKeyBound) {
+            window.removeEventListener('keydown', this._tourKeyBound);
+        }
+    }
+
+    _resolveTourTarget(step) {
+        if (!step || !step.selector) return null;
+        let el = document.querySelector(step.selector);
+        if (el && step.expandParent) {
+            const parent = el.closest(step.expandParent);
+            if (parent) el = parent;
+        }
+        return el;
+    }
+
+    _renderQuickStartTourStep() {
+        const steps = this._tourSteps || [];
+        const step = steps[this._tourIndex];
+        if (!step) return;
+
+        if (step.view && this.activeView !== step.view) {
+            this.switchView(step.view);
+        }
+        if (step.view === 'builder' && step.builderTab) {
+            this.switchBuilderSubtab(step.builderTab);
+        }
+
+        const total = steps.length;
+        const idx = this._tourIndex;
+        const counter = document.getElementById('tourStepCounter');
+        const titleEl = document.getElementById('tourTitle');
+        const bodyEl = document.getElementById('tourBody');
+        const dotsEl = document.getElementById('tourDots');
+        const backBtn = document.getElementById('tourBackBtn');
+        const nextBtn = document.getElementById('tourNextBtn');
+
+        if (counter) counter.textContent = `Step ${idx + 1} of ${total}`;
+        if (titleEl) titleEl.textContent = step.title;
+        if (bodyEl) bodyEl.textContent = step.body;
+        if (dotsEl) {
+            dotsEl.innerHTML = steps.map((_, i) =>
+                `<span class="tour-dot ${i === idx ? 'active' : ''}"></span>`
+            ).join('');
+        }
+        if (backBtn) backBtn.style.display = idx > 0 ? 'inline-flex' : 'none';
+        if (nextBtn) nextBtn.textContent = idx === total - 1 ? 'Done' : 'Next';
+
+        // Scroll target cleanly into view and position spotlight after layout settles
+        requestAnimationFrame(() => {
+            const target = this._resolveTourTarget(step);
+            if (target && target.scrollIntoView) {
+                target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+            }
+            this._positionQuickStartTour();
+            setTimeout(() => {
+                if (this._tourActive) this._positionQuickStartTour();
+            }, 260);
+        });
+    }
+
+    _positionQuickStartTour() {
+        const step = (this._tourSteps || [])[this._tourIndex];
+        const spot = document.getElementById('tourSpotlight');
+        const pop = document.getElementById('tourPopover');
+        if (!step || !spot || !pop) return;
+
+        const target = this._resolveTourTarget(step);
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const pad = 8;
+
+        let rect;
+        if (target) {
+            const r = target.getBoundingClientRect();
+            const top = Math.max(8, r.top - pad);
+            const left = Math.max(8, r.left - pad);
+            const width = Math.min(vw - left - 8, r.width + pad * 2);
+            const height = Math.min(vh - top - 8, Math.min(r.height + pad * 2, vh * 0.62));
+            rect = { top, left, width: Math.max(40, width), height: Math.max(36, height) };
+        } else {
+            rect = { top: vh * 0.25, left: vw * 0.25, width: vw * 0.5, height: 120 };
+        }
+
+        spot.style.top = `${Math.round(rect.top)}px`;
+        spot.style.left = `${Math.round(rect.left)}px`;
+        spot.style.width = `${Math.round(rect.width)}px`;
+        spot.style.height = `${Math.round(rect.height)}px`;
+
+        const popRect = pop.getBoundingClientRect();
+        const popW = popRect.width || Math.min(370, vw - 28);
+        const popH = popRect.height || 185;
+        const gap = 14;
+
+        let popTop = rect.top + rect.height + gap;
+        if (popTop + popH > vh - 14) {
+            const above = rect.top - popH - gap;
+            popTop = above >= 14 ? above : Math.max(14, vh - popH - 14);
+        }
+        let popLeft = rect.left + (rect.width / 2) - (popW / 2);
+        popLeft = Math.max(14, Math.min(vw - popW - 14, popLeft));
+
+        pop.style.top = `${Math.round(popTop)}px`;
+        pop.style.left = `${Math.round(popLeft)}px`;
+    }
+
+    switchBuilderSubtab(tabKey = 'drive') {
+        this.activeBuilderTab = tabKey || 'drive';
+        document.querySelectorAll('.builder-subtab').forEach(btn => {
+            const active = btn.dataset.builderTab === this.activeBuilderTab;
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        document.querySelectorAll('.builder-pane').forEach(pane => {
+            pane.style.display = pane.dataset.builderPane === this.activeBuilderTab ? 'flex' : 'none';
+        });
+        if (this.activeBuilderTab === 'advanced') {
+            this.loadDashboardToolchain();
+        } else if (this.activeBuilderTab === 'companion') {
+            this.loadCompanionServerConfig();
+            this.loadStreamReceiverStatus();
+        }
+    }
+
+    _updateBuilderCompanionDot() {
+        const dot = document.getElementById('builderCompanionDot');
+        if (!dot) return;
+        const live = Boolean(
+            (this.companionConfig && this.companionConfig.enabled) ||
+            (this.streamRxState && this.streamRxState.running)
+        );
+        dot.style.display = live ? 'inline-block' : 'none';
+    }
+
+    async loadSalviaBridgeStatus() {
+        const box = document.getElementById('salviaBridgeStatusBox');
+        if (!box) return;
+        try {
+            const drivePath = document.getElementById('drvPath')?.value.trim() || '';
+            const qs = drivePath ? `?drive_path=${encodeURIComponent(drivePath)}` : '';
+            const res = await fetch(`/api/salvia/bridge-status${qs}`);
+            const st = await res.json();
+            if (!res.ok) throw new Error(st.error || 'Salvia bridge check failed');
+
+            const modePill = st.mode === 'direct_boot'
+                ? '<span class="status-pill status-completed">Salvia Direct-Boot Ready</span>'
+                : (st.mode === 'stock'
+                    ? '<span class="status-pill status-cancelled">Salvia Stock Fallback (Menu Mode)</span>'
+                    : (st.mode === 'disconnected'
+                        ? '<span class="badge badge-guest">Drive Not Connected</span>'
+                        : '<span class="badge badge-guest">Salvia Not Installed on Target</span>'));
+            const pkgPill = st.local_direct_boot_pkg
+                ? `<span class="status-pill status-completed">Local Direct-Boot ZIP Ready (${this.formatSize(st.local_direct_boot_pkg_size || 0)})</span>`
+                : '<span class="badge badge-guest">salvia-bridge/direct_boot.patch</span>';
+
+            box.innerHTML = `
+                <div class="list-row-top" style="margin-bottom: 6px; flex-wrap: wrap;">
+                    ${modePill}
+                    ${pkgPill}
+                </div>
+                <p class="subtitle">${this.escapeHtml(st.note || '')}</p>
+            `;
+        } catch (err) {
+            box.innerHTML = `<div class="subtitle">Salvia bridge status unavailable: ${this.escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    async startDashboardBuild() {
+        const buildBtn = document.getElementById('dashBuildXexBtn');
+        const logBox = document.getElementById('dashBuildLogBox');
+        const out = document.getElementById('dashDeployOutput');
+        const configuration = document.getElementById('dashBuildConfig')?.value || 'Release';
+
+        if (buildBtn) buildBtn.disabled = true;
+        if (out) out.innerHTML = '';
+        if (logBox) {
+            logBox.style.display = 'block';
+            logBox.textContent = `Starting XDK MSBuild (${configuration})...\n`;
+        }
+
+        try {
+            const res = await fetch('/api/dashboard/build', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ configuration })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Failed to start XDK build');
+
+            this.dashBuildJobId = data.job_id;
+            this.pollDashboardBuild();
+        } catch (err) {
+            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+            if (buildBtn && this.dashToolchain?.can_build_locally) buildBtn.disabled = false;
+        }
+    }
+
+    pollDashboardBuild() {
+        if (this.dashBuildPoll) {
+            clearInterval(this.dashBuildPoll);
+            this.dashBuildPoll = null;
+        }
+        const jobId = this.dashBuildJobId;
+        if (!jobId) return;
+
+        const tick = async () => {
+            try {
+                const res = await fetch(`/api/dashboard/build/${encodeURIComponent(jobId)}`);
+                if (!res.ok) return;
+                const job = await res.json();
+                const logBox = document.getElementById('dashBuildLogBox');
+                const out = document.getElementById('dashDeployOutput');
+                const buildBtn = document.getElementById('dashBuildXexBtn');
+
+                if (logBox) {
+                    logBox.style.display = 'block';
+                    logBox.textContent = (job.logs || []).join('\n');
+                    logBox.scrollTop = logBox.scrollHeight;
+                }
+
+                if (job.status !== 'running') {
+                    clearInterval(this.dashBuildPoll);
+                    this.dashBuildPoll = null;
+                    if (buildBtn) buildBtn.disabled = !this.dashToolchain?.can_build_locally;
+
+                    if (job.status === 'completed') {
+                        if (out) {
+                            out.innerHTML = `<div class="success-box"><strong>Build complete!</strong> Ready to deploy: <code>${this.escapeHtml(job.package_path || 'dist/360Central-Xbox360.zip')}</code></div>`;
+                        }
+                        await this.loadDashboardToolchain();
+                    } else {
+                        if (out) {
+                            out.innerHTML = `<div class="error-inline">${this.escapeHtml(job.error || 'XDK build failed.')}</div>`;
+                        }
+                    }
+                }
+            } catch (err) {
+                console.error('Dashboard build poll error:', err);
+            }
+        };
+
+        tick();
+        this.dashBuildPoll = setInterval(tick, 1000);
+    }
+
+    async deployDashboardToDrive() {
+        const out = document.getElementById('dashDeployOutput');
+        const btn = document.getElementById('dashDeployDashBtn');
+        const customPkg = document.getElementById('dashCustomPkgInput')?.value.trim() || '';
+        const driveRoot = document.getElementById('drvPath')?.value.trim() || '';
+        const setDefaultBoot = Boolean(document.getElementById('dashSetDefaultBoot')?.checked);
+
+        if (btn) btn.disabled = true;
+        if (out) out.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Validating XEX2 and deploying 360Central Dashboard...</div>';
+
+        try {
+            const res = await fetch('/api/dashboard/deploy', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    package_path: customPkg,
+                    drive_root: driveRoot,
+                    set_default_boot: setDefaultBoot,
+                    backup_launch_ini: true,
+                })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Dashboard deploy failed');
+
+            if (out) {
+                out.innerHTML = `
+                    <div class="success-box">
+                        <strong>360Central Dashboard deployed to ${this.escapeHtml(data.deployed_to || 'Apps/360Central')}</strong>
+                        (Title ID: <code>${this.escapeHtml(data.title_id || '360C0001')}</code>, ${this.formatSize(data.xex_size || 0)})
+                        <ul>${(data.steps || []).map(s => `<li>${this.escapeHtml(s)}</li>`).join('')}</ul>
+                    </div>
+                `;
+            }
+            this.inspectAuroraMigration();
+        } catch (err) {
+            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    async inspectAuroraMigration() {
+        const preview = document.getElementById('dashMigrationPreview');
+        if (!preview) return;
+        const driveRoot = document.getElementById('drvPath')?.value.trim() || '';
+        preview.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Inspecting target drive/console...</div>';
+        try {
+            const qs = driveRoot ? `?drive_root=${encodeURIComponent(driveRoot)}` : '';
+            const res = await fetch(`/api/dashboard/migration-inspect${qs}`);
+            const info = await res.json();
+            if (!res.ok) throw new Error(info.error || 'Migration inspect failed');
+
+            const pills = [
+                `<span class="badge badge-guest">${this.escapeHtml((info.target_type || '').toUpperCase())}: ${this.escapeHtml(info.target_label || '')}</span>`,
+                info.booting_360central
+                    ? '<span class="status-pill status-completed">Booting 360Central</span>'
+                    : (info.booting_aurora
+                        ? '<span class="status-pill status-cancelled">Currently Booting Aurora</span>'
+                        : '<span class="badge badge-guest">Custom / No launch.ini</span>'),
+                info.has_aurora ? '<span class="badge badge-guest">Apps/Aurora Found</span>' : '',
+                info.has_launch_backup ? `<span class="status-pill status-completed">Backup: ${this.escapeHtml(info.backup_filename)}</span>` : '',
+                `<span class="badge badge-guest">${info.cached_desktop_covers || 0} PC Cover(s) Ready</span>`,
+            ].filter(Boolean);
+
+            preview.innerHTML = `
+                <div class="list-row-top" style="margin-bottom: 6px; flex-wrap: wrap;">${pills.join('')}</div>
+                <div class="subtitle" style="margin-bottom: 6px;"><strong>${this.escapeHtml(info.safety_guarantee || '')}</strong></div>
+                <ul style="margin: 4px 0 0 18px; font-size: 0.85rem;">${(info.planned_actions || []).map(a => `<li>${this.escapeHtml(a)}</li>`).join('')}</ul>
+            `;
+        } catch (err) {
+            preview.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    async replaceAuroraWith360Central() {
+        const out = document.getElementById('dashDeployOutput');
+        const btn = document.getElementById('dashReplaceAuroraBtn');
+        const driveRoot = document.getElementById('drvPath')?.value.trim() || '';
+        const customPkg = document.getElementById('dashCustomPkgInput')?.value.trim() || '';
+        const syncCovers = Boolean(document.getElementById('dashMigrateSyncCovers')?.checked);
+
+        if (btn) btn.disabled = true;
+        if (out) out.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Migrating Aurora -> 360Central (non-destructive; backing up launch.ini)...</div>';
+
+        try {
+            const res = await fetch('/api/dashboard/replace-aurora', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    drive_root: driveRoot,
+                    package_path: customPkg,
+                    sync_covers: syncCovers,
+                })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Replace Aurora migration failed');
+
+            const warnHtml = data.warnings && data.warnings.length
+                ? `<div class="restricted-notice" style="margin-top: 8px;">${data.warnings.map(w => `<div>${this.escapeHtml(w)}</div>`).join('')}</div>`
+                : '';
+            if (out) {
+                out.innerHTML = `
+                    <div class="success-box">
+                        <strong>Migrated to 360Central Dashboard!</strong> (<code>${this.escapeHtml(data.new_default_boot || '')}</code>)
+                        <ul>${(data.steps || []).map(s => `<li>${this.escapeHtml(s)}</li>`).join('')}</ul>
+                        ${warnHtml}
+                    </div>
+                `;
+            }
+            this.inspectAuroraMigration();
+            this.loadSalviaBridgeStatus();
+            this.loadCompanionServerConfig();
+        } catch (err) {
+            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    async restoreAuroraDashboard() {
+        const out = document.getElementById('dashDeployOutput');
+        const btn = document.getElementById('dashRestoreAuroraBtn');
+        const driveRoot = document.getElementById('drvPath')?.value.trim() || '';
+
+        if (btn) btn.disabled = true;
+        if (out) out.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Restoring Aurora default boot...</div>';
+
+        try {
+            const res = await fetch('/api/dashboard/restore-aurora', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ drive_root: driveRoot })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Restore Aurora failed');
+
+            if (out) {
+                out.innerHTML = `
+                    <div class="success-box">
+                        <strong>Aurora Dashboard restored!</strong>
+                        <ul>${(data.steps || []).map(s => `<li>${this.escapeHtml(s)}</li>`).join('')}</ul>
+                    </div>
+                `;
+            }
+            this.inspectAuroraMigration();
+        } catch (err) {
+            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    async syncCoversToDrive() {
+        const out = document.getElementById('dashDeployOutput');
+        const btn = document.getElementById('dashSyncCoversBtn');
+        const driveRoot = document.getElementById('drvPath')?.value.trim() || '';
+
+        if (btn) btn.disabled = true;
+        if (out) out.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Syncing PC-prefetched covers to Apps/360Central/cache/assets/...</div>';
+
+        try {
+            const res = await fetch('/api/dashboard/sync-covers', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ drive_root: driveRoot })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Cover sync failed');
+
+            if (out) {
+                out.innerHTML = `
+                    <div class="success-box">
+                        <strong>${this.escapeHtml(data.note || 'Covers synced!')}</strong>
+                        (${this.formatSize(data.total_bytes || 0)} transferred)
+                    </div>
+                `;
+            }
+        } catch (err) {
+            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    }
+
+    // ============ PHASE 5: CONSOLE COMPANION SERVER (WINDOWS & MACOS LAN BRIDGE) ============
+
+    async loadCompanionServerConfig() {
+        const badge = document.getElementById('companionStatusBadge');
+        const box = document.getElementById('companionConfigBox');
+        const toggleBtn = document.getElementById('companionToggleBtn');
+        const pairedEl = document.getElementById('companionPairedList');
+        if (!badge || !box) return;
+        try {
+            const res = await fetch('/api/companion/server/config');
+            const cfg = await res.json();
+            if (!res.ok) throw new Error(cfg.error || 'Companion config failed');
+            this.companionConfig = cfg;
+            this._updateBuilderCompanionDot();
+
+            if (cfg.enabled) {
+                badge.textContent = `Listening · ${cfg.os || 'PC'}`;
+                badge.className = 'dash-toolchain-badge ready';
+                if (toggleBtn) toggleBtn.textContent = 'Disable Companion Server';
+            } else {
+                badge.textContent = 'Disabled';
+                badge.className = 'dash-toolchain-badge missing';
+                if (toggleBtn) toggleBtn.textContent = 'Enable Companion Server';
+            }
+
+            box.innerHTML = `
+                <div class="list-row-top" style="margin-bottom: 6px; flex-wrap: wrap;">
+                    <span class="badge badge-guest">Host: ${this.escapeHtml(cfg.host_name || 'PC')} (${this.escapeHtml(cfg.os || '')})</span>
+                    <span class="status-pill ${cfg.enabled ? 'status-completed' : 'status-cancelled'}">LAN: ${this.escapeHtml(cfg.host_ip || '127.0.0.1')}:${cfg.http_port || 36001}</span>
+                    <span class="badge badge-guest">UDP Discovery: ${cfg.udp_port || 36000}</span>
+                    <span class="status-pill ${cfg.ai_enabled ? 'status-completed' : 'status-cancelled'}">AI Chat: ${cfg.ai_enabled ? this.escapeHtml(cfg.ai_model || 'Ready') : 'Disabled'}</span>
+                </div>
+                <div style="margin-top: 6px; font-size: 0.95rem;">
+                    Pairing PIN: <strong style="font-size: 1.25rem; letter-spacing: 3px; color: var(--accent);">${this.escapeHtml(cfg.pin || '------')}</strong>
+                    <span class="subtitle" style="margin-left: 10px;">Enter this PIN on Xbox 360 &rarr; Quick Menu &rarr; PC Companion</span>
+                </div>
+            `;
+
+            if (pairedEl) {
+                const list = cfg.paired_consoles || [];
+                if (list.length === 0) {
+                    pairedEl.innerHTML = '<div class="subtitle">No Xbox 360 consoles paired yet.</div>';
+                } else {
+                    pairedEl.innerHTML = list.map(c => `
+                        <div class="list-row" style="padding: 6px 10px; margin-bottom: 4px; background: var(--bg-elevated); border-radius: 6px; display: flex; justify-content: space-between; align-items: center;">
+                            <div>
+                                <strong>${this.escapeHtml(c.console_name || 'Xbox 360')}</strong>
+                                <span class="subtitle" style="margin-left: 8px;">${this.escapeHtml(c.console_ip || 'LAN')} · FTP /${this.escapeHtml(c.ftp_device || 'Hdd1')}</span>
+                            </div>
+                            <button type="button" class="btn btn-sm btn-outline" data-unpair-token="${this.escapeHtml(c.token_id || '')}">Unpair</button>
+                        </div>
+                    `).join('');
+                    pairedEl.querySelectorAll('[data-unpair-token]').forEach(b => {
+                        b.addEventListener('click', () => this.unpairCompanionConsole(b.dataset.unpairToken));
+                    });
+                }
+            }
+        } catch (err) {
+            box.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    async toggleCompanionServer() {
+        const out = document.getElementById('companionActionOutput');
+        const nextEnabled = !(this.companionConfig && this.companionConfig.enabled);
+        try {
+            const res = await fetch('/api/companion/server/toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: nextEnabled })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Toggle failed');
+            await this.loadCompanionServerConfig();
+            if (out) out.innerHTML = `<div class="success-box">Console Companion Server ${data.enabled ? 'enabled on LAN' : 'stopped'}.</div>`;
+        } catch (err) {
+            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    async regenerateCompanionPin() {
+        const out = document.getElementById('companionActionOutput');
+        try {
+            const res = await fetch('/api/companion/server/toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'regenerate_pin' })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'PIN update failed');
+            await this.loadCompanionServerConfig();
+            if (out) out.innerHTML = `<div class="success-box">Generated new 6-digit pairing PIN: <strong>${this.escapeHtml(data.pin || '')}</strong></div>`;
+        } catch (err) {
+            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    async unpairCompanionConsole(tokenId) {
+        await fetch('/api/companion/server/toggle', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'unpair', token_id: tokenId })
+        });
+        await this.loadCompanionServerConfig();
+    }
+
+    async syncCompanionWishlist() {
+        const out = document.getElementById('companionActionOutput');
+        if (out) out.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Pulling pending_pc_queue.json from Xbox 360...</div>';
+        try {
+            const res = await fetch('/api/companion/sync-wishlist', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ pull_from_target: true, auto_start: true })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Wishlist sync failed');
+            if (out) {
+                out.innerHTML = data.synced_count > 0
+                    ? `<div class="success-box">Queued <strong>${data.synced_count}</strong> wishlist game(s) from Xbox 360 (Batch ${this.escapeHtml(data.batch_id || '')})!</div>`
+                    : '<div class="success-box">No pending offline wishlist items found on target drive.</div>';
+            }
+        } catch (err) {
+            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    // ============ XBOX 360 NETWORK AUDIO (BLUETOOTH BRIDGE) & VIDEO STREAM RECEIVER ============
+
+    async loadStreamReceiverStatus() {
+        const badge = document.getElementById('streamRxBadge');
+        const box = document.getElementById('streamRxStatusBox');
+        const toggleBtn = document.getElementById('streamRxToggleBtn');
+        const vu = document.getElementById('streamAudioVuFill');
+        if (!badge || !box) return;
+        try {
+            const res = await fetch('/api/stream/status');
+            const st = await res.json();
+            if (!res.ok) throw new Error(st.error || 'Stream status failed');
+            this.streamRxState = st;
+            this._updateBuilderCompanionDot();
+
+            if (st.audio_active || st.video_active) {
+                badge.textContent = st.audio_active && st.video_active ? 'Audio + Video Live'
+                    : (st.audio_active ? 'Audio Live' : 'Video Live');
+                badge.className = 'dash-toolchain-badge ready';
+            } else if (st.running) {
+                badge.textContent = 'Listening';
+                badge.className = 'dash-toolchain-badge ready';
+            } else {
+                badge.textContent = 'Stopped';
+                badge.className = 'dash-toolchain-badge';
+            }
+
+            if (toggleBtn) {
+                toggleBtn.textContent = st.running ? 'Stop Receiver' : 'Start Receiver';
+                toggleBtn.className = st.running ? 'btn btn-sm btn-outline' : 'btn btn-sm btn-primary';
+            }
+            if (vu) {
+                const pct = Math.min(100, Math.round((st.audio_level || 0) * 100));
+                vu.style.width = `${pct}%`;
+            }
+
+            const chips = [
+                `<span class="badge badge-guest">PC IP: ${this.escapeHtml(st.host_ip || '127.0.0.1')}</span>`,
+                `<span class="badge ${st.audio_active ? 'badge-accent' : 'badge-guest'}">Audio UDP: ${st.audio_port}${st.audio_active ? ` (${st.audio_kbps} kbps · ${st.audio_sample_rate}Hz)` : ''}</span>`,
+                `<span class="badge ${st.video_active ? 'badge-accent' : 'badge-guest'}">Video TCP: ${st.video_port}${st.video_active ? ` (${st.video_width}x${st.video_height} @ ${st.video_fps}fps)` : ''}</span>`,
+            ];
+            if (st.audio_dropped > 0) {
+                chips.push(`<span class="badge badge-guest">Dropped: ${st.audio_dropped}</span>`);
+            }
+            box.innerHTML = `
+                <div class="list-row-top" style="gap: 8px; flex-wrap: wrap; margin-bottom: 6px;">${chips.join('')}</div>
+                <p class="subtitle">${st.running
+                    ? 'On your Xbox 360, open <strong>Quick Menu &rarr; Audio (Bluetooth Bridge) &amp; Video Stream</strong> and toggle Audio ON. Click <strong>Listen on PC / Bluetooth Output</strong> to route sound to your Bluetooth headphones/speakers.'
+                    : 'Click <strong>Start Receiver</strong> (or toggle Streaming ON from a paired Xbox 360 to auto-start).'
+                }</p>
+            `;
+
+            if (st.running && !this._streamStatusTimer) {
+                this._streamStatusTimer = setInterval(() => {
+                    if (this.activeView === 'builder') this.loadStreamReceiverStatus();
+                }, 1000);
+            } else if (!st.running && this._streamStatusTimer) {
+                clearInterval(this._streamStatusTimer);
+                this._streamStatusTimer = null;
+            }
+        } catch (err) {
+            badge.textContent = 'Error';
+            badge.className = 'dash-toolchain-badge missing';
+        }
+    }
+
+    async toggleStreamReceiver() {
+        const out = document.getElementById('streamRxOutput');
+        const nextEnabled = !(this.streamRxState && this.streamRxState.running);
+        try {
+            const res = await fetch('/api/stream/toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: nextEnabled }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Toggle failed');
+            if (!data.running) {
+                this.stopWebAudioPlayback();
+                this.hideStreamVideoFeed();
+            }
+            await this.loadStreamReceiverStatus();
+            if (out) out.innerHTML = `<div class="success-box">Xbox 360 Stream Receiver ${data.running ? `listening on UDP ${data.audio_port} / TCP ${data.video_port}` : 'stopped'}.</div>`;
+        } catch (err) {
+            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    async toggleWebAudioPlayback() {
+        if (this._audioPlayActive) {
+            this.stopWebAudioPlayback();
+            return;
+        }
+        const btn = document.getElementById('streamListenAudioBtn');
+        const out = document.getElementById('streamRxOutput');
+        try {
+            if (!this.streamRxState || !this.streamRxState.running) {
+                await fetch('/api/stream/toggle', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: true }),
+                });
+                await this.loadStreamReceiverStatus();
+            }
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            try {
+                this._audioCtx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+            } catch (_) {
+                // Fallback for Bluetooth headsets / WKWebView enforcing native hardware sample rate
+                this._audioCtx = new AudioCtx();
+            }
+            await this._audioCtx.resume();
+            this._audioGain = this._audioCtx.createGain();
+            const vol = Number(document.getElementById('streamVolumeSlider')?.value ?? 90) / 100;
+            this._audioGain.gain.value = this._audioMuted ? 0 : vol;
+            this._audioGain.connect(this._audioCtx.destination);
+
+            this._audioAbort = new AbortController();
+            this._audioPlayActive = true;
+            if (btn) {
+                btn.textContent = 'Stop Listening';
+                btn.className = 'btn btn-sm btn-outline';
+            }
+
+            const resp = await fetch('/api/stream/audio.pcm', { signal: this._audioAbort.signal });
+            if (!resp.ok || !resp.body) throw new Error('Audio stream unavailable');
+            const sr = Number(resp.headers.get('X-Audio-Sample-Rate') || 48000);
+            const ch = Number(resp.headers.get('X-Audio-Channels') || 2);
+            const reader = resp.body.getReader();
+            let nextPlayTime = this._audioCtx.currentTime + 0.04;
+            let carry = new Uint8Array(0);
+            const frameBytes = ch * 2;
+
+            while (this._audioPlayActive) {
+                const { value, done } = await reader.read();
+                if (done || !value) break;
+                let merged = new Uint8Array(carry.length + value.length);
+                merged.set(carry, 0);
+                merged.set(value, carry.length);
+                const usable = merged.length - (merged.length % frameBytes);
+                carry = merged.slice(usable);
+                if (usable < frameBytes) continue;
+
+                const frames = usable / frameBytes;
+                const audioBuf = this._audioCtx.createBuffer(ch, frames, sr);
+                const dv = new DataView(merged.buffer, merged.byteOffset, usable);
+                for (let c = 0; c < ch; c++) {
+                    const outCh = audioBuf.getChannelData(c);
+                    for (let i = 0; i < frames; i++) {
+                        outCh[i] = dv.getInt16((i * ch + c) * 2, true) / 32768.0;
+                    }
+                }
+                const now = this._audioCtx.currentTime;
+                if (nextPlayTime < now + 0.015 || nextPlayTime > now + 0.18) {
+                    nextPlayTime = now + 0.035;
+                }
+                const src = this._audioCtx.createBufferSource();
+                src.buffer = audioBuf;
+                src.connect(this._audioGain);
+                src.start(nextPlayTime);
+                nextPlayTime += audioBuf.duration;
+            }
+        } catch (err) {
+            if (err.name !== 'AbortError' && out) {
+                out.innerHTML = `<div class="error-inline">Audio playback stopped: ${this.escapeHtml(err.message)}</div>`;
+            }
+        } finally {
+            this.stopWebAudioPlayback();
+        }
+    }
+
+    stopWebAudioPlayback() {
+        this._audioPlayActive = false;
+        try { this._audioAbort?.abort(); } catch (_) {}
+        this._audioAbort = null;
+        try { this._audioCtx?.close(); } catch (_) {}
+        this._audioCtx = null;
+        this._audioGain = null;
+        const btn = document.getElementById('streamListenAudioBtn');
+        if (btn) {
+            btn.textContent = 'Listen on PC / Bluetooth Output';
+            btn.className = 'btn btn-sm btn-primary';
+        }
+    }
+
+    toggleWebAudioMute() {
+        this._audioMuted = !this._audioMuted;
+        const btn = document.getElementById('streamMuteAudioBtn');
+        if (btn) btn.textContent = this._audioMuted ? 'Unmute' : 'Mute';
+        if (this._audioGain) {
+            const vol = Number(document.getElementById('streamVolumeSlider')?.value ?? 90) / 100;
+            this._audioGain.gain.value = this._audioMuted ? 0 : vol;
+        }
+    }
+
+    setWebAudioVolume(val) {
+        if (this._audioGain && !this._audioMuted) {
+            this._audioGain.gain.value = Math.max(0, Math.min(1, val));
+        }
+    }
+
+    toggleStreamVideoFeed() {
+        const wrap = document.getElementById('streamVideoWrap');
+        const img = document.getElementById('streamVideoImg');
+        const btn = document.getElementById('streamToggleVideoBtn');
+        if (!wrap || !img) return;
+        const visible = wrap.style.display !== 'none';
+        if (visible) {
+            this.hideStreamVideoFeed();
+        } else {
+            wrap.style.display = 'block';
+            img.src = `/api/stream/video.mjpg?t=${Date.now()}`;
+            if (btn) btn.textContent = 'Hide Video Feed';
+        }
+    }
+
+    hideStreamVideoFeed() {
+        const wrap = document.getElementById('streamVideoWrap');
+        const img = document.getElementById('streamVideoImg');
+        const btn = document.getElementById('streamToggleVideoBtn');
+        if (wrap) wrap.style.display = 'none';
+        if (img) img.removeAttribute('src');
+        if (btn) btn.textContent = 'Show Video Feed';
     }
 
     async cleanSystemUpdates() {
@@ -2721,8 +3884,9 @@ class Central360 {
 
             this.setTargetMode(this.targetSettings.target_type || 'local');
             document.getElementById('targetLocalPath').value = this.targetSettings.local_path || '';
-            if (this.targetSettings.local_path && !document.getElementById('drvPath').value) {
-                document.getElementById('drvPath').value = this.targetSettings.local_path;
+            const drvInp = document.getElementById('drvPath');
+            if (drvInp && !drvInp.value && data.target_connected && this.targetSettings.local_path) {
+                drvInp.value = this.targetSettings.local_path;
             }
 
             const ftp = this.targetSettings.ftp || {};
@@ -2803,6 +3967,8 @@ class Central360 {
             fb.className = 'hint-line success';
             await this.loadPathsAndTarget();
             this.loadLibrary();
+            this.loadSalviaBridgeStatus();
+            this.loadCompanionServerConfig();
         } catch (err) {
             fb.textContent = err.message;
             fb.className = 'hint-line error';
@@ -2857,6 +4023,8 @@ class Central360 {
             fb.className = 'hint-line success';
             await this.loadPathsAndTarget();
             this.loadLibrary();
+            this.loadSalviaBridgeStatus();
+            this.loadCompanionServerConfig();
         } catch (err) {
             fb.textContent = err.message;
             fb.className = 'hint-line error';

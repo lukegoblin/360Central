@@ -111,8 +111,11 @@ GOD_SUBTABLES_PER_PART = 203
 GOD_BLOCKS_PER_PART = GOD_BLOCKS_PER_SUBTABLE * GOD_SUBTABLES_PER_PART  # ~169.6 MB per part
 
 DEFAULT_TXBM_CONFIG = {
-    'version': 4,
+    'version': 5,
     'apps_path': 'Apps',
+    'dashboard_path': 'Apps/360Central',
+    'default_dashboard': '360central',
+    'assets_cache_path': 'Apps/360Central/cache/assets',
     'aurora_path': 'Apps/Aurora',
     'salvia_path': 'Apps/Salvia',
     'badupdate_path': 'BadUpdatePayload',
@@ -128,8 +131,8 @@ DEFAULT_TXBM_CONFIG = {
 
 
 def _migrate_txbm_config(loaded):
-    """Upgrade v1/v2/v3 .txbm defaults to the v4 Apps/Aurora, Apps/Salvia, Apps/Salvia/roms,
-    Games Xbox, Games Xbox360, BadUpdatePayload, Emulators, Homebrew, Downloads layout."""
+    """Upgrade v1/v2/v3/v4 .txbm defaults to v5 (adds Apps/360Central dashboard + shared assets cache
+    while preserving Apps/Aurora, Apps/Salvia, Apps/Salvia/roms, Games Xbox, Games Xbox360, etc.)."""
     if not isinstance(loaded, dict):
         return {}
     migrated = dict(loaded)
@@ -144,7 +147,11 @@ def _migrate_txbm_config(loaded):
     if ver < 4:
         if str(migrated.get('roms_path', '')).replace('\\', '/').strip('/').lower() in ('', 'roms'):
             migrated['roms_path'] = DEFAULT_TXBM_CONFIG['roms_path']
-        migrated['version'] = 4
+    if ver < 5:
+        migrated.setdefault('dashboard_path', DEFAULT_TXBM_CONFIG['dashboard_path'])
+        migrated.setdefault('default_dashboard', 'aurora' if ver >= 3 else DEFAULT_TXBM_CONFIG['default_dashboard'])
+        migrated.setdefault('assets_cache_path', DEFAULT_TXBM_CONFIG['assets_cache_path'])
+        migrated['version'] = 5
     for k, v in DEFAULT_TXBM_CONFIG.items():
         migrated.setdefault(k, v)
     return migrated
@@ -161,9 +168,14 @@ BUILDER_REPOS = {
         'asset_hint': 'usb',
         'fallback_url': 'https://github.com/grimdoomer/Xbox360BadUpdate/releases',
     },
+    'xeunshackle_max': {
+        'name': 'XeUnshackle-Max (Seamless Auto-Boot)',
+        'repos': ['klofi/XeUnshackle-Max', 'Byrom90/XeUnshackle'],
+        'fallback_url': 'https://github.com/klofi/XeUnshackle-Max/releases',
+    },
     'xeunshackle': {
         'name': 'XeUnshackle (Byrom90)',
-        'repos': ['Byrom90/XeUnshackle'],
+        'repos': ['Byrom90/XeUnshackle', 'klofi/XeUnshackle-Max'],
         'fallback_url': 'https://github.com/Byrom90/XeUnshackle/releases',
     },
     'freemyxe': {
@@ -180,6 +192,12 @@ BUILDER_REPOS = {
         'name': 'Salvia 360 (danibiker)',
         'repos': ['danibiker/Salvia'],
         'asset_hint': '360',
+        'fallback_url': 'https://github.com/danibiker/Salvia/releases',
+    },
+    'salvia_direct_boot': {
+        'name': 'Salvia 360 Direct-Boot Bridge (360Central)',
+        'repos': ['danibiker/Salvia'],
+        'asset_hint': 'directboot',
         'fallback_url': 'https://github.com/danibiker/Salvia/releases',
     },
     'xexmenu': {
@@ -2817,10 +2835,14 @@ class LocalTarget:
         _write_drive_text_file(self.txbm_path, json.dumps(self.config, indent=2))
 
     def init_structure(self, salvia_console_folders=None):
+        dash_base = self.config.get('dashboard_path', 'Apps/360Central')
+        assets_cache = self.config.get('assets_cache_path', f'{dash_base}/cache/assets')
         salvia_base = self.config.get('salvia_path', 'Apps/Salvia')
         roms_root = self.config.get('roms_path', 'Apps/Salvia/roms')
         base_dirs = [
             self.config.get('apps_path', 'Apps'),
+            dash_base,
+            assets_cache,
             self.config.get('aurora_path', 'Apps/Aurora'),
             salvia_base,
             roms_root,
@@ -3279,6 +3301,45 @@ class FTPTarget:
             self._ensure_remote_dir(ftp, self._remote_path())
             payload = io.BytesIO(json.dumps(self.config, indent=2).encode('utf-8'))
             ftp.storbinary(f'STOR {self._remote_path(".txbm")}', payload)
+        finally:
+            try:
+                ftp.quit()
+            except Exception:
+                ftp.close()
+
+    def list_names(self, rel_dir=''):
+        ftp = self._connect()
+        try:
+            return self._list_names(ftp, self._remote_path(rel_dir))
+        finally:
+            try:
+                ftp.quit()
+            except Exception:
+                ftp.close()
+
+    def read_text_file(self, rel_path):
+        ftp = self._connect()
+        buf = io.BytesIO()
+        try:
+            ftp.retrbinary(f'RETR {self._remote_path(rel_path)}', buf.write)
+            return buf.getvalue().decode('utf-8', errors='replace')
+        except Exception:
+            return None
+        finally:
+            try:
+                ftp.quit()
+            except Exception:
+                ftp.close()
+
+    def write_text_file(self, rel_path, content):
+        ftp = self._connect()
+        try:
+            remote_full = self._remote_path(rel_path)
+            remote_dir = os.path.dirname(remote_full).replace('\\', '/')
+            if remote_dir and remote_dir != '/':
+                self._ensure_remote_dir(ftp, remote_dir)
+            payload = io.BytesIO(content.encode('utf-8'))
+            ftp.storbinary(f'STOR {remote_full}', payload)
         finally:
             try:
                 ftp.quit()
@@ -4929,13 +4990,18 @@ def build_playable_drive(
     volume_label='XBOX360',
     exploit='abadavatar',
     bootstrap='xeunshackle',
-    include_aurora=True,
+    include_360central=True,
+    include_aurora=False,
     include_salvia=True,
+    salvia_mode='direct_boot',
     include_xexmenu=True,
     include_nandflasher=False,
-    default_boot='aurora',
+    default_boot='360central',
     local_overrides=None,
     download_cache_dir=None,
+    consoles_json_path='',
+    assets_cache_dir='',
+    sync_covers=False,
 ):
     """Full BadBuilder + Salvia + Aurora playable drive builder."""
     local_overrides = local_overrides or {}
@@ -4947,6 +5013,15 @@ def build_playable_drive(
         fmt_res = format_drive_fat32(drive_abs, label=volume_label, confirmed=format_confirmed)
         drive_abs = os.path.abspath(fmt_res['drive'])
         steps_log.append(f"Formatted {fmt_res['drive']} as FAT32 (label: {fmt_res['label']})")
+    elif not os.path.isdir(drive_abs):
+        if (
+            (sys.platform == 'darwin' and drive_abs.startswith('/Volumes/'))
+            or (sys.platform == 'win32' and not os.path.exists(os.path.splitdrive(drive_abs)[0] + '\\'))
+            or (sys.platform.startswith('linux') and drive_abs.startswith(('/media/', '/run/media/', '/mnt/')))
+        ):
+            raise FileNotFoundError(
+                f"Target drive '{drive_abs}' is not currently connected. Plug in your USB/HDD drive and try again."
+            )
 
     os.makedirs(drive_abs, exist_ok=True)
     cache_root = download_cache_dir or os.path.join(tempfile.gettempdir(), '360central_pkg_cache')
@@ -5066,8 +5141,68 @@ def build_playable_drive(
     if exploit in ('abadavatar', 'badupdate'):
         _install_exploit_pkg(exploit)
 
-    if bootstrap in ('xeunshackle', 'freemyxe'):
+    if bootstrap in ('xeunshackle_max', 'xeunshackle', 'freemyxe'):
         _install_bootstrap_pkg(bootstrap)
+        if bootstrap in ('xeunshackle_max', 'xeunshackle'):
+            # Write unattended XeUnshackleConfig.txt so ABadAvatar boots straight into
+            # 360Central.xex without requiring the user to press < BACK on the dump screen.
+            payload_dir = os.path.join(drive_abs, 'BadUpdatePayload')
+            os.makedirs(payload_dir, exist_ok=True)
+            cfg_path = os.path.join(payload_dir, 'XeUnshackleConfig.txt')
+            cfg_text = (
+                "AutoStartDelay=1.50\n"
+                "PlayVideo=0\n"
+                "ShowKeys=0\n"
+                "VideoVolume=100\n"
+            )
+            with open(cfg_path, 'w', encoding='utf-8', newline='\r\n') as cf:
+                cf.write(cfg_text)
+            steps_log.append(
+                "Configured BadUpdatePayload/XeUnshackleConfig.txt (AutoStartDelay=1.50, PlayVideo=0) "
+                "for seamless hands-free boot into 360Central without pressing BACK"
+            )
+
+    dash_rel_dir = target.config.get('dashboard_path', 'Apps/360Central').strip('/') or 'Apps/360Central'
+    dash_rel_win = dash_rel_dir.replace('/', '\\')
+    central_xex_rel = f'{dash_rel_win}\\360Central.xex'
+    central_installed = False
+    if include_360central:
+        dash_override = (
+            str(local_overrides.get('dashboard', '')).strip().strip('"').strip("'")
+            or str(local_overrides.get('360central', '')).strip().strip('"').strip("'")
+        )
+        repo_dir = os.path.dirname(os.path.abspath(__file__))
+        dash_candidates = [
+            dash_override,
+            os.path.join(cache_root, '360Central-Xbox360-local.zip'),
+            os.path.join(repo_dir, 'dist', '360Central-Xbox360.zip'),
+            os.path.join(repo_dir, 'cache', 'packages', '360Central-Xbox360-local.zip'),
+        ]
+        chosen_dash_pkg = next((p for p in dash_candidates if p and os.path.isfile(p)), '')
+        if chosen_dash_pkg:
+            try:
+                dres = deploy_dashboard_package(
+                    chosen_dash_pkg,
+                    target,
+                    consoles_json_path=consoles_json_path or os.path.join(repo_dir, 'shared', 'consoles.json'),
+                    set_default_boot=False,
+                    backup_launch_ini=False,
+                )
+                central_installed = True
+                steps_log.append(
+                    f"Installed 360Central Dashboard ({dres['files_count']} file(s) -> {dash_rel_dir}/)"
+                )
+            except Exception as exc:
+                warnings.append(f'360Central Dashboard package install failed ({exc}).')
+        else:
+            os.makedirs(target.resolve(dash_rel_dir), exist_ok=True)
+            cjson = consoles_json_path or os.path.join(repo_dir, 'shared', 'consoles.json')
+            if os.path.isfile(cjson):
+                shutil.copy2(cjson, target.resolve(dash_rel_dir, 'consoles.json'))
+            warnings.append(
+                'No local 360Central-Xbox360.zip / 360Central.xex package found yet. '
+                'Build with VS2010 + XDK in the Dashboard card (or select a prebuilt package override) to populate Apps/360Central/360Central.xex.'
+            )
 
     aurora_rel_dir = target.config.get('aurora_path', 'Apps/Aurora').strip('/')
     aurora_rel_win = aurora_rel_dir.replace('/', '\\')
@@ -5084,16 +5219,51 @@ def build_playable_drive(
     salvia_rel_win = salvia_rel_dir.replace('/', '\\')
     salvia_xex_rel = f'{salvia_rel_win}\\Salvia.xex'
     hidmouse_rel = ''
+    salvia_bridge_mode = 'missing'
     if include_salvia:
-        sd = _install_pkg('salvia', salvia_rel_dir, 'salvia')
+        sd = None
+        want_direct_boot = (str(salvia_mode or 'direct_boot').strip().lower() == 'direct_boot')
+        if want_direct_boot:
+            # 1. Prefer explicit local Direct-Boot Salvia override or local packaged bridge ZIP
+            direct_zip_candidates = [
+                str(local_overrides.get('salvia_direct_boot', '')).strip().strip('"').strip("'"),
+                os.path.join(cache_root, 'Salvia-DirectBoot-Xbox360-local.zip'),
+            ]
+            chosen_direct_zip = next((p for p in direct_zip_candidates if p and os.path.isfile(p)), '')
+            if chosen_direct_zip:
+                stage = tempfile.mkdtemp(prefix='c360_pkg_salvia_db_')
+                try:
+                    extract_input_archive(chosen_direct_zip, stage)
+                    src_dir = _unwrap_single_root(stage)
+                    dest_dir = os.path.join(drive_abs, salvia_rel_dir)
+                    os.makedirs(dest_dir, exist_ok=True)
+                    shutil.copytree(src_dir, dest_dir, dirs_exist_ok=True)
+                    sd = dest_dir
+                    steps_log.append(
+                        f'Installed Salvia 360 Direct-Boot package ({os.path.basename(chosen_direct_zip)})'
+                    )
+                finally:
+                    shutil.rmtree(stage, ignore_errors=True)
+            else:
+                # 2. Try local salvia override (could already be a patched Direct-Boot zip) or upstream release
+                sd = _install_pkg('salvia', salvia_rel_dir, 'salvia')
+        else:
+            sd = _install_pkg('salvia', salvia_rel_dir, 'salvia')
+
         if sd:
             xexs = _find_xex_files(sd)
             salvia_main = next((x for x in xexs if 'salvia' in os.path.basename(x).lower()), None)
+            salvia_main_abs = ''
             if salvia_main:
                 salvia_xex_rel = f'{salvia_rel_win}\\' + salvia_main.replace('/', '\\')
+                salvia_main_abs = os.path.join(sd, salvia_main)
+            elif xexs:
+                salvia_main_abs = os.path.join(sd, xexs[0])
+
             hm = next((x for x in xexs if 'hidmouse' in os.path.basename(x).lower()), None)
             if hm:
                 hidmouse_rel = f'{salvia_rel_win}\\' + hm.replace('/', '\\')
+
             roms_rel_dir = target.config.get('roms_path', 'Apps/Salvia/roms').strip('/')
             root_roms = target.resolve(roms_rel_dir)
             os.makedirs(root_roms, exist_ok=True)
@@ -5109,7 +5279,42 @@ def build_playable_drive(
                         shutil.rmtree(nested_roms, ignore_errors=True)
             for folder in salvia_console_folders:
                 os.makedirs(target.resolve(roms_rel_dir, folder), exist_ok=True)
-            steps_log.append('Configured Apps/Salvia with system/, saves/, states/, cheats/, plugins/, and Apps/Salvia/roms/<console>/ folders')
+
+            # Inspect installed Salvia.xex for C360_SALVIA_DIRECT_BOOT_V1 marker and write salvia_bridge.json
+            has_marker = bool(salvia_main_abs and scan_file_for_marker(salvia_main_abs, SALVIA_DIRECT_BOOT_MARKER))
+            bridge_manifest_path = os.path.join(sd, 'salvia_bridge.json')
+            existing_direct = False
+            if os.path.isfile(bridge_manifest_path):
+                try:
+                    with open(bridge_manifest_path, 'r', encoding='utf-8') as bf:
+                        existing_direct = bool(json.load(bf).get('direct_boot'))
+                except Exception:
+                    existing_direct = False
+
+            direct_enabled = bool(has_marker or existing_direct)
+            salvia_bridge_mode = 'direct_boot' if direct_enabled else 'stock'
+            bridge_payload = {
+                'direct_boot': direct_enabled,
+                'bridge_version': 1 if direct_enabled else 0,
+                'protocol': 'salvia_handoff_v1',
+                'signature': SALVIA_DIRECT_BOOT_MARKER.decode('ascii') if has_marker else '',
+                'requested_mode': 'direct_boot' if want_direct_boot else 'stock',
+            }
+            _write_drive_text_file(bridge_manifest_path, json.dumps(bridge_payload, indent=2) + '\n')
+
+            if direct_enabled:
+                steps_log.append(
+                    'Configured Apps/Salvia with Direct-Boot Handoff enabled (zero-menu ROM launch + auto-return to 360Central)'
+                )
+            else:
+                steps_log.append(
+                    'Configured Apps/Salvia in Stock Menu Fallback mode with system/, saves/, states/, cheats/, plugins/, and 40 roms/<console>/ folders'
+                )
+                if want_direct_boot:
+                    warnings.append(
+                        'Salvia Direct-Boot package was not supplied locally, so Stock Salvia was installed in graceful fallback mode. '
+                        'Build with salvia-bridge/direct_boot.patch (or select a Salvia Direct-Boot .zip override) for 1-click ROM boot.'
+                    )
 
     xexmenu_xex_rel = 'Homebrew\\XeXMenu\\default.xex'
     if include_xexmenu:
@@ -5133,28 +5338,66 @@ def build_playable_drive(
         extract_input_archive(sys_upd, os.path.join(drive_abs, '$SystemUpdate'))
         steps_log.append('Extracted 2.0.17559.0 $SystemUpdate to drive root')
 
-    default_xex = {'aurora': aurora_xex_rel, 'salvia': salvia_xex_rel, 'xexmenu': xexmenu_xex_rel}.get(default_boot, aurora_xex_rel)
+    default_xex = {
+        '360central': central_xex_rel,
+        'aurora': aurora_xex_rel,
+        'salvia': salvia_xex_rel,
+        'xexmenu': xexmenu_xex_rel,
+    }.get(default_boot, central_xex_rel)
+    target.config['default_dashboard'] = default_boot if default_boot in ('360central', 'aurora', 'salvia', 'xexmenu') else '360central'
+    target.save_txbm()
+
+    if sync_covers and assets_cache_dir and os.path.isdir(assets_cache_dir):
+        cov_res = sync_covers_to_target(target, assets_cache_dir)
+        steps_log.append(
+            f"Synced {cov_res['copied']} cover asset(s) to {cov_res['dest_rel']}/ ({cov_res['skipped']} already up-to-date)"
+        )
+    plugin_rel_disk = os.path.join(drive_abs, dash_rel_dir, '360CentralPlugin.xex')
+    plugin2_line = (
+        f"plugin2 = Usb:\\{dash_rel_win}\\360CentralPlugin.xex"
+        if os.path.isfile(plugin_rel_disk)
+        else f"; plugin2 = Usb:\\{dash_rel_win}\\360CentralPlugin.xex"
+    )
     launch_lines = [
         "[Paths]",
         f"Default = Usb:\\{default_xex}",
         "",
         "[Plugins]",
         f"plugin1 = Usb:\\{hidmouse_rel}" if hidmouse_rel else f"; plugin1 = Usb:\\{salvia_rel_win}\\plugins\\hidmouse.xex",
+        plugin2_line,
         "",
         "[Settings]",
-        "nxemini = true",
-        "pingpatch = true",
-        "contpatch = false",
-        "fatalfreeze = false",
-        "fatalreboot = false",
-        "livestrong = true",
+        "; Perfected Xbox Live anti-ban protection",
         "liveblock = true",
+        "livestrong = true",
+        "noupdater = true",
+        "signnotice = true",
+        "xhttp = true",
+        "; Full Aurora / DashLaunch game & content patches",
+        "contpatch = true",
+        "xblapatch = true",
+        "licpatch = true",
+        "fakelive = false",
+        "pingpatch = true",
+        "autoswap = true",
+        "devlink = false",
+        "nxemini = true",
+        "fatalfreeze = false",
+        "fatalreboot = true",
         "",
     ]
     _write_drive_text_file(os.path.join(drive_abs, 'launch.ini'), '\n'.join(launch_lines))
     steps_log.append(f'Wrote launch.ini (Default = Usb:\\{default_xex})')
 
-    return {'success': True, 'drive_root': drive_abs, 'steps': steps_log, 'warnings': warnings}
+    return {
+        'success': True,
+        'drive_root': drive_abs,
+        'default_boot': default_boot,
+        'central_installed': central_installed,
+        'salvia_bridge_mode': salvia_bridge_mode,
+        'steps': steps_log,
+        'warnings': warnings,
+    }
 
 
 def install_xbox_og_compatibility(target, compat_zip_path, fixer_zip_path=''):
@@ -5243,3 +5486,1138 @@ def clean_system_updates_local(target):
                         except OSError:
                             pass
     return removed
+
+
+# ============ 360Central Native Xbox 360 Dashboard (XDK Toolchain & Deploy) ============
+
+def detect_xdk_toolchain(repo_root, pkg_cache_dir=''):
+    """Inspect host OS for Microsoft Xbox 360 SDK (XDK) + VS2010 MSBuild v4.0
+    and any locally built 360Central-Xbox360.zip dashboard package.
+
+    Never bundles or redistributes proprietary Microsoft SDK files.
+    """
+    plat = platform.system()
+    repo_abs = os.path.abspath(repo_root) if repo_root else ''
+    dash_dir = os.path.join(repo_abs, 'xbox360-dash') if repo_abs else ''
+    vcxproj_path = os.path.join(dash_dir, '360CentralDash.vcxproj')
+    build_script = os.path.join(dash_dir, 'scripts', 'build_xex.ps1')
+    has_source = os.path.isfile(vcxproj_path) and os.path.isfile(build_script)
+
+    xedk_dir = ''
+    has_imagexex = False
+    msbuild_path = ''
+    has_xbox_props = False
+    missing = []
+
+    if plat == 'Windows':
+        xedk_candidates = []
+        env_xedk = os.environ.get('XEDK', '').strip().strip('"')
+        if env_xedk:
+            xedk_candidates.append(env_xedk)
+        xedk_candidates.extend([
+            r'C:\Program Files (x86)\Microsoft Xbox 360 SDK',
+            r'C:\Program Files\Microsoft Xbox 360 SDK',
+        ])
+        for cand in xedk_candidates:
+            if cand and os.path.isfile(os.path.join(cand, 'include', 'xbox', 'xtl.h')):
+                xedk_dir = os.path.abspath(cand)
+                break
+        if xedk_dir:
+            has_imagexex = os.path.isfile(os.path.join(xedk_dir, 'bin', 'win32', 'imagexex.exe'))
+            if not has_imagexex:
+                missing.append('imagexex.exe inside %XEDK%\\bin\\win32')
+        else:
+            missing.append('Microsoft Xbox 360 SDK (set %XEDK% or install to Program Files (x86))')
+
+        for cand in (
+            r'C:\Windows\Microsoft.NET\Framework\v4.0.30319\MSBuild.exe',
+            r'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe',
+        ):
+            if os.path.isfile(cand):
+                msbuild_path = cand
+                break
+        if not msbuild_path:
+            missing.append('.NET 4.0 / VS2010 MSBuild.exe')
+
+        xbox_props = r'C:\Program Files (x86)\MSBuild\Microsoft.Cpp\v4.0\Platforms\Xbox 360\Microsoft.Cpp.Xbox 360.default.props'
+        has_xbox_props = os.path.isfile(xbox_props)
+        if not has_xbox_props:
+            missing.append('VS2010 Xbox 360 MSBuild platform props (install XDK VS2010 integration)')
+
+        if not has_source:
+            missing.append('xbox360-dash/ source tree (clone repo to compile locally)')
+    else:
+        missing.append('Windows host required for local XDK compilation (macOS/Linux can deploy prebuilt packages)')
+
+    # Look for existing local dashboard package
+    pkg_candidates = []
+    if pkg_cache_dir:
+        pkg_candidates.append(os.path.join(pkg_cache_dir, '360Central-Xbox360-local.zip'))
+    if repo_abs:
+        pkg_candidates.append(os.path.join(repo_abs, 'dist', '360Central-Xbox360.zip'))
+        pkg_candidates.append(os.path.join(repo_abs, 'cache', 'packages', '360Central-Xbox360-local.zip'))
+
+    local_pkg = ''
+    local_pkg_size = 0
+    local_pkg_mtime = 0.0
+    for cand in pkg_candidates:
+        if cand and os.path.isfile(cand):
+            st = os.stat(cand)
+            if st.st_mtime >= local_pkg_mtime:
+                local_pkg = os.path.abspath(cand)
+                local_pkg_size = st.st_size
+                local_pkg_mtime = st.st_mtime
+
+    can_build = bool(plat == 'Windows' and xedk_dir and msbuild_path and has_source)
+
+    if can_build:
+        note = f'Ready to compile 360Central.xex using XDK at {xedk_dir}.'
+        if not has_xbox_props:
+            note += ' (Warning: VS2010 Xbox 360 MSBuild props were not found in default Program Files path.)'
+    elif plat != 'Windows':
+        note = (
+            'Local XDK compilation requires Windows + Visual Studio 2010 + Xbox 360 SDK. '
+            'On macOS/Linux, select a prebuilt 360Central-Xbox360.zip or 360Central.xex to deploy to your drive.'
+        )
+    else:
+        note = (
+            'XDK toolchain incomplete for local compilation (' + '; '.join(missing) + '). '
+            'See xbox360-dash/BUILD.md, or select a prebuilt 360Central-Xbox360.zip / .xex to deploy.'
+        )
+
+    return {
+        'platform': plat,
+        'can_build_locally': can_build,
+        'xedk_dir': xedk_dir,
+        'has_imagexex': has_imagexex,
+        'msbuild_path': msbuild_path,
+        'has_xbox_props': has_xbox_props,
+        'has_source': has_source,
+        'build_script': build_script if has_source else '',
+        'local_package_path': local_pkg,
+        'local_package_size': local_pkg_size,
+        'local_package_mtime': local_pkg_mtime,
+        'missing_requirements': missing,
+        'note': note,
+    }
+
+
+def _harden_launch_ini_antiban_text(text):
+    """Ensure mandatory Xbox Live anti-ban keys (liveblock, livestrong, noupdater, signnotice, xhttp)
+    are explicitly enabled = true inside [Settings], preserving all comments, plugins, and custom keys.
+    """
+    required_true = [
+        ('liveblock', 'true'),
+        ('livestrong', 'true'),
+        ('noupdater', 'true'),
+        ('signnotice', 'true'),
+        ('xhttp', 'true'),
+    ]
+    required_keys = {k for k, _ in required_true}
+    lines = (text or '').splitlines()
+    out_lines = []
+    in_settings = False
+    saw_settings = False
+    found_keys = set()
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith('[') and stripped.endswith(']'):
+            if in_settings:
+                for k, v in required_true:
+                    if k not in found_keys:
+                        out_lines.append(f'{k} = {v}')
+                        found_keys.add(k)
+            in_settings = (stripped.lower() == '[settings]')
+            if in_settings:
+                saw_settings = True
+            out_lines.append(line)
+            continue
+
+        if in_settings and '=' in stripped and not stripped.startswith((';', '#')):
+            k_raw = stripped.split('=', 1)[0].strip()
+            k_lo = k_raw.lower()
+            if k_lo in required_keys:
+                out_lines.append(f'{k_lo} = true')
+                found_keys.add(k_lo)
+                continue
+
+        out_lines.append(line)
+
+    if in_settings:
+        for k, v in required_true:
+            if k not in found_keys:
+                out_lines.append(f'{k} = {v}')
+                found_keys.add(k)
+
+    if not saw_settings:
+        if out_lines and out_lines[-1].strip():
+            out_lines.append('')
+        out_lines.append('[Settings]')
+        for k, v in required_true:
+            out_lines.append(f'{k} = {v}')
+
+    return '\n'.join(out_lines) + '\n'
+
+
+def _rewrite_launch_ini_default_text(existing_text, new_default_value, enforce_antiban=True):
+    """Rewrite [Paths] Default = ... inside launch.ini text, preserving all comments,
+    plugins ([Plugins]), and custom settings, while enforcing anti-ban LiveBlock/LiveStrong/NoUpdater."""
+    existing_lines = (existing_text or '').splitlines()
+    if not existing_lines:
+        lines = [
+            '[Paths]',
+            f'Default = {new_default_value}',
+            '',
+            '[Settings]',
+            '; Perfected Xbox Live anti-ban protection',
+            'liveblock = true',
+            'livestrong = true',
+            'noupdater = true',
+            'signnotice = true',
+            'xhttp = true',
+            '; Full Aurora / DashLaunch game & content patches',
+            'contpatch = true',
+            'xblapatch = true',
+            'licpatch = true',
+            'fakelive = false',
+            'pingpatch = true',
+            'autoswap = true',
+            'devlink = false',
+            'nxemini = true',
+            'fatalfreeze = false',
+            'fatalreboot = true',
+            '',
+        ]
+        return '\n'.join(lines)
+
+    out_lines = []
+    in_paths = False
+    replaced = False
+    saw_paths_section = False
+
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped.startswith('[') and stripped.endswith(']'):
+            if in_paths and not replaced:
+                out_lines.append(f'Default = {new_default_value}')
+                replaced = True
+            in_paths = (stripped.lower() == '[paths]')
+            if in_paths:
+                saw_paths_section = True
+            out_lines.append(line)
+            continue
+
+        if in_paths and re.match(r'^default\s*=', stripped, re.IGNORECASE):
+            if not replaced:
+                out_lines.append(f'Default = {new_default_value}')
+                replaced = True
+            continue
+
+        out_lines.append(line)
+
+    if in_paths and not replaced:
+        out_lines.append(f'Default = {new_default_value}')
+        replaced = True
+
+    if not saw_paths_section:
+        out_lines = ['[Paths]', f'Default = {new_default_value}', ''] + out_lines
+
+    result_text = '\n'.join(out_lines) + '\n'
+    if enforce_antiban:
+        result_text = _harden_launch_ini_antiban_text(result_text)
+    return result_text
+
+
+def _extract_launch_ini_default_text(text):
+    in_paths = False
+    for line in (text or '').splitlines():
+        stripped = line.strip()
+        if stripped.startswith('[') and stripped.endswith(']'):
+            in_paths = (stripped.lower() == '[paths]')
+            continue
+        if in_paths and re.match(r'^default\s*=', stripped, re.IGNORECASE):
+            return stripped.split('=', 1)[1].strip()
+    return ''
+
+
+def _update_launch_ini_default_path(launch_ini_path, new_default_value, backup_if_missing=True):
+    """Safely update [Paths] Default = ... inside launch.ini, preserving [Plugins] and [Settings].
+    Creates launch.ini.bak once before modifying an existing launch.ini.
+    Returns backup path (or empty string if none created).
+    """
+    backup_path = ''
+    existing_text = ''
+    if os.path.isfile(launch_ini_path):
+        if backup_if_missing:
+            cand_bak = launch_ini_path + '.bak'
+            if not os.path.exists(cand_bak):
+                shutil.copy2(launch_ini_path, cand_bak)
+                backup_path = cand_bak
+        with open(launch_ini_path, 'r', encoding='utf-8', errors='replace') as f:
+            existing_text = f.read()
+
+    new_text = _rewrite_launch_ini_default_text(existing_text, new_default_value)
+    _write_drive_text_file(launch_ini_path, new_text)
+    return backup_path
+
+
+def deploy_dashboard_package(
+    package_or_xex_path,
+    target,
+    consoles_json_path='',
+    set_default_boot=False,
+    backup_launch_ini=True,
+):
+    """Deploy a compiled 360Central-Xbox360.zip or standalone 360Central.xex into
+    Apps/360Central/ on a LocalTarget or FTPTarget without touching games, ROMs, saves,
+    or any existing Aurora installation.
+    """
+    src_path = os.path.abspath(str(package_or_xex_path or '').strip().strip('"').strip("'"))
+    if not src_path or not os.path.isfile(src_path):
+        raise FileNotFoundError(f'Dashboard package or XEX not found: {src_path}')
+
+    lower = src_path.lower()
+    if not lower.endswith(('.zip', '.xex')):
+        raise ValueError('Dashboard package must be a .zip archive or a .xex executable.')
+
+    temp_dir = tempfile.mkdtemp(prefix='c360_dash_deploy_')
+    steps = []
+    try:
+        stage_dir = os.path.join(temp_dir, 'stage')
+        os.makedirs(stage_dir, exist_ok=True)
+
+        if lower.endswith('.xex'):
+            with open(src_path, 'rb') as f:
+                hdr = f.read(65536)
+            if hdr[:4] != b'XEX2':
+                raise ValueError('Selected .xex does not have a valid XEX2 binary header.')
+            xex_meta = parse_xex2_bytes(hdr) or {}
+            xex_size = os.path.getsize(src_path)
+            shutil.copy2(src_path, os.path.join(stage_dir, '360Central.xex'))
+            if consoles_json_path and os.path.isfile(consoles_json_path):
+                shutil.copy2(consoles_json_path, os.path.join(stage_dir, 'consoles.json'))
+            steps.append(f'Validated standalone XEX2 ({xex_size} bytes)')
+        else:
+            extract_dir = os.path.join(temp_dir, 'extracted')
+            extract_input_archive(src_path, extract_dir)
+
+            # Locate 360Central.xex (prefer Apps/360Central/ if present in archive)
+            found_xex = ''
+            for root_d, _, files in os.walk(extract_dir):
+                for fn in files:
+                    if fn.lower() == '360central.xex':
+                        found_xex = os.path.join(root_d, fn)
+                        break
+                if found_xex:
+                    break
+            if not found_xex:
+                # Fallback to any .xex in archive
+                for root_d, _, files in os.walk(extract_dir):
+                    for fn in files:
+                        if fn.lower().endswith('.xex'):
+                            found_xex = os.path.join(root_d, fn)
+                            break
+                    if found_xex:
+                        break
+            if not found_xex:
+                raise ValueError('Archive does not contain 360Central.xex (or any .xex executable).')
+
+            with open(found_xex, 'rb') as f:
+                hdr = f.read(65536)
+            if hdr[:4] != b'XEX2':
+                raise ValueError(f'Packaged executable {os.path.basename(found_xex)} does not have a valid XEX2 header.')
+            xex_meta = parse_xex2_bytes(hdr) or {}
+            xex_size = os.path.getsize(found_xex)
+
+            xex_parent = os.path.dirname(found_xex)
+            shutil.copytree(xex_parent, stage_dir, dirs_exist_ok=True)
+            if os.path.basename(found_xex).lower() != '360central.xex':
+                shutil.copy2(found_xex, os.path.join(stage_dir, '360Central.xex'))
+            if consoles_json_path and os.path.isfile(consoles_json_path) and not os.path.isfile(os.path.join(stage_dir, 'consoles.json')):
+                shutil.copy2(consoles_json_path, os.path.join(stage_dir, 'consoles.json'))
+            steps.append(f'Validated packaged XEX2 ({xex_size} bytes) from {os.path.basename(src_path)}')
+
+        # Count files to deploy
+        files_count = 0
+        for _, _, fns in os.walk(stage_dir):
+            files_count += len(fns)
+
+        dash_rel = target.config.get('dashboard_path', 'Apps/360Central').strip('/') or 'Apps/360Central'
+        target.copy_directory(stage_dir, dash_rel)
+        steps.append(f'Deployed {files_count} file(s) to {dash_rel}/ (existing games, ROMs, and Aurora untouched)')
+
+        launch_backup = ''
+        if set_default_boot:
+            if isinstance(target, LocalTarget):
+                dash_win_rel = dash_rel.replace('/', '\\')
+                launch_ini_path = os.path.join(target.root_path, 'launch.ini')
+                launch_backup = _update_launch_ini_default_path(
+                    launch_ini_path,
+                    f'Usb:\\{dash_win_rel}\\360Central.xex',
+                    backup_if_missing=backup_launch_ini,
+                )
+                target.config['default_dashboard'] = '360central'
+                target.config['dashboard_path'] = dash_rel
+                target.save_txbm()
+                if launch_backup:
+                    steps.append(f'Backed up previous launch.ini -> {os.path.basename(launch_backup)}')
+                steps.append(f'Updated launch.ini Default = Usb:\\{dash_win_rel}\\360Central.xex and saved .txbm v5')
+            else:
+                steps.append('Skipped launch.ini update on FTP target (update DashLaunch default path on console or USB)')
+
+        return {
+            'success': True,
+            'deployed_to': dash_rel,
+            'title_id': xex_meta.get('title_id') or '360C0001',
+            'xex_size': xex_size,
+            'files_count': files_count,
+            'set_default_boot': bool(set_default_boot and isinstance(target, LocalTarget)),
+            'launch_ini_backup': os.path.basename(launch_backup) if launch_backup else '',
+            'steps': steps,
+        }
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+SALVIA_DIRECT_BOOT_MARKER = b'C360_SALVIA_DIRECT_BOOT_V1'
+
+
+def scan_file_for_marker(file_path, marker=SALVIA_DIRECT_BOOT_MARKER, max_scan_bytes=24 * 1024 * 1024):
+    """Stream a binary file in 64KB chunks looking for an ASCII capability marker."""
+    if not file_path or not os.path.isfile(file_path) or not marker:
+        return False
+    chunk_size = 65536
+    overlap = max(len(marker) - 1, 0)
+    tail = b''
+    scanned = 0
+    try:
+        with open(file_path, 'rb') as f:
+            while scanned < max_scan_bytes:
+                chunk = f.read(min(chunk_size, max_scan_bytes - scanned))
+                if not chunk:
+                    break
+                scanned += len(chunk)
+                window = tail + chunk
+                if marker in window:
+                    return True
+                tail = window[-overlap:] if overlap else b''
+    except OSError:
+        return False
+    return False
+
+
+def detect_salvia_bridge_status(target_or_root=None, repo_root='', pkg_cache_dir=''):
+    """Inspect a LocalTarget, drive path, or FTPTarget for Salvia 360 Direct-Boot readiness,
+    plus detect any locally packaged Salvia-DirectBoot-Xbox360.zip ready for Drive Builder.
+    """
+    pkg_candidates = []
+    if pkg_cache_dir:
+        pkg_candidates.append(os.path.join(pkg_cache_dir, 'Salvia-DirectBoot-Xbox360-local.zip'))
+    if repo_root:
+        repo_abs = os.path.abspath(repo_root)
+        pkg_candidates.append(os.path.join(repo_abs, 'dist', 'Salvia-DirectBoot-Xbox360.zip'))
+        pkg_candidates.append(os.path.join(repo_abs, 'cache', 'packages', 'Salvia-DirectBoot-Xbox360-local.zip'))
+
+    local_pkg = ''
+    local_pkg_size = 0
+    for cand in pkg_candidates:
+        if cand and os.path.isfile(cand):
+            local_pkg = os.path.abspath(cand)
+            local_pkg_size = os.path.getsize(cand)
+            break
+
+    result = {
+        'installed': False,
+        'mode': 'missing',
+        'bridge_version': 0,
+        'xex_path': '',
+        'has_binary_marker': False,
+        'has_manifest': False,
+        'local_direct_boot_pkg': local_pkg,
+        'local_direct_boot_pkg_size': local_pkg_size,
+        'note': 'Salvia 360 is not installed on the target drive yet.',
+    }
+
+    if target_or_root is None:
+        return result
+
+    if isinstance(target_or_root, str):
+        drive_abs = os.path.abspath(target_or_root)
+        salvia_dir = os.path.join(drive_abs, 'Apps', 'Salvia')
+        txbm_path = os.path.join(drive_abs, '.txbm')
+        if os.path.isfile(txbm_path):
+            try:
+                with open(txbm_path, 'r', encoding='utf-8') as tf:
+                    tx = _migrate_txbm_config(json.load(tf))
+                salvia_dir = os.path.join(drive_abs, tx.get('salvia_path', 'Apps/Salvia'))
+            except Exception:
+                pass
+    elif isinstance(target_or_root, LocalTarget):
+        salvia_rel = target_or_root.config.get('salvia_path', 'Apps/Salvia').strip('/')
+        salvia_dir = target_or_root.resolve(salvia_rel)
+    else:
+        # FTPTarget or remote target: check salvia_bridge.json and Salvia.xex over FTP if possible
+        salvia_rel = target_or_root.config.get('salvia_path', 'Apps/Salvia').strip('/')
+        try:
+            entries = target_or_root.list_names(salvia_rel)
+            names_lo = {n.lower(): n for n in entries}
+            xex_name = next(
+                (names_lo[k] for k in ('salvia.xex', 'default.xex') if k in names_lo),
+                ''
+            )
+            if not xex_name:
+                return result
+            result['installed'] = True
+            result['xex_path'] = f'{salvia_rel}/{xex_name}'
+            if 'salvia_bridge.json' in names_lo:
+                result['has_manifest'] = True
+                raw = target_or_root.read_text_file(f'{salvia_rel}/salvia_bridge.json') or ''
+                payload = json.loads(raw) if raw.strip() else {}
+                if payload.get('direct_boot'):
+                    result['mode'] = 'direct_boot'
+                    result['bridge_version'] = int(payload.get('bridge_version', 1) or 1)
+                    result['note'] = 'Salvia 360 Direct-Boot Handoff is active on this console.'
+                    return result
+            result['mode'] = 'stock'
+            result['note'] = (
+                'Stock Salvia.xex detected on console (opens Salvia menu on launch). '
+                'Deploy a Direct-Boot Salvia build for 1-click ROM boot.'
+            )
+            return result
+        except Exception as exc:
+            result['note'] = f'Could not inspect FTP target for Salvia status: {exc}'
+            return result
+
+    if not os.path.isdir(salvia_dir):
+        return result
+
+    xex_path = ''
+    for cand_name in ('Salvia.xex', 'salvia.xex', 'default.xex', 'Default.xex'):
+        cand = os.path.join(salvia_dir, cand_name)
+        if os.path.isfile(cand):
+            xex_path = cand
+            break
+
+    if not xex_path:
+        return result
+
+    result['installed'] = True
+    result['xex_path'] = xex_path
+
+    manifest_direct = False
+    manifest_ver = 0
+    manifest_path = os.path.join(salvia_dir, 'salvia_bridge.json')
+    if os.path.isfile(manifest_path):
+        result['has_manifest'] = True
+        try:
+            with open(manifest_path, 'r', encoding='utf-8') as mf:
+                mdata = json.load(mf)
+            manifest_direct = bool(mdata.get('direct_boot'))
+            manifest_ver = int(mdata.get('bridge_version', 1 if manifest_direct else 0) or 0)
+        except Exception:
+            manifest_direct = False
+
+    has_marker = scan_file_for_marker(xex_path, SALVIA_DIRECT_BOOT_MARKER)
+    result['has_binary_marker'] = has_marker
+
+    if has_marker or manifest_direct:
+        result['mode'] = 'direct_boot'
+        result['bridge_version'] = max(manifest_ver, 1)
+        result['note'] = 'Salvia 360 Direct-Boot Handoff ready (zero-menu retro boot + auto-return to 360Central).'
+    else:
+        result['mode'] = 'stock'
+        result['note'] = (
+            'Stock Salvia.xex detected (graceful menu fallback). '
+            'Patch with salvia-bridge/direct_boot.patch or select a Salvia Direct-Boot .zip for 1-click ROM boot.'
+        )
+    return result
+
+
+# ============ Phase 3: Non-Destructive "Replace Aurora" Migrator & Cover Sync ============
+
+def _sanitize_fatx_filename(name):
+    """Enforce Xbox 360 internal HDD (FATX) 42-character filename limit & safe ASCII characters."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', str(name or '')).strip()
+    if len(cleaned) <= 42:
+        return cleaned
+    stem, ext = os.path.splitext(cleaned)
+    if ext and len(ext) < 10:
+        return stem[:42 - len(ext)] + ext
+    return cleaned[:42]
+
+
+def _target_dashlaunch_prefix(target):
+    """Map target storage volume to DashLaunch device prefix (Usb: or Hdd:)."""
+    if isinstance(target, FTPTarget):
+        dev = (target.device or 'Hdd1').strip('/').lower()
+        if dev.startswith('hdd'):
+            return 'Hdd:'
+        if dev.startswith('intmu'):
+            return 'IntMu:'
+        return 'Usb:'
+    return 'Usb:'
+
+
+def sync_covers_to_target(target, assets_cache_dir):
+    """Copy already-prefetched desktop covers/icons/backdrops from cache/assets/ into
+    Apps/360Central/cache/assets/ on either a LocalTarget or FTPTarget so the Xbox 360
+    dashboard boots with full boxart immediately.
+    """
+    dest_rel = target.config.get('assets_cache_path', 'Apps/360Central/cache/assets').strip('/') or 'Apps/360Central/cache/assets'
+    if not assets_cache_dir or not os.path.isdir(assets_cache_dir):
+        return {
+            'success': True,
+            'dest_rel': dest_rel,
+            'copied': 0,
+            'skipped': 0,
+            'total_bytes': 0,
+            'note': 'No desktop cover assets cached yet. Scan or browse your library on PC/Mac first.',
+        }
+
+    image_exts = ('.jpg', '.jpeg', '.png', '.bmp', '.dds', '.webp')
+    is_fatx = isinstance(target, FTPTarget) and (target.device or '').strip('/').lower().startswith('hdd')
+
+    files = []
+    for fn in sorted(os.listdir(assets_cache_dir)):
+        if _is_ignorable_dotfile(fn):
+            continue
+        if not fn.lower().endswith(image_exts):
+            continue
+        full = os.path.join(assets_cache_dir, fn)
+        if os.path.isfile(full):
+            dest_name = _sanitize_fatx_filename(fn) if is_fatx else fn
+            files.append((full, dest_name, os.path.getsize(full)))
+
+    copied = 0
+    skipped = 0
+    total_bytes = 0
+
+    if isinstance(target, LocalTarget):
+        dest_abs = target.resolve(dest_rel)
+        os.makedirs(dest_abs, exist_ok=True)
+        for src_full, dest_name, fsize in files:
+            dst_full = os.path.join(dest_abs, dest_name)
+            if os.path.isfile(dst_full) and os.path.getsize(dst_full) == fsize:
+                skipped += 1
+                continue
+            shutil.copy2(src_full, dst_full)
+            copied += 1
+            total_bytes += fsize
+    else:
+        existing_remote = set(n.lower() for n in target.list_names(dest_rel))
+        ftp = target._connect()
+        try:
+            remote_dir = target._remote_path(dest_rel)
+            target._ensure_remote_dir(ftp, remote_dir)
+            for src_full, dest_name, fsize in files:
+                if dest_name.lower() in existing_remote:
+                    skipped += 1
+                    continue
+                with open(src_full, 'rb') as f:
+                    ftp.storbinary(f'STOR {remote_dir}/{dest_name}', f, blocksize=65536)
+                copied += 1
+                total_bytes += fsize
+        finally:
+            try:
+                ftp.quit()
+            except Exception:
+                ftp.close()
+
+    return {
+        'success': True,
+        'dest_rel': dest_rel,
+        'copied': copied,
+        'skipped': skipped,
+        'total_bytes': total_bytes,
+        'note': f'Synced {copied} cover asset(s) to {dest_rel}/ ({skipped} already present).',
+    }
+
+
+def inspect_aurora_migration(target, repo_root='', pkg_cache_dir='', assets_cache_dir=''):
+    """Inspect a LocalTarget (USB/HDD) or FTPTarget (live Xbox 360) before running
+    non-destructive "Replace Aurora with 360Central" or "Restore Aurora".
+    Confirms zero games, ROMs, saves, or DLC will ever be modified or deleted.
+    """
+    is_local = isinstance(target, LocalTarget)
+    dash_rel = target.config.get('dashboard_path', 'Apps/360Central').strip('/') or 'Apps/360Central'
+    aurora_rel = target.config.get('aurora_path', 'Apps/Aurora').strip('/') or 'Apps/Aurora'
+    salvia_rel = target.config.get('salvia_path', 'Apps/Salvia').strip('/') or 'Apps/Salvia'
+
+    def _exists_rel(rel_path):
+        if is_local:
+            return os.path.exists(target.resolve(rel_path))
+        parent = os.path.dirname(rel_path.strip('/')).replace('\\', '/')
+        base = os.path.basename(rel_path.strip('/'))
+        names = target.list_names(parent)
+        return any(n.lower() == base.lower() for n in names)
+
+    def _read_rel_text(rel_path):
+        if is_local:
+            p = target.resolve(rel_path)
+            if not os.path.isfile(p):
+                return None
+            with open(p, 'r', encoding='utf-8', errors='replace') as f:
+                return f.read()
+        return target.read_text_file(rel_path)
+
+    launch_text = _read_rel_text('launch.ini')
+    has_launch_ini = launch_text is not None
+    current_default = _extract_launch_ini_default_text(launch_text or '')
+    has_backup_bak = _exists_rel('launch.ini.bak') or _exists_rel('launch.ini.aurora.bak')
+    backup_name = 'launch.ini.bak' if _exists_rel('launch.ini.bak') else (
+        'launch.ini.aurora.bak' if _exists_rel('launch.ini.aurora.bak') else ''
+    )
+
+    has_aurora = _exists_rel(f'{aurora_rel}/Aurora.xex') or _exists_rel(aurora_rel)
+    has_360central = _exists_rel(f'{dash_rel}/360Central.xex')
+    has_salvia = _exists_rel(f'{salvia_rel}/Salvia.xex') or _exists_rel(salvia_rel)
+    has_legacy_roms = _exists_rel('Roms') and not _exists_rel(f'{salvia_rel}/roms')
+    has_games_360 = _exists_rel(target.config.get('xbox360_games_path', 'Games Xbox360'))
+    has_games_og = _exists_rel(target.config.get('xbox_og_path', 'Games Xbox'))
+    has_content = _exists_rel('Content')
+    has_txbm = _exists_rel('.txbm')
+
+    tc = detect_xdk_toolchain(repo_root, pkg_cache_dir=pkg_cache_dir)
+    salvia_st = detect_salvia_bridge_status(target, repo_root=repo_root, pkg_cache_dir=pkg_cache_dir)
+
+    cached_covers = 0
+    if assets_cache_dir and os.path.isdir(assets_cache_dir):
+        cached_covers = sum(
+            1 for fn in os.listdir(assets_cache_dir)
+            if not _is_ignorable_dotfile(fn) and fn.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp', '.dds', '.webp'))
+        )
+
+    booting_360central = '360central' in current_default.lower()
+    booting_aurora = 'aurora' in current_default.lower()
+
+    planned_actions = [
+        f"Back up existing launch.ini -> launch.ini.bak" if has_launch_ini else "Create launch.ini pointing to 360Central",
+        f"Install/update 360Central Dashboard inside {dash_rel}/",
+        f"Update ONLY [Paths] Default = {_target_dashlaunch_prefix(target)}\\{dash_rel.replace('/', chr(92))}\\360Central.xex (preserving all plugins & flags)",
+        "Keep Apps/Aurora/ completely intact (1-click Restore Aurora always available)",
+        "Upgrade .txbm -> v5" + (" (preserving legacy Roms/ path)" if has_legacy_roms else ""),
+    ]
+    if cached_covers > 0:
+        planned_actions.append(f"Sync up to {cached_covers} PC-prefetched cover(s) into {dash_rel}/cache/assets/")
+
+    return {
+        'target_type': 'local' if is_local else 'ftp',
+        'target_label': target.root_path if is_local else f'ftp://{target.host}:{target.port}/{target.device}',
+        'dashlaunch_prefix': _target_dashlaunch_prefix(target),
+        'has_launch_ini': has_launch_ini,
+        'current_default_boot': current_default,
+        'booting_360central': booting_360central,
+        'booting_aurora': booting_aurora,
+        'has_launch_backup': has_backup_bak,
+        'backup_filename': backup_name,
+        'has_aurora': has_aurora,
+        'has_360central': has_360central,
+        'has_salvia': has_salvia,
+        'salvia_bridge_mode': salvia_st.get('mode', 'missing'),
+        'has_legacy_roms': has_legacy_roms,
+        'has_games_360': has_games_360,
+        'has_games_og': has_games_og,
+        'has_content': has_content,
+        'has_txbm': has_txbm,
+        'local_dashboard_pkg': tc.get('local_package_path', ''),
+        'cached_desktop_covers': cached_covers,
+        'can_replace': bool(has_360central or tc.get('local_package_path')),
+        'can_restore_aurora': bool(has_backup_bak or has_aurora),
+        'safety_guarantee': 'Non-destructive migration: 0 games, 0 ROMs, 0 saves, 0 DLC, and 0 Aurora files will be deleted.',
+        'planned_actions': planned_actions,
+    }
+
+
+def replace_aurora_with_360central(
+    target,
+    package_or_xex_path='',
+    consoles_json_path='',
+    assets_cache_dir='',
+    sync_covers=True,
+    preserve_aurora=True,
+    repo_root='',
+    pkg_cache_dir='',
+):
+    """Non-destructive one-click "Replace Aurora with 360Central" migrator for BOTH
+    LocalTarget (USB/HDD) and FTPTarget (live Xbox 360 over Aurora FTP).
+
+    Strict safety contract:
+      1. Never deletes or modifies games, ROMs, saves, DLC, or Apps/Aurora/.
+      2. Backs up launch.ini -> launch.ini.bak before editing.
+      3. Installs Apps/360Central/ (360Central.xex, consoles.json, dashboard.json).
+      4. Preserves legacy Roms/ path if present and Salvia roms folder is absent.
+      5. Updates ONLY [Paths] Default = ... in launch.ini (preserving plugins, liveblock, comments).
+      6. Syncs PC-prefetched covers into Apps/360Central/cache/assets/ (when sync_covers=True).
+      7. Upgrades .txbm -> v5 cleanly.
+    """
+    _ = preserve_aurora  # Always preserved non-destructively
+    is_local = isinstance(target, LocalTarget)
+    steps = []
+    warnings = []
+
+    dash_rel = target.config.get('dashboard_path', 'Apps/360Central').strip('/') or 'Apps/360Central'
+    dash_win = dash_rel.replace('/', '\\')
+    prefix = _target_dashlaunch_prefix(target)
+    new_default = f'{prefix}\\{dash_win}\\360Central.xex'
+
+    # 1. Resolve dashboard package (explicit override -> local built cache -> already-installed 360Central.xex)
+    pkg_path = str(package_or_xex_path or '').strip().strip('"').strip("'")
+    if not pkg_path:
+        tc = detect_xdk_toolchain(repo_root, pkg_cache_dir=pkg_cache_dir)
+        pkg_path = tc.get('local_package_path', '')
+
+    already_installed = False
+    if is_local:
+        already_installed = os.path.isfile(target.resolve(dash_rel, '360Central.xex'))
+    else:
+        already_installed = any(n.lower() == '360central.xex' for n in target.list_names(dash_rel))
+
+    if pkg_path and os.path.isfile(pkg_path):
+        dres = deploy_dashboard_package(
+            pkg_path,
+            target,
+            consoles_json_path=consoles_json_path,
+            set_default_boot=False,
+            backup_launch_ini=False,
+        )
+        steps.extend(dres.get('steps', []))
+    elif already_installed:
+        steps.append(f'Reused existing {dash_rel}/360Central.xex already on target')
+    else:
+        raise FileNotFoundError(
+            'No 360Central-Xbox360.zip or 360Central.xex found to deploy. '
+            'Build 360Central.xex with XDK or select a prebuilt package override first.'
+        )
+
+    # 2. Preserve legacy custom Roms/ path if present and Apps/Salvia/roms is absent
+    salvia_rel = target.config.get('salvia_path', 'Apps/Salvia').strip('/') or 'Apps/Salvia'
+    if is_local:
+        has_legacy_roms = os.path.isdir(target.resolve('Roms')) and not os.path.isdir(target.resolve(salvia_rel, 'roms'))
+    else:
+        root_names = [n.lower() for n in target.list_names('')]
+        salvia_names = [n.lower() for n in target.list_names(salvia_rel)]
+        has_legacy_roms = ('roms' in root_names) and ('roms' not in salvia_names)
+
+    if has_legacy_roms:
+        target.config['roms_path'] = 'Roms'
+        steps.append('Preserved existing custom Roms/ directory in .txbm v5 (0 ROMs moved)')
+
+    # 3. Back up launch.ini -> launch.ini.bak and update ONLY [Paths] Default = ...
+    backup_created = ''
+    if is_local:
+        launch_ini_path = os.path.join(target.root_path, 'launch.ini')
+        bak = _update_launch_ini_default_path(launch_ini_path, new_default, backup_if_missing=True)
+        if bak:
+            backup_created = os.path.basename(bak)
+            steps.append(f'Backed up launch.ini -> {backup_created}')
+        steps.append(f'Updated launch.ini Default = {new_default} (plugins & settings preserved)')
+    else:
+        existing_text = target.read_text_file('launch.ini')
+        if existing_text is not None:
+            existing_bak = target.read_text_file('launch.ini.bak')
+            if existing_bak is None:
+                target.write_text_file('launch.ini.bak', existing_text)
+                backup_created = 'launch.ini.bak'
+                steps.append('Backed up console launch.ini -> launch.ini.bak over FTP')
+        new_text = _rewrite_launch_ini_default_text(existing_text or '', new_default)
+        target.write_text_file('launch.ini', new_text)
+        steps.append(f'Updated console launch.ini Default = {new_default} over FTP (plugins & settings preserved)')
+
+    # 4. Upgrade .txbm -> v5 cleanly
+    target.config = _migrate_txbm_config(target.config)
+    target.config['version'] = 5
+    target.config['dashboard_path'] = dash_rel
+    target.config['default_dashboard'] = '360central'
+    target.save_txbm()
+    steps.append('Upgraded .txbm -> v5 (default_dashboard = 360central; Apps/Aurora preserved untouched)')
+
+    # 5. Sync PC-prefetched covers into Apps/360Central/cache/assets/
+    cover_result = {'copied': 0, 'skipped': 0}
+    if sync_covers and assets_cache_dir and os.path.isdir(assets_cache_dir):
+        cover_result = sync_covers_to_target(target, assets_cache_dir)
+        steps.append(cover_result['note'])
+
+    # 6. Check Salvia readiness (advisory note only)
+    salvia_st = detect_salvia_bridge_status(target, repo_root=repo_root, pkg_cache_dir=pkg_cache_dir)
+    if salvia_st.get('mode') == 'missing':
+        warnings.append('Apps/Salvia was not detected on this drive. Install Salvia 360 in Drive Builder to launch retro ROMs.')
+    elif salvia_st.get('mode') == 'stock':
+        warnings.append('Stock Salvia detected (opens Salvia menu on retro launch). Upgrade with Direct-Boot Salvia for 1-click ROM boot.')
+
+    return {
+        'success': True,
+        'target_type': 'local' if is_local else 'ftp',
+        'new_default_boot': new_default,
+        'backup_file': backup_created,
+        'covers_synced': cover_result.get('copied', 0),
+        'covers_skipped': cover_result.get('skipped', 0),
+        'steps': steps,
+        'warnings': warnings,
+    }
+
+
+def restore_aurora_dashboard(target):
+    """One-click "Restore Aurora" revert for BOTH LocalTarget and FTPTarget.
+    Restores launch.ini.bak (or launch.ini.aurora.bak) if present, or safely rewrites
+    [Paths] Default back to Apps\\Aurora\\Aurora.xex. Never deletes Apps/360Central/ or any games.
+    """
+    is_local = isinstance(target, LocalTarget)
+    aurora_rel = target.config.get('aurora_path', 'Apps/Aurora').strip('/') or 'Apps/Aurora'
+    aurora_win = aurora_rel.replace('/', '\\')
+    prefix = _target_dashlaunch_prefix(target)
+    aurora_default = f'{prefix}\\{aurora_win}\\Aurora.xex'
+    steps = []
+    restored_from = ''
+
+    if is_local:
+        launch_ini_path = os.path.join(target.root_path, 'launch.ini')
+        for cand_name in ('launch.ini.bak', 'launch.ini.aurora.bak'):
+            cand_path = os.path.join(target.root_path, cand_name)
+            if os.path.isfile(cand_path):
+                with open(cand_path, 'r', encoding='utf-8', errors='replace') as bf:
+                    bak_text = bf.read()
+                _write_drive_text_file(launch_ini_path, bak_text)
+                restored_from = cand_name
+                steps.append(f'Restored launch.ini directly from {cand_name}')
+                break
+        if not restored_from:
+            _update_launch_ini_default_path(launch_ini_path, aurora_default, backup_if_missing=False)
+            steps.append(f'Updated launch.ini Default = {aurora_default}')
+    else:
+        for cand_name in ('launch.ini.bak', 'launch.ini.aurora.bak'):
+            bak_text = target.read_text_file(cand_name)
+            if bak_text is not None:
+                target.write_text_file('launch.ini', bak_text)
+                restored_from = cand_name
+                steps.append(f'Restored console launch.ini directly from {cand_name} over FTP')
+                break
+        if not restored_from:
+            cur_text = target.read_text_file('launch.ini') or ''
+            target.write_text_file('launch.ini', _rewrite_launch_ini_default_text(cur_text, aurora_default))
+            steps.append(f'Updated console launch.ini Default = {aurora_default} over FTP')
+
+    target.config = _migrate_txbm_config(target.config)
+    target.config['default_dashboard'] = 'aurora'
+    target.save_txbm()
+    steps.append('Updated .txbm default_dashboard = aurora (Apps/360Central & all games preserved untouched)')
+
+    return {
+        'success': True,
+        'target_type': 'local' if is_local else 'ftp',
+        'restored_from_backup': restored_from,
+        'steps': steps,
+    }
+
+
+# ============ Salvia 360 BIOS Registry, Checker & Installer ============
+
+SALVIA_BIOS_REGISTRY = [
+    # PlayStation 1 (PCSX ReARMed -> Apps/Salvia/roms/psx)
+    {'filename': 'scph5501.bin', 'console': 'ps1', 'console_name': 'PlayStation 1', 'required': True, 'aliases': ['SCPH5501.BIN', 'psx_bios_usa.bin']},
+    {'filename': 'scph5500.bin', 'console': 'ps1', 'console_name': 'PlayStation 1', 'required': False, 'aliases': ['SCPH5500.BIN']},
+    {'filename': 'scph5502.bin', 'console': 'ps1', 'console_name': 'PlayStation 1', 'required': False, 'aliases': ['SCPH5502.BIN']},
+    {'filename': 'scph1001.bin', 'console': 'ps1', 'console_name': 'PlayStation 1', 'required': False, 'aliases': ['SCPH1001.BIN']},
+    # Sega CD (Genesis Plus GX -> Apps/Salvia/roms/megacd)
+    {'filename': 'bios_CD_U.bin', 'console': 'sega_cd', 'console_name': 'Sega CD', 'required': True, 'aliases': ['us_scd1_9210.bin', 'us_scd2_9306.bin']},
+    {'filename': 'bios_CD_E.bin', 'console': 'sega_cd', 'console_name': 'Sega CD', 'required': False, 'aliases': ['eu_mcd1_9210.bin', 'eu_mcd2_9306.bin']},
+    {'filename': 'bios_CD_J.bin', 'console': 'sega_cd', 'console_name': 'Sega CD', 'required': False, 'aliases': ['jp_mcd1_9112.bin']},
+    # PC Engine CD (Beetle PCE Fast -> Apps/Salvia/roms/pcecd)
+    {'filename': 'syscard3.pce', 'console': 'pce_cd', 'console_name': 'PC Engine CD', 'required': True, 'aliases': ['syscard3u.pce', 'SYSCARD3.PCE']},
+    # Game Boy Advance (VBA Next -> Apps/Salvia/roms/gba)
+    {'filename': 'gba_bios.bin', 'console': 'gba', 'console_name': 'Game Boy Advance', 'required': False, 'aliases': ['GBA.BIOS', 'gba.bin']},
+    # Famicom Disk System (FCEUmm -> Apps/Salvia/roms/nes)
+    {'filename': 'disksys.rom', 'console': 'nes', 'console_name': 'Famicom Disk System', 'required': False, 'aliases': ['DISKSYS.ROM']},
+    # Arcade / Neo Geo (FBNeo -> Apps/Salvia/system/ + Apps/Salvia/roms/fbneo/ + Apps/Salvia/roms/fbneo/neocd/)
+    {'filename': 'neogeo.zip', 'console': 'arcade', 'console_name': 'Arcade / Neo Geo (FBNeo)', 'required': True, 'aliases': ['NEOGEO.ZIP'], 'also_roms_subdirs': ['fbneo', 'fbneo/neocd']},
+    {'filename': 'neocdz.zip', 'console': 'neo_geo_cd', 'console_name': 'NeoGeo CD (FBNeo)', 'required': False, 'aliases': ['NEOCDZ.ZIP'], 'also_roms_subdirs': ['fbneo/neocd']},
+    # Atari 5200 / 800 / Lynx
+    {'filename': '5200.rom', 'console': 'atari5200', 'console_name': 'Atari 5200', 'required': False, 'aliases': ['atari5200.rom']},
+    {'filename': 'ATARIXL.ROM', 'console': 'atari800', 'console_name': 'Atari 8-bit', 'required': False, 'aliases': ['atarixl.rom']},
+    {'filename': 'ATARIOSA.ROM', 'console': 'atari800', 'console_name': 'Atari 8-bit', 'required': False, 'aliases': ['atariosa.rom']},
+    {'filename': 'ATARIOSB.ROM', 'console': 'atari800', 'console_name': 'Atari 8-bit', 'required': False, 'aliases': ['atariosb.rom']},
+    {'filename': 'lynxboot.img', 'console': 'atarilynx', 'console_name': 'Atari Lynx', 'required': True, 'aliases': ['LYNXBOOT.IMG']},
+    # Amiga 500 / 1200 / CD32 (PUAE)
+    {'filename': 'kick34005.A500', 'console': 'amiga500', 'console_name': 'Amiga 500', 'required': False, 'aliases': ['kick13.rom']},
+    {'filename': 'kick40068.A1200', 'console': 'amiga1200', 'console_name': 'Amiga 1200', 'required': False, 'aliases': ['kick31.rom']},
+    {'filename': 'kick40060.CD32', 'console': 'amigacd32', 'console_name': 'Amiga CD32', 'required': False, 'aliases': []},
+    {'filename': 'kick40060.CD32.ext', 'console': 'amigacd32', 'console_name': 'Amiga CD32', 'required': False, 'aliases': []},
+    # MSX / MSX2 (BlueMSX)
+    {'filename': 'MSX.ROM', 'console': 'msx2', 'console_name': 'MSX / MSX2', 'required': False, 'aliases': ['msx.rom']},
+    {'filename': 'MSX2.ROM', 'console': 'msx2', 'console_name': 'MSX / MSX2', 'required': False, 'aliases': ['msx2.rom']},
+    {'filename': 'MSX2EXT.ROM', 'console': 'msx2', 'console_name': 'MSX / MSX2', 'required': False, 'aliases': ['msx2ext.rom']},
+    {'filename': 'DISK.ROM', 'console': 'msx2', 'console_name': 'MSX / MSX2', 'required': False, 'aliases': ['disk.rom']},
+    # PC-FX & Sharp X68000 & 3DO
+    {'filename': 'pcfx.rom', 'console': 'pcfx', 'console_name': 'PC-FX', 'required': False, 'aliases': ['PCFX.ROM']},
+    {'filename': 'iplrom.dat', 'console': 'x68000', 'console_name': 'Sharp X68000', 'required': False, 'aliases': ['IPLROM.DAT']},
+    {'filename': 'cgrom.dat', 'console': 'x68000', 'console_name': 'Sharp X68000', 'required': False, 'aliases': ['CGROM.DAT']},
+    {'filename': 'panafz10.bin', 'console': '3do', 'console_name': '3DO', 'required': False, 'aliases': ['panafz1.bin']},
+]
+
+
+def _salvia_bios_lookup_map():
+    """Map lowercase filename/alias -> canonical SALVIA_BIOS_REGISTRY entry."""
+    mp = {}
+    for entry in SALVIA_BIOS_REGISTRY:
+        mp[entry['filename'].lower()] = entry
+        for alias in entry.get('aliases') or []:
+            mp[alias.lower()] = entry
+    return mp
+
+
+def check_salvia_bios_status(target):
+    """Scan Apps/Salvia/system/ (and Apps/Salvia/roms/neogeo/) on LocalTarget or FTPTarget
+    and return present vs missing status for every canonical Salvia 360 BIOS file.
+    """
+    salvia_rel = target.config.get('salvia_path', 'Apps/Salvia').strip('/') or 'Apps/Salvia'
+    roms_rel = target.config.get('roms_path', f'{salvia_rel}/roms').strip('/') or f'{salvia_rel}/roms'
+    system_rel = f'{salvia_rel}/system'
+
+    existing_lower = {}
+    if isinstance(target, LocalTarget):
+        sys_dir = target.resolve(system_rel)
+        if os.path.isdir(sys_dir):
+            for fn in os.listdir(sys_dir):
+                full = os.path.join(sys_dir, fn)
+                if os.path.isfile(full) and os.path.getsize(full) > 0:
+                    existing_lower[fn.lower()] = os.path.getsize(full)
+        for ng_sub in ('fbneo/neogeo.zip', 'fbneo/neocd/neogeo.zip'):
+            ng_zip = target.resolve(f'{roms_rel}/{ng_sub}')
+            if os.path.isfile(ng_zip) and os.path.getsize(ng_zip) > 0:
+                existing_lower.setdefault('neogeo.zip', os.path.getsize(ng_zip))
+    else:
+        try:
+            for item in target.list_dir(system_rel):
+                if not item.get('is_dir') and int(item.get('size', 0)) > 0:
+                    existing_lower[str(item['name']).lower()] = int(item.get('size', 0))
+        except Exception:
+            pass
+        for sub_dir in ('fbneo', 'fbneo/neocd'):
+            try:
+                for item in target.list_dir(f'{roms_rel}/{sub_dir}'):
+                    if not item.get('is_dir') and str(item['name']).lower() == 'neogeo.zip' and int(item.get('size', 0)) > 0:
+                        existing_lower.setdefault('neogeo.zip', int(item.get('size', 0)))
+            except Exception:
+                pass
+
+    entries = []
+    present_cnt = 0
+    req_missing = 0
+    for spec in SALVIA_BIOS_REGISTRY:
+        fn = spec['filename']
+        size = existing_lower.get(fn.lower(), 0)
+        present = size > 0
+        if present:
+            present_cnt += 1
+        elif spec.get('required'):
+            req_missing += 1
+        entries.append({
+            'filename': fn,
+            'console': spec['console'],
+            'console_name': spec['console_name'],
+            'required': bool(spec.get('required')),
+            'present': present,
+            'size': size,
+            'dest_rel': f'{system_rel}/{fn}',
+        })
+
+    return {
+        'system_dir': system_rel,
+        'total_count': len(entries),
+        'present_count': present_cnt,
+        'missing_count': len(entries) - present_cnt,
+        'required_missing_count': req_missing,
+        'entries': entries,
+    }
+
+
+def install_salvia_bios_file(target, local_file_path, canonical_entry):
+    """Install a single verified BIOS file into Apps/Salvia/system/<filename> (plus fbneo/neocd rom dirs if applicable)."""
+    salvia_rel = target.config.get('salvia_path', 'Apps/Salvia').strip('/') or 'Apps/Salvia'
+    roms_rel = target.config.get('roms_path', f'{salvia_rel}/roms').strip('/') or f'{salvia_rel}/roms'
+    canon_name = canonical_entry['filename']
+    dest_rel = f'{salvia_rel}/system/{canon_name}'
+    target.copy_file(local_file_path, dest_rel)
+    installed_paths = [dest_rel]
+    extra_subs = list(canonical_entry.get('also_roms_subdirs') or [])
+    if canonical_entry.get('also_roms_subdir'):
+        extra_subs.append(canonical_entry['also_roms_subdir'])
+    for extra_sub in extra_subs:
+        extra_rel = f'{roms_rel}/{extra_sub}/{canon_name}'
+        target.copy_file(local_file_path, extra_rel)
+        installed_paths.append(extra_rel)
+    return installed_paths
+
+
+def install_salvia_bios_from_local(target, source_path, only_missing=True):
+    """Extract/scan a user-supplied local BIOS .zip/.7z/.rar or folder and install every matching
+    canonical Salvia 360 BIOS file into Apps/Salvia/system/ on LocalTarget or FTPTarget.
+    """
+    cleaned = str(source_path or '').strip().strip('"').strip("'")
+    if not cleaned or not os.path.exists(cleaned):
+        raise FileNotFoundError(f'BIOS source not found: {cleaned}')
+
+    lookup = _salvia_bios_lookup_map()
+    status_before = check_salvia_bios_status(target)
+    already_present = {e['filename'].lower() for e in status_before['entries'] if e['present']}
+
+    temp_dir = None
+    scan_root = cleaned
+    try:
+        if os.path.isfile(cleaned):
+            if cleaned.lower().endswith(ARCHIVE_EXTENSIONS):
+                temp_dir = tempfile.mkdtemp(prefix='c360_bios_')
+                extract_input_archive(cleaned, temp_dir)
+                scan_root = temp_dir
+            else:
+                # Single BIOS file dropped directly
+                base_lo = os.path.basename(cleaned).lower()
+                spec = lookup.get(base_lo)
+                if not spec:
+                    raise ValueError(f'Unrecognized Salvia BIOS filename: {os.path.basename(cleaned)}')
+                paths = install_salvia_bios_file(target, cleaned, spec)
+                return {
+                    'success': True,
+                    'installed': [spec['filename']],
+                    'skipped': [],
+                    'paths': paths,
+                    'status': check_salvia_bios_status(target),
+                }
+
+        installed = []
+        skipped = []
+        installed_paths = []
+        seen_canon = set()
+        for root, _, fns in os.walk(scan_root):
+            for fn in fns:
+                if fn.startswith('.'):
+                    continue
+                spec = lookup.get(fn.lower())
+                if not spec:
+                    continue
+                canon_lo = spec['filename'].lower()
+                if canon_lo in seen_canon:
+                    continue
+                if only_missing and canon_lo in already_present:
+                    skipped.append(spec['filename'])
+                    seen_canon.add(canon_lo)
+                    continue
+                full = os.path.join(root, fn)
+                if not os.path.isfile(full) or os.path.getsize(full) <= 0:
+                    continue
+                paths = install_salvia_bios_file(target, full, spec)
+                installed.append(spec['filename'])
+                installed_paths.extend(paths)
+                seen_canon.add(canon_lo)
+
+        return {
+            'success': True,
+            'installed': sorted(installed),
+            'skipped': sorted(skipped),
+            'paths': installed_paths,
+            'status': check_salvia_bios_status(target),
+        }
+    finally:
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+

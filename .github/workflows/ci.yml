@@ -1,0 +1,61 @@
+name: CI — Hygiene, Python & C++98 Dashboard Build
+
+on:
+  push:
+    branches: [ main, "feat/*" ]
+  pull_request:
+
+jobs:
+  hygiene-and-build:
+    name: Repo Hygiene, Python & C++98 Host Harness
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify Zero Proprietary XDK Files & Manifest Contracts
+        run: python3 scripts/verify_repo_hygiene.py
+
+      - name: Python Syntax Verification
+        run: python3 -m py_compile app.py companion_server.py stream_receiver.py xbox360_manager.py ai_assistant.py xbox360-dash/scripts/package_dash.py salvia-bridge/scripts/package_salvia_bridge.py
+
+      - name: Compile All 25 Xbox 360 Dashboard C++98 Translation Units
+        run: |
+          g++ -std=c++98 -Wall -Wextra -Werror -pthread -Ixbox360-dash/src \
+            xbox360-dash/src/main.cpp \
+            xbox360-dash/src/core/config.cpp \
+            xbox360-dash/src/core/library_db.cpp \
+            xbox360-dash/src/parsers/stfs_parser.cpp \
+            xbox360-dash/src/parsers/xex_xbe_parser.cpp \
+            xbox360-dash/src/parsers/library_scanner.cpp \
+            xbox360-dash/src/ui/input.cpp \
+            xbox360-dash/src/ui/bitmap_font.cpp \
+            xbox360-dash/src/ui/texture_cache.cpp \
+            xbox360-dash/src/ui/dashboard_ui.cpp \
+            xbox360-dash/src/ui/theme_engine.cpp \
+            xbox360-dash/src/launcher/launcher.cpp \
+            xbox360-dash/src/launcher/salvia_handoff.cpp \
+            xbox360-dash/src/launcher/multi_disc.cpp \
+            xbox360-dash/src/services/smc_hardware.cpp \
+            xbox360-dash/src/services/launch_ini.cpp \
+            xbox360-dash/src/services/file_manager.cpp \
+            xbox360-dash/src/services/ftp_server.cpp \
+            xbox360-dash/src/services/title_updates.cpp \
+            xbox360-dash/src/services/asset_loader.cpp \
+            xbox360-dash/src/services/companion_client.cpp \
+            xbox360-dash/src/services/direct_download.cpp \
+            xbox360-dash/src/services/trainers_cheats.cpp \
+            xbox360-dash/src/services/system_link.cpp \
+            xbox360-dash/src/services/stream_bridge.cpp \
+            -o /tmp/c360_ci_harness
+
+      - name: Run C++98 Host Harness Smoke Test
+        run: |
+          mkdir -p /tmp/c360_ci_drive/Apps/360Central
+          cp shared/consoles.json /tmp/c360_ci_drive/Apps/360Central/consoles.json
+          /tmp/c360_ci_harness --root /tmp/c360_ci_drive --consoles shared/consoles.json

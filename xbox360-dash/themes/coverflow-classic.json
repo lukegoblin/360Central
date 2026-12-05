@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "coverflow-classic",
+  "name": "Coverflow Classic",
+  "author": "360Central",
+  "default_layout": "coverflow",
+  "grid_cols": 5,
+  "colors": {
+    "bg_primary": "#FF0A0F1A",
+    "bg_secondary": "#FF121A2A",
+    "bg_elevated": "#FF1C273D",
+    "border": "#FF2B3B59",
+    "accent": "#FF38BDF8",
+    "accent_soft": "#FF173A5E",
+    "xbox_green": "#FF4ADE80",
+    "warning": "#FFFACC15",
+    "danger": "#FFFB7185",
+    "text_primary": "#FFF1F5F9",
+    "text_muted": "#FF94A3B8",
+    "scrim": "#D8040812"
+  }
+}

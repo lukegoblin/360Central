@@ -1,139 +1,157 @@
 # 360Central — Implementation & Developer Guide
 
-This document explains how **360Central** is structured, how binary parsing, GOD conversion, deep auto-sorting, FAT32-safe staging, non-blocking cover prefetching, and drive formatting work under the hood, and how to extend the codebase cleanly.
+This document explains how **360Central** is structured across the **Desktop App** (Python/Flask + vanilla ES6 SPA + native Windows/macOS wrappers), the **Native Xbox 360 Replacement Dashboard (`360Central.xex`)**, the **Resident System Plugin (`360CentralPlugin.xex`)**, the **Salvia 360 Direct-Boot Bridge**, and the **LAN PC Companion / Network Audio-Video Streaming** subsystems.
 
 ---
 
-## 1. Architecture Overview
-
-360Central is a zero-build, local-first Python/Flask application with a vanilla ES6 single-page dashboard, plus optional standalone native desktop builds for **Windows** (PyInstaller `.exe` + dark Win10/11 Edge WebView2 window + Win32 system tray) and **macOS** (Cocoa + `WKWebView` `.app`/`.dmg`):
+## 1. Repository Architecture
 
 ```text
 360Central/
-├── app.py                  # Flask routes, auth, config/history store, download/import workers & REST API
-├── xbox360_manager.py      # Binary parsers, XISO reader, SVOD/GOD builder, deep auto-sort, targets, formatter & AssetPrefetcher
-├── ai_assistant.py         # Optional OpenAI-compatible / LM Studio tool-calling agent & Auto-Sort tiebreaker (OFF by default)
-├── requirements.txt        # flask, internetarchive, requests
+├── app.py                        # Flask REST API (93 routes), auth, queue, AI runner, Companion & Stream routes
+├── xbox360_manager.py            # Binary parsers, XISO/GOD builder, deep auto-sort, FAT32 formatter,
+│                                 #   v5 .txbm, Drive Builder, Salvia BIOS Updater, Add-on matcher & AssetPrefetcher
+├── ai_assistant.py               # Optional LM Studio / Ollama / OpenAI-compatible 15-tool agent (OFF by default)
+├── companion_server.py           # Cross-platform LAN PC Companion (UDP 36000 discovery + PIN/token + HTTP 36001)
+├── stream_receiver.py            # Pure-stdlib Xbox 360 Audio (UDP 36002 C360A1) & Video (TCP 36003 C360V1) receiver
+├── requirements.txt              # flask, internetarchive, requests
+├── shared/
+│   ├── consoles.json             # Single source of truth for all 40+ console IDs, folders & extensions
+│   ├── txbm_schema.json          # Unified v5 .txbm schema shared by Desktop and Xbox 360 Dashboard
+│   ├── companion_api.md          # PC Companion LAN discovery, pairing & remote-queue wire spec
+│   └── stream_protocol.md        # C360A1 UDP PCM audio & C360V1 TCP video streaming spec
 ├── templates/
-│   ├── index.html          # Four-tab workspace (Discover, Library, Import, Drive Builder), side download dock & modals
-│   └── login.html          # Internet Archive / Guest auth view
+│   ├── index.html                # Multi-tab workspace (Discover, Queue, Library, Import, Drive Builder
+│   │                             #   [Playable Drive / Companion & Audio/Video / Advanced], AI Chat) + Spotlight Tour
+│   └── login.html                # Internet Archive / Guest auth view with horizontal 360Central logo
 ├── static/
-│   ├── app.js              # Central360 SPA controller (state, event delegation, polling, background cover hydration)
-│   └── style.css           # Responsive, overflow-safe dark CSS design system
-├── windows/
-│   ├── launcher.py         # Standalone Windows .exe entrypoint (embedded Werkzeug server, native dark Edge WebView2 window, Win32 tray, single-instance restore, portable mode)
-│   ├── make_icon.py        # Pure-Python multi-resolution AppIcon.ico generator (16–256 px)
-│   ├── version_info.txt    # Windows PE Version Info metadata resource
-│   ├── build_exe.ps1       # End-to-end PyInstaller Windows .exe builder (-OneDir, -Zip, -Console, -Python)
-│   └── build_exe.bat       # CMD / Explorer wrapper for build_exe.ps1
-└── macos/
-    ├── 360CentralApp.m     # Cocoa + WKWebView launcher managing the PyInstaller Flask child process
-    ├── make_icon.m         # Programmatic CoreGraphics AppIcon.icns generator
-    ├── Info.plist          # macOS app bundle metadata & volume/folder usage descriptions
-    └── build_dmg.sh        # End-to-end PyInstaller + clang + codesign + DMG build script
+│   ├── app.js                    # Central360 SPA controller (Spotlight Tour, SSE AI, WebAudio BT player, polling)
+│   ├── style.css                 # Responsive dark CSS design system
+│   ├── app_icon.png              # 500x500 Xbox 360 orb app icon (favicon + source for .icns / .ico)
+│   └── app_logo.png              # Horizontal orb + "360 Central" wordmark logo (header, login, desktop splash)
+├── xbox360-dash/                 # Native C++98 / VS2010 Xbox 360 Dashboard (360Central.xex)
+│   ├── 360CentralDash.sln        # VS2010 solution (360CentralDash + 360CentralPlugin)
+│   ├── 360CentralDash.vcxproj    # Xbox 360 XDK project (25 translation units, zero XDK files committed)
+│   ├── xex.xml                   # XEX2 TitleID (360C0001) & privileges manifest
+│   ├── BUILD.md                  # Local XDK / VS2010 build guide
+│   ├── scripts/
+│   │   ├── build_xex.ps1         # Automated MSBuild compiler for Dashboard + Plugin -> ZIP
+│   │   └── package_dash.py       # Pure-stdlib XEX2 validator & Apps/360Central/ release packager
+│   ├── themes/                   # Built-in JSON themes (360central-dark, aurora-blue, retro-crt, etc.)
+│   └── src/
+│       ├── main.cpp              # 60fps D3D9 loop, silent first-boot console backup, overlays, services, video capture
+│       ├── core/                 # config.{h,cpp} (v5 .txbm, JSON, C360_PRIu64), library_db.{h,cpp}
+│       ├── parsers/              # library_scanner, stfs_parser, xex_xbe_parser
+│       ├── launcher/             # launcher (XEX/XBE/GOD), multi_disc, salvia_handoff
+│       ├── services/             # asset_loader, companion_client, direct_download (<150MB),
+│       │                         #   file_manager, ftp_server, launch_ini (Live Blocking + patches),
+│       │                         #   smc_hardware, stream_bridge, system_link, title_updates, trainers_cheats
+│       └── ui/                   # bitmap_font, dashboard_ui (16 overlays), input, texture_cache (LRU), theme_engine
+├── xbox360-plugin/               # Resident DashLaunch plugin (360CentralPlugin.xex on plugin2)
+│   ├── 360CentralPlugin.vcxproj  # Release & Debug Xbox 360 DLL/XEX project
+│   ├── plugin_xex.xml            # System plugin XEX privileges
+│   ├── README.md                 # Plugin installation & architecture docs
+│   └── src/plugin_main.cpp       # hud.xex "360Central Home" UTF-16 patcher + XAudio hardware bus tap
+├── salvia-bridge/                # Open-source Salvia 360 Direct-Boot bridge patch & handoff helper
+│   ├── direct_boot.patch         # Patch for Salvia 360 direct ROM launch via salvia_handoff.json
+│   ├── README.md                 # Integration instructions
+│   └── src/                      # salvia_direct_boot.{h,cpp}
+├── scripts/
+│   └── verify_repo_hygiene.py    # CI gate: zero XDK files, JSON schemas, themes & .vcxproj sync
+├── windows/                      # Standalone Windows .exe (launcher.py, make_icon.py, Edge WebView2, tray, build_exe.ps1)
+├── macos/                        # Native macOS .app/.dmg (360CentralApp.m, make_icon.m, WKWebView, build_dmg.sh)
+└── .github/workflows/
+    ├── ci.yml                    # C++98 -Werror compile (25 dash units + plugin), py_compile & hygiene gate
+    └── release.yml               # Unified Windows (.exe) + macOS (.dmg) + Xbox 360 / Salvia Bridge release
 ```
 
-### Runtime Files (auto-generated, git-ignored)
-*(In source mode these live in the project root; in the Windows `.exe` they default to `%LOCALAPPDATA%\360Central` unless `--portable` / `portable.txt` is used; in the macOS `.app` they live in `~/Library/Application Support/360Central`.)*
+### Runtime Files (Auto-Generated, Git-Ignored)
+*(Source mode: project root; Windows `.exe`: `%LOCALAPPDATA%\360Central` unless `--portable`/`portable.txt`; macOS `.app`: `~/Library/Application Support/360Central`.)*
+
 | File / Folder | Purpose |
 |---------------|---------|
-| `config.json` | Persists `download_folders` (`all`, `apps`, `aurora`, `salvia`, `roms_root`, `badupdate`, `emulators`, `homebrew`, `xbox360`, `xbox360_content`, `xbox_og`, and all 40 Salvia console paths) and `target` settings (Local/USB or FTP, v4 `.txbm`, `cover_source`, `auto_extract_validate`, `auto_sort_all_consoles`). |
-| `download_history.json` | Newest-first ring buffer (max 500 entries) of download attempts, destinations, and auto-sort/conversion notes. |
-| `.secret_key` | Persisted 256-bit Flask session key so login survives debug reloads. |
-| `cache/assets/` | Cached boxart, title screens, gameplay snaps, extracted STFS PNG icons, and 7-day `_libretro_idx_*.json` system indexes. |
-| `cache/packages/` | Cached GitHub release zips for the Playable Drive Builder. |
-| `cache/staging/` | Ephemeral host-SSD staging directories used during downloads, deep auto-sort probing, and >4 GB FAT32 conversion/extraction. |
-| `logs/backend.log` | Rotating desktop launcher log file (Windows `.exe` under `%LOCALAPPDATA%\360Central\logs\`; macOS `.app` under `~/Library/Logs/360Central/`). |
-| `instance.json` | Active PID/port lockfile used by the Windows launcher for single-instance handoff. |
+| `config.json` | Persists `download_folders` (system paths + all 40 Salvia console paths), `target` settings (Local/USB or FTP, v5 `.txbm`, `cover_source`, `auto_extract_validate`, `auto_sort_all_consoles`), and AI settings. |
+| `companion_state.json` | Persists opt-in LAN Companion toggle, 6-digit pairing PIN, ports (`36000`/`36001`), and paired console bearer tokens. |
+| `download_history.json` | Newest-first ring buffer (max 500 entries) of downloads, destinations, and conversion notes. |
+| `.secret_key` | Persisted 256-bit Flask session key. |
+| `cache/assets/` | Cached covers, title screens, gameplay snaps, STFS PNG icons, and 7-day `_libretro_idx_*.json` indexes. |
+| `cache/packages/` | Cached GitHub/local Drive Builder release zips (`360Central-Xbox360-local.zip`, Salvia, Aurora, BadBuilder). |
+| `cache/staging/` | Ephemeral host-SSD staging directories for >4 GB FAT32-safe ISO/GOD conversion and archive extraction. |
+| `logs/backend.log` | Rotating desktop launcher log file. |
 
 ---
 
-## 2. Core Engine (`xbox360_manager.py`)
+## 2. Core Desktop Engine (`xbox360_manager.py`)
 
-### 2.1 Binary Format Parsers
-* **`XISOReader` (XDVDFS):** Probes five standard partition offsets (`0x00000000` trimmed XISO, `0x02080000` XGD3, `0x0FD90000` XGD2, `0x18300000` Xbox OG Redump, `0x00040000` alt) for the `MICROSOFT*XBOX*MEDIA` magic at `offset + 32 * 2048`. Walks directory trees iteratively with cycle detection and path-traversal protection (`is_within_dir`).
-* **`parse_xex2_bytes`:** Reads the `XEX2` optional header table for key `0x00040006` (Execution Info) to extract `title_id`, `media_id`, `version`, `base_version`, `platform`, `executable_type`, `disc_number`, and `disc_count`.
-* **`parse_xbe_bytes`:** Reads `XBEH` base/certificate virtual addresses to extract Original Xbox `title_id` and UTF-16LE game title.
-* **`parse_stfs_header`:** Reads `CON `, `LIVE`, and `PIRS` containers to extract content type (`00007000` GOD, `000D0000` XBLA, `00000002` DLC, `000B0000` Title Update, `00005000` Xbox OG GOD), Title ID, Media ID, UTF-16BE display/title names, and optional embedded PNG thumbnail (`0x1712` length + `0x171A` payload).
+### 2.1 Binary Format Parsers & GOD Converter
+* **`XISOReader` (XDVDFS):** Probes five partition offsets (`0x00000000`, `0x02080000` XGD3, `0x0FD90000` XGD2, `0x18300000` Xbox OG Redump, `0x00040000`) for `MICROSOFT*XBOX*MEDIA`, walking directory trees iteratively with cycle and path-traversal protection (`is_within_dir`).
+* **`parse_xex2_bytes` / `parse_xbe_bytes` / `parse_stfs_header`:** Extracts `title_id`, `media_id`, disc number/count, content type (`00007000` GOD, `000D0000` XBLA, `00000002` DLC/Compat, `000B0000` Title Update, `00005000` OG GOD), UTF-16 display titles, and embedded STFS PNG icons.
+* **Chained SVOD/GOD Converter (`convert_iso_to_god`):** Uses external `iso2god`/`iso2god-rs` when present; otherwise runs a pure-Python SVOD builder emitting FAT32-safe `~169.6 MB` `DataXXXX` parts with reverse SHA-1 master hash chaining and a `0xB000` `LIVE` header.
 
-### 2.2 Chained SVOD / GOD Converter (`convert_iso_to_god`)
-Xbox 360 base games convert to **Games on Demand (GOD)** under `Games Xbox360/<TITLE_ID>/00007000/` (while XBLA, DLC, and Title Updates remain in `Content/0000000000000000/<TITLE_ID>/`):
-1. Uses external `iso2god` / `iso2god-rs` on `PATH` when available (`_locate_god_output`).
-2. Otherwise runs the built-in pure-Python SVOD builder:
-   * Streams the game partition in `0x1000`-byte (4 KB) blocks, grouping up to 204 blocks per sub-hash table and up to 203 sub-hash tables per `DataXXXX` part (`~169.6 MB` per part, always FAT32-safe).
-   * **Reverse Master Hash Chaining:** Chains `SHA1(Data{N+1}.master_table)` into slot 203 (bytes `4060..4080`) of `Data{N}` back to `Data0000`, using `SHA1(Data0000.master_table)` as the SVOD root hash.
-   * Writes the `0xB000`-byte `LIVE` container header (`_build_god_header`) with an unrestricted full license at `0x022C`, 24-bit LE block count at `0x0392`, part count at `0x039D`, UTF-16BE titles, and header SHA-1 at `0x032C`.
+### 2.2 Deep Auto-Sort, Add-ons Matcher & Salvia BIOS Updater
+* **`detect_console_binary_magic` & `detect_console_deep`:** Checks binary headers (`XEX2`, `XBEH`, `STFS`, `XISO`, console ROM headers), recursively unpacks nested archives (`.zip`, `.7z`, `.rar`, `.gz`, `.tar.gz`, depth ≤ 3), and scores extensions + Internet Archive context to route every file accurately across Xbox 360, Original Xbox, and all 40 Salvia cores (rewriting `.cue` `FILE` paths and cleaning incompatible files).
+* **Xbox 360 Add-ons Matcher (`fetch_xbox360_addons_for_game` / `install_xboxunity_title_update`):** Resolves Title IDs and searches **XboxUnity** (Title Updates with direct `Download.php` install to `Content/0000000000000000/<TID>/000B0000/`) plus **Internet Archive** (Compatibility Packs, DLCs, and archived TUs). Wired into Discover search filters, the post-install **Full Experience Add-ons** modal, and the AI `find_xbox360_addons` tool.
+* **Salvia 360 BIOS Updater (`inspect_salvia_bios_status` / `update_salvia_bios_files`):** Inspects `Apps/Salvia/system/` against the full table of required/recommended BIOS filenames (PS1, Sega CD, PC Engine CD, Neo Geo, GBA, Atari, Amiga, MSX, 3DO, etc.), searches Internet Archive using verified keyword queries, extracts matching BIOS files cleanly into `Apps/Salvia/system/`, and reports installed vs. missing status directly inside the Drive Builder card.
 
-### 2.3 Deep Auto-Sort & Recursive Archive Extraction
-* **`detect_console_binary_magic` & `detect_console_deep`:** Identifies downloaded files before routing by checking:
-  1. Binary headers/magic (`XEX2`, `XBEH`, `STFS`, `XISO`, `NES`/`FDS`, `N64` byte-orders, `GBA`/`GB` Nintendo logos, `LYNX`, `IWAD`/`PWAD`, `PACK`, `SEGA 32X`/`SEGA MEGA DRIVE`/`SEGA GENESIS`, `SEGADISCSYSTEM`, `3DO` Opera FS, `PLAYSTATION`/`SYSTEM.CNF`, `PC Engine CD-ROM`, `Amiga CD32`, `NeoGeo CD`).
-  2. Recursive inspection of nested folders and nested archives (`.zip`, `.7z`, `.rar`, `.gz`, `.tar.gz`, `.tgz` up to depth 3 via `_extract_archive_recursive`).
-  3. Extension voting + Internet Archive item title/identifier context clues (`detect_console_from_context`) to disambiguate shared extensions like `.zip`, `.bin`, `.cue`, `.iso`, and `.chd`.
-* **`process_downloaded_file`:**
-  * **`xbox360`:** Recursively extracts nested archives, converts Xbox 360 ISOs to GOD in `Games Xbox360`, extracts embedded disc DLC into `Content/0000000000000000`, routes STFS packages by type folder, and re-routes accidental Original Xbox ISOs into `Games Xbox`.
-  * **`xbox_og`:** Recursively extracts archives/ISOs into `Games Xbox/<Title> [<TitleID>]/default.xbe` (stripping `$SystemUpdate`).
-  * **Salvia Emulators (40 folders):** Validates strictly against each core's `readable_extensions`. Preserves `.zip` ROMsets for zip-based cores (`fbneo`, `fbneo/megadrive`, `mame2003/roms`, `msx`, `ngp`, `spectrum`) while unwrapping pack-of-zips, preserves multi-file bundles for `dos` and `amiga*`, recursively unpacks nested zips/folders when a core cannot read `.zip` directly (`3do`, `cannonball`, `fbneo/neocd`, `prboom`, `psx`, `quake`, `scummvm`, `x68000`), rewrites `.cue` `FILE` lines (`_fix_cue_paths`), moves files across drives with `safe_move_file`, and deletes incompatible files with a user-facing popup warning.
+### 2.3 Storage Targets, v5 `.txbm`, Unmounted Drive Guard & Playable Drive Builder
+* **`LocalTarget` & `FTPTarget`:** Share a uniform interface and auto-migrate v1–v4 `.txbm` files to **v5** (`shared/txbm_schema.json`), adding `dashboard_path` (`Apps/360Central`), `default_dashboard`, `salvia_handoff_path`, and `covers_path`.
+* **Unmounted External Drive Protection (`_is_unmounted_external_path` / `_ensure_mounted_dir`):** Detects unplugged macOS `/Volumes/<Drive>` (and removable Linux/Windows) mounts before touching the filesystem, returning friendly `"Target drive is not connected"` responses and `target_connected: false` instead of `[Errno 13] Permission denied`.
+* **Batch Local Importer (`/api/import/{inspect,deploy}`):** Supports Xbox 360 ISOs/GOD/XBLA/DLC/Title Updates, Original Xbox ISOs/folders, and **Salvia retro ROMs** (matched directly against `shared/consoles.json` extensions), plus `.zip`/`.7z`/`.rar` packs.
+* **Drive Formatter (`is_safe_formattable_drive` / `format_drive_fat32`):** Protects OS/host volumes and supports >32 GB FAT32 via Win32 IOCTLs/`fat32format` (Windows), `diskutil ... MBRFormat` (macOS), and `mkfs.vfat` (Linux).
+* **Seamless ABadAvatar Boot & Hardened `launch.ini` (`build_playable_drive`):** Defaults Post-Exploit Bootstrap to **`xeunshackle_max`** (`klofi/XeUnshackle-Max` with `Byrom90/XeUnshackle` fallback) and writes `BadUpdatePayload/XeUnshackleConfig.txt` (`AutoStartDelay=1.50`, `PlayVideo=0`, `ShowKeys=0`, `VideoVolume=100`) so consoles launch straight into `360Central.xex` with zero `< BACK` prompt. Sets `Default = Usb:\Apps\360Central\360Central.xex` (or chosen dash), `plugin1` (`hidmouse.xex`), auto-registers `plugin2 = Usb:\Apps\360Central\360CentralPlugin.xex` when present, enables full Xbox Live anti-ban protection (`liveblock`, `livestrong`, `noupdater`, `signnotice`, `xhttp`), and enables Aurora/DashLaunch content/XBLA patches (`contpatch`, `xblapatch`, `licpatch`, `fakelive`, `pingpatch`, `autoswap`, `fatalreboot`).
 
-### 2.4 Storage Targets & v4 `.txbm` Migration (`LocalTarget` & `FTPTarget`)
-Both target classes implement the same interface (`copy_file`, `copy_directory`, `delete_path`, `scan_xbox_library`, `check_og_compat_status`, `save_txbm`) and run `_migrate_txbm_config` on load to seamlessly upgrade v1/v2/v3 `.txbm` files to v4:
-* `apps_path`: `Apps`, `aurora_path`: `Apps/Aurora`, `salvia_path`: `Apps/Salvia`, `roms_path`: `Apps/Salvia/roms`
-* `badupdate_path`: `BadUpdatePayload`, `emulators_path`: `Emulators`, `homebrew_path`: `Homebrew`, `downloads_path`: `Downloads`
-* `xbox360_games_path`: `Games Xbox360`, `xbox_og_path`: `Games Xbox`, `content_path`: `Content/0000000000000000`
-
-### 2.5 Non-Blocking Library Asset Prefetcher (`AssetPrefetcher`)
-* `get_cached_asset_path()` performs instant disk-only cache lookups so HTTP requests to `/api/library/asset/...` never block the browser or Flask threads.
-* `AssetPrefetcher` maintains a 2-worker daemon thread pool that deduplicates requests and fetches covers asynchronously:
-  * **Xbox 360 / Xbox OG:** XboxUnity `TitleList.php` + `Cover.php` with Libretro fallback.
-  * **All Emulated Systems:** Caches each system's live directory listing (`_libretro_idx_*.json`, 7-day disk TTL) from `thumbnails.libretro.com` with GitHub Git Trees API fallback, runs 3-tier fuzzy matching (`_match_libretro_filename`: exact stem → canonical normalized title → token/SequenceMatcher with sequel-number protection and USA/World/Europe region scoring), and downloads PNGs from `raw.githubusercontent.com/libretro-thumbnails/...` first (with `thumbnails.libretro.com` fallback).
-
-### 2.6 Drive Formatter & Playable Drive Builder
-* **Safety Lockout (`is_safe_formattable_drive`):** Blocks OS system drives, internal macOS drives, virtual `.dmg` images, non-root subfolders, and whichever volume hosts 360Central (including `sys.executable` and `C360_DATA_DIR` in frozen desktop builds).
-* **Large FAT32 (`format_drive_fat32`):** Uses native `format` (≤32 GB), `fat32format` CLI, or Win32 volume IOCTLs (`_format_windows_large_fat32`, 32 KB clusters) on Windows; `mkfs.vfat` on Linux; `diskutil eraseDisk MS-DOS ... MBRFormat` on macOS.
-* **BadBuilder + Apps/Aurora + Apps/Salvia (`build_playable_drive`):** Unwraps single-folder release zips into `Apps/Aurora` and `Apps/Salvia`, merges any bundled `Roms/` directory into `Apps/Salvia/roms/`, creates all 40 Salvia console folders, locates `hidmouse.xex` under `Apps/Salvia`, and writes `launch.ini`.
+### 2.4 Non-Blocking Cover Prefetcher (`AssetPrefetcher`)
+* Instant disk-only lookups for `/api/library/asset/...` backed by a 2-worker daemon thread pool querying XboxUnity and Libretro (`raw.githubusercontent.com/libretro-thumbnails/...` with 7-day cached indexes and 3-tier sequel-safe fuzzy matching).
 
 ---
 
-## 3. Backend (`app.py`) & Concurrency Model
+## 3. Native Xbox 360 Dashboard (`xbox360-dash/`) & Resident Plugin (`xbox360-plugin/`)
 
-* **Thread Safety:** `config_lock` guards `CONFIG` + `config.json`; `history_lock` guards `DOWNLOAD_HISTORY` + `download_history.json`; `tasks_lock` and `deploy_jobs_lock` guard bounded job stores (`MAX_TRACKED_TASKS = 50`).
-* **FAT32-Safe Download Staging (`_download_worker`):** Any download targeting a FAT32 drive (`_is_fat32_volume`), FTP, Auto-Sort, an archive, or an Xbox ISO stages in `cache/staging` on the host SSD first before converting/extracting and moving onto the target drive via `safe_move_file`. Oversized non-Xbox >4 GB archives extract onto FAT32; un-splittable >4 GB raw files save to `downloads/LargeFiles` on the host with a warning.
-* **Nested ROM Folder Isolation (`api_unified_library`):** Adds every top-level drive directory and all 40 Salvia console paths (including nested `fbneo/neocd`, `fbneo/megadrive`, and `mame2003/roms`) to `protected_dirs` so nested folders are never double-scanned.
-* **Native Pickers:** Uses Win32 `IFileOpenDialog` COM (in a dedicated STA thread, with PowerShell `System.Windows.Forms` fallback) on Windows (defaulting to This PC / `shell:MyComputerFolder` for drive pickers), AppleScript (`osascript`) on macOS (defaulting to `/Volumes` for drive pickers), and subprocess `tkinter` on Linux so GUI main-thread constraints never crash Flask worker threads and frozen `.exe`/`.app` builds never depend on Tkinter.
-* **Windows Desktop Packaging (`windows/`):** `windows/launcher.py` sets an explicit `AppUserModelID` (`360Central.Desktop.App`), opens a native dark-themed Windows 10/11 window (`DWMWA_USE_IMMERSIVE_DARK_MODE` + `#0d1117` caption + `AppIcon.ico` title-bar/taskbar icons) embedding **Microsoft Edge WebView2** via `pywebview` (matching macOS `WKWebView` with splash screen, error screen, persistent `webview2` storage, and external-link interception), runs Flask inside Werkzeug's threaded `make_server`, redirects `stdout`/`stderr` safely to a rotating log file when built with `--windowed`, restores/focuses the existing window on duplicate launches via `instance.json` + `WM_RESTORE_WINDOW`, and hosts a zero-dependency Win32 `Shell_NotifyIconW` system tray menu (minimizing to tray when closed during active transfers, with one-click UAC elevation via `ShellExecuteW(..., "runas", ...)`). All Windows helper CLI calls (`7z`, `bsdtar`, `iso2god`, `format`, `fat32format`) pass `CREATE_NO_WINDOW` and also check next to `360Central.exe` (`_find_bundled_or_path_cli`).
+All Xbox 360 C++ code strictly adheres to **C++98 / VS2010 XDK** (verified in CI with `clang++ -std=c++98 -Wall -Wextra -Werror -pthread` and using `C360_SNPRINTF` + `C360_PRIu64` for VS2010 `%I64u` compatibility).
 
-### REST API Summary
-
-| Group | Endpoint | Method | Notes |
-|-------|----------|--------|-------|
-| Health / Drives | `/api/health`, `/api/drives` | GET | Backend readiness probe (used by Windows/macOS launchers) & removable volume detection |
-| Auth | `/login`, `/auth`, `/auth/guest`, `/logout` | GET/POST | IA `get_auth_config` + `xauthn` fallback, cookies scoped to `.archive.org` |
-| Discover | `/api/search`, `/api/item/<id>/files`, `/api/console-config` | POST/GET | Solr search (`all`, `games`, `packs`) & lazy-loaded filtered item file list |
-| Download Queue | `/api/download`, `/api/queue`, `/api/queue/pause`, `/api/queue/resume`, `/api/queue/<id>/pause`, `/api/queue/<id>/resume`, `/api/queue/<id>/retry`, `/api/queue/<id>` (DELETE), `/api/queue/clear-finished`, `/api/queue/clear-all` | GET/POST/DELETE | Unified pausable/resumable (HTTP Range) download queue with per-item remove/retry, host-SSD FAT32 staging & deep auto-sort |
-| Library | `/api/library`, `/api/library/delete` | GET/POST | Unified Xbox 360 + Xbox OG + Salvia ROM + Downloads catalog & validated deletion |
-| Library Assets | `/api/library/asset/<con>/<key>/<type>`, `/api/library/assets/prefetch`, `/api/library/assets/status`, `/api/library/refresh-assets` | GET/POST | Instant non-blocking cached asset serving, batch background prefetch, status polling & cache reset |
-| History | `/api/download-history`, `/api/download-history/<id>` | GET/DELETE | Persistent download history |
-| Paths / Target | `/api/download-folders`, `/api/download-folders/<key>`, `/api/paths/map-drive`, `/api/target/config`, `/api/target/connect` | GET/POST | Per-console & system paths, 1-click Auto-Map All (51 paths), Local/USB & Aurora FTP config |
-| Import | `/api/import/inspect`, `/api/import/deploy`, `/api/import/status/<id>`, `/api/import/cancel/<id>` | POST/GET | Local file/folder inspection & background GOD/OG/STFS deployment |
-| Drive Builder | `/api/drive/inspect`, `/api/drive/build`, `/api/drive/clean-system-updates` | POST | Drive FS inspection, FAT32 format + BadBuilder + `Apps/Aurora` + `Apps/Salvia` |
-| Xbox OG | `/api/og/compat-status`, `/api/og/compat-install` | GET/POST | `HddX` partition detection & compatibility pack installer |
-| AI Assistant | `/api/ai/settings`, `/api/ai/models`, `/api/ai/run`, `/api/ai/status/<id>`, `/api/ai/cancel/<id>` | GET/POST | Optional LM Studio / OpenAI-compatible settings (OFF by default), model discovery & background tool-calling runs |
-| Unsorted Sorter & Audit | `/api/unsorted/inspect`, `/api/unsorted/sort`, `/api/library/audit`, `/api/library/cleanup` | GET/POST | Sort `Downloads`/`LargeFiles` flat into console folders; audit & clean duplicates, wrong files & stray subfolders |
-| Pickers | `/api/browse-folder`, `/api/browse-files` | POST | Native OS folder/file dialogs |
+* **Library & UI (`src/core/`, `src/parsers/`, `src/ui/`):** Scans `Hdd1:`, `Usb0:`, `Usb1:`, and `IntMu:` in a background thread, parses GOD/STFS/XEX/XBE/ROMs against `shared/consoles.json`, manages a bounded LRU D3D9 texture cache tested to 5,000 ROMs + 5,000 covers, and renders 16 interactive overlays (`OVERLAY_QUICK_MENU`, `OVERLAY_FILE_MANAGER`, `OVERLAY_DASHLAUNCH`, `OVERLAY_SMC_FTP`, `OVERLAY_DISCOVER`, `OVERLAY_QUEUE`, `OVERLAY_THEMES`, `OVERLAY_STREAMING`, `OVERLAY_SYSTEM_LINK`, etc.).
+* **Salvia Direct-Boot (`src/launcher/salvia_handoff.cpp` & `salvia-bridge/`):** Writes `Apps/Salvia/salvia_handoff.json` with core key, ROM path, and return XEX path, launches `Salvia.xex`, and displays session play-time toast upon returning.
+* **System Services (`src/services/`):**
+  * `ftp_server.cpp` — Built-in passive/active FTP server (`PASV`/`PORT`/`RETR`/`STOR`/`SIZE`/`DELE`/`MKD`/`RMD`) with Drive root mounting.
+  * `launch_ini.cpp` — Full INI parser/writer with `EvaluateLiveSafety()` anti-ban auditor, 1-click `[Y]` Harden, and `plugin1..plugin5` management.
+  * `smc_hardware.cpp` — Xbox 360 SMC temperature telemetry and safe manual/target fan control (`>=45%` safe floor).
+  * `companion_client.cpp` & `direct_download.cpp` — UDP broadcast PC discovery (`36000`), PIN pairing, heavy-file gating (`>=150 MB`, Xbox 360/OG ISOs, `.7z`/`.rar` → PC Companion; lightweight retro ROMs → standalone on-console HTTP download).
+  * `stream_bridge.cpp` — Sends `C360A1` UDP 48 kHz stereo `s16le` PCM packets (with real-time paced stereo test chime), resolves EDRAM render targets via `device->Resolve(D3DRESOLVE_RENDERTARGET0, ...)` into `D3DFMT_LIN_A8R8G8B8` for `C360V1` TCP RGB565 video frames, and provides `PatchUtf16GuideHomeBuffer` (UTF-16BE & UTF-16LE).
+* **Resident Plugin (`xbox360-plugin/src/plugin_main.cpp`):** Loaded via DashLaunch `plugin2`. Runs a system thread (`ExCreateThread` flag `2`) that hot-reloads `stream_config.json` every 2s, patches `hud.xex` Guide `"Xbox Home"` strings to **`360Central Home`** in memory, and attaches `XAudioRegisterRenderDriverClient` (protected by non-blocking `TryEnterCriticalSection`) to stream live in-game 48 kHz stereo audio over UDP `36002`.
 
 ---
 
-## 4. Frontend Architecture (`static/app.js` & `templates/index.html`)
+## 4. LAN PC Companion & Audio/Video Stream Receiver
 
-* **Single Controller (`Central360`):** Manages view switching (`discover`, `library`, `import`, `builder`), modal lifecycles, event delegation, and polling loops.
-* **Side-Docked Download + Destination Picker:** `#floatingDownloadDock` stays pinned to the right edge in Discover and opens `#downloadConfirmModal`, where users pick **Auto-Sort**, **Downloads**, or any specific console before starting `/api/download`. Changing `#consoleFilter`, starting a new search, or starting a download clears stale `selectedItems` cleanly.
-* **Zero-Lag Cover Hydration:** Opening **Library** renders cards immediately (`enqueue=0` cached/placeholder URLs), sends one batch `/api/library/assets/prefetch` for uncached items, polls `/api/library/assets/status` every 1.2 s while pending, and swaps each `<img>` in place as covers complete.
+* **`companion_server.py` (`CompanionManager`):** Opt-in UDP `36000` discovery responder (`360CENTRAL_DISCOVER_V1`), cryptographic 6-digit PIN rotation, persistent per-console bearer tokens, and dedicated threaded Werkzeug LAN HTTP listener (`0.0.0.0:36001`) so the Desktop WebView stays bound to `127.0.0.1`.
+* **`stream_receiver.py` (`StreamReceiverManager`):** Pure-stdlib (zero PortAudio/PyAudio native dependencies) UDP `36002` audio receiver with stereo RMS VU meter, session-aware drop tracking, and bounded 24-packet per-subscriber queues feeding `/api/stream/audio.pcm` into Desktop WebAudio (which outputs directly to Windows/macOS Bluetooth headphones/AirPods/speakers); plus TCP `36003` video receiver converting RGB565→24-bit BMP and streaming multipart `/api/stream/video.mjpg`.
 
 ---
 
-## 5. Extending 360Central
+## 5. Backend (`app.py`) & REST API Summary
 
-* **Adding a New Salvia Emulator Core:**
-  1. Add an entry to `CONSOLE_CONFIG` in `app.py` with `'group': 'salvia'`, `readable_extensions`, `extensions`, `search_terms`, `folder`, and optional `keep_zip_as_rom` / `keep_multi_file_archive`.
-  2. Add its space-separated Libretro system name(s) to `LIBRETRO_SYSTEM_MAP` in `xbox360_manager.py` (and optional regex to `_CONTEXT_CONSOLE_PATTERNS`).
-  Everything else (search dropdown, Download Destination modal, Auto-Map All, Drive Builder `Apps/Salvia/roms/` creation, deep Auto-Sort, recursive validation, and Library scanning/covers) picks it up automatically.
-* **Adding a New Drive Builder Package:** Add an entry to `BUILDER_REPOS` in `xbox360_manager.py`, wire an `_install_pkg` call in `build_playable_drive()`, and add a checkbox + optional local zip override in `templates/index.html` and `runDriveBuilder()` in `static/app.js`.
+* **Concurrency:** `config_lock`, `history_lock`, `tasks_lock`, and `deploy_jobs_lock` guard shared state; `cancel_all_background_work()` cleanly shuts down downloads, AI runs, Companion listeners, and `STREAM_RX` on desktop exit.
+* **AI Assistant (`ai_assistant.py`):** Streams reasoning + tool calls via SSE (`/api/ai/stream/<id>`) with 15 registered tools (`list_supported_consoles`, `search_archive`, `inspect_archive_files`, `browse_archive_pack`, `find_specific_games`, `find_xbox360_addons`, `collect_games_by_budget`, `queue_downloads`, `get_queue_status`, `get_library_summary`, `inspect_unsorted_folders`, `sort_unsorted_folders`, `delete_unsorted_files`, `audit_console_folder`, `cleanup_console_folder`).
+
+| Group | Endpoints | Methods | Notes |
+|-------|-----------|---------|-------|
+| Health / Drives | `/api/health`, `/api/drives` | GET | Launcher readiness & removable drive detection |
+| Auth | `/login`, `/auth`, `/auth/guest`, `/logout` | GET/POST | IA `get_auth_config` + `xauthn` fallback |
+| Discover & Add-ons | `/api/search`, `/api/item/<id>/files`, `/api/console-config`, `/api/addons/search`, `/api/addons/install-tu` | GET/POST | IA search (`games`, `packs`, `tu`, `dlc`, `compat`, `all`), pack browser & XboxUnity TU installer |
+| Download Queue | `/api/download`, `/api/queue`, `/api/queue/pause`, `/api/queue/resume`, `/api/queue/<id>/{pause,resume,retry}`, `/api/queue/<id>` (DELETE), `/api/queue/clear-{finished,all}` | GET/POST/DELETE | Pausable/resumable (HTTP Range) queue with host-SSD FAT32 staging |
+| Library & Assets | `/api/library`, `/api/library/delete`, `/api/library/asset/<con>/<key>/<type>`, `/api/library/assets/{prefetch,status}`, `/api/library/refresh-assets`, `/api/library/{audit,cleanup}` | GET/POST | Unified library catalog, non-blocking cover hydration & folder audit/cleanup |
+| Paths / Target / Import | `/api/download-folders`, `/api/paths/map-drive`, `/api/target/{config,connect}`, `/api/import/{inspect,deploy,status/<id>,cancel/<id>}` | GET/POST | v5 `.txbm` Auto-Map All, Local/FTP targets & batch importer |
+| Drive Builder & BIOS | `/api/drive/{inspect,build,clean-system-updates}`, `/api/salvia/bios-{status,updater,updater/status,import-local}`, `/api/og/compat-{status,install}` | GET/POST | FAT32 format, BadBuilder, 360Central/Aurora/Salvia deploy, Salvia BIOS Updater & `HddX` compat |
+| Dashboard XDK & Salvia Bridge | `/api/dashboard/{toolchain,build,build/<id>,deploy,migration-inspect}`, `/api/salvia/{bridge-status,export-patch}` | GET/POST | Local XDK 1-click build/deploy, Aurora migration & Salvia Direct-Boot bridge |
+| PC Companion (LAN) | `/api/companion/server/{config,toggle}`, `/api/companion/{pair,status,discover/search,queue,queue/add,queue/pause,queue/resume,ai/run,ai/status/<id>,addons-for-game,sync-wishlist,stream/config}` | GET/POST | UDP discovery, PIN pairing, console remote search/queue/AI/add-ons & stream auto-start |
+| Audio/Video Stream | `/api/stream/status`, `/api/stream/toggle`, `/api/stream/audio.pcm`, `/api/stream/video.mjpg` | GET/POST | Live 48 kHz PCM Bluetooth bridge & multipart video stream |
+| AI Assistant | `/api/ai/{settings,models,run,stream/<id>,status/<id>,cancel/<id>}` | GET/POST | Optional SSE-streaming tool-calling agent |
+| History & Pickers | `/api/download-history`, `/api/download-history/<id>`, `/api/browse-{folder,files}` | GET/POST/DELETE | Persistent history & native Win32/AppleScript/Tk pickers |
+
+---
+
+## 6. Verification, CI & Extending 360Central
+
+* **CI Gate (`.github/workflows/ci.yml`):** Compiles all 25 C++98 dashboard units + `xbox360-plugin/src/plugin_main.cpp` with `-std=c++98 -Wall -Wextra -Werror -pthread`, compiles all Python modules with `py_compile`, and runs `python3 scripts/verify_repo_hygiene.py`.
+* **Adding a New Salvia Emulator Core:** Add the core to `shared/consoles.json` (plus Libretro mapping in `LIBRETRO_SYSTEM_MAP` in `xbox360_manager.py`). Both the Desktop app (`app.py`) and native Xbox 360 Dashboard (`xbox360-dash`) consume `shared/consoles.json` directly.
+* **Adding a New Xbox 360 Dashboard Source File:** Add it to `xbox360-dash/360CentralDash.vcxproj` and `.github/workflows/ci.yml`; `scripts/verify_repo_hygiene.py` enforces `.vcxproj` sync automatically.

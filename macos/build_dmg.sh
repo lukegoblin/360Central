@@ -27,7 +27,11 @@ echo "==> Generating AppIcon.icns"
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
 rm -rf "$ROOT_DIR/macos/AppIcon.iconset" "$ROOT_DIR/macos/AppIcon.icns"
 /usr/bin/clang -fobjc-arc -O2 -framework Cocoa "$ROOT_DIR/macos/make_icon.m" -o "$BUILD_DIR/make_icon"
-"$BUILD_DIR/make_icon" "$ROOT_DIR/macos/AppIcon.icns"
+if [ -f "$ROOT_DIR/static/app_icon.png" ]; then
+    "$BUILD_DIR/make_icon" "$ROOT_DIR/macos/AppIcon.icns" "$ROOT_DIR/static/app_icon.png"
+else
+    "$BUILD_DIR/make_icon" "$ROOT_DIR/macos/AppIcon.icns"
+fi
 
 echo "==> Bundling Python backend with PyInstaller"
 rm -rf "$BUILD_DIR/pyinstaller" "$DIST_DIR/c360_backend" "$APP_DIR"
@@ -42,8 +46,11 @@ export PYINSTALLER_CONFIG_DIR="${PYINSTALLER_CONFIG_DIR:-$BUILD_DIR/pyi_cache}"
     --specpath "$BUILD_DIR" \
     --add-data "$ROOT_DIR/templates:templates" \
     --add-data "$ROOT_DIR/static:static" \
+    --add-data "$ROOT_DIR/shared:shared" \
     --hidden-import xbox360_manager \
     --hidden-import ai_assistant \
+    --hidden-import companion_server \
+    --hidden-import stream_receiver \
     --collect-all internetarchive \
     --collect-data certifi \
     "$ROOT_DIR/app.py"

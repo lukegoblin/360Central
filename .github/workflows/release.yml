@@ -8,9 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (e.g. 0.0.1)'
+        description: 'Release tag to publish (e.g. v1.0.0)'
         required: true
-        default: '0.0.1'
+        default: 'v1.0.0'
+      xbox360_xex_url:
+        description: 'Optional URL to a compiled 360Central.xex to package into 360Central-Xbox360.zip'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -63,9 +67,63 @@ jobs:
           path: dist/360Central.dmg
           if-no-files-found: error
 
+  package-xbox360-assets:
+    name: Package Xbox 360 Assets & Salvia Bridge
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify Repository XDK Hygiene & Contracts
+        run: python3 scripts/verify_repo_hygiene.py
+
+      - name: Package Salvia Direct-Boot Source Bridge Archive
+        run: |
+          mkdir -p dist
+          python3 -c "
+          import os, zipfile
+          with zipfile.ZipFile('dist/360Central-SalviaBridge-Source.zip', 'w', zipfile.ZIP_DEFLATED) as zf:
+              for root, _, files in os.walk('salvia-bridge'):
+                  for fn in sorted(files):
+                      full = os.path.join(root, fn)
+                      zf.write(full, arcname=full)
+              zf.write('shared/consoles.json', arcname='shared/consoles.json')
+          "
+
+      - name: Package 360Central-Xbox360.zip (if compiled 360Central.xex URL supplied)
+        env:
+          XEX_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.xbox360_xex_url || '' }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          if [ -n "$XEX_URL" ]; then
+            curl -fSL "$XEX_URL" -o /tmp/360Central.xex
+            python3 xbox360-dash/scripts/package_dash.py \
+              --xex /tmp/360Central.xex \
+              --out dist/360Central-Xbox360.zip \
+              --cache-copy "" \
+              --version "$RELEASE_TAG"
+          else
+            echo "No prebuilt 360Central.xex URL provided; desktop Drive Builder supports local XDK one-click build."
+          fi
+
+      - name: Upload Xbox 360 release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: 360Central-xbox360
+          path: |
+            dist/360Central-SalviaBridge-Source.zip
+            dist/360Central-Xbox360.zip
+            dist/360Central-Xbox360.zip.sha256
+          if-no-files-found: warn
+
   release:
     name: Publish GitHub Release
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos, package-xbox360-assets]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -77,8 +135,11 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Verify release assets
-        run: ls -lh release-assets
+      - name: Verify release assets & generate SHA256SUMS.txt
+        run: |
+          ls -lh release-assets
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
 
       - name: Create or update GitHub Release
         env:
@@ -95,10 +156,11 @@ jobs:
               echo ""
             fi
             cat <<EOF
-          Native desktop builds of **${RELEASE_TITLE}** for Windows and macOS:
+          Unified release of **${RELEASE_TITLE}** for Windows, macOS, and Xbox 360:
 
-          - **Windows (\`360Central.exe\`)**: Standalone native dark Windows desktop app (embedded Microsoft Edge WebView2, 360Central title-bar/taskbar/tray icon, native Explorer pickers, portable mode, and one-click Administrator restart for FAT32 Drive Builder).
-          - **macOS (\`360Central.dmg\`)**: Native Cocoa + \`WKWebView\` \`.app\` bundle (drag **360Central** to **Applications**; on first launch right-click → **Open** if Gatekeeper prompts).
+          - **Windows (\`360Central.exe\`)**: Standalone native dark Windows desktop app with embedded WebView2, FAT32 Drive Builder, LAN PC Companion Server, and one-click local XDK build/deploy.
+          - **macOS (\`360Central.dmg\`)**: Native Cocoa + \`WKWebView\` \`.app\` bundle with LAN PC Companion Server and Drive Builder (drag **360Central** to **Applications**; right-click → **Open** on first launch if Gatekeeper prompts).
+          - **Xbox 360 Dashboard & Salvia Bridge**: \`360Central-Xbox360.zip\` (when packaged with compiled \`360Central.xex\`) and \`360Central-SalviaBridge-Source.zip\` (\`direct_boot.patch\` + \`shared/consoles.json\`), plus \`SHA256SUMS.txt\`.
           EOF
           } > release_notes.md
 
@@ -107,12 +169,16 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
 
+          ASSETS=(release-assets/360Central.exe release-assets/360Central.dmg release-assets/360Central-SalviaBridge-Source.zip release-assets/SHA256SUMS.txt)
+          if [ -f release-assets/360Central-Xbox360.zip ]; then
+            ASSETS+=(release-assets/360Central-Xbox360.zip)
+          fi
+
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" release-assets/360Central.exe release-assets/360Central.dmg --clobber
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
           else
             gh release create "$RELEASE_TAG" \
-              release-assets/360Central.exe \
-              release-assets/360Central.dmg \
+              "${ASSETS[@]}" \
               --title "$RELEASE_TITLE" \
               --notes-file release_notes.md \
               $PRERELEASE_FLAG

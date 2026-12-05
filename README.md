@@ -2,37 +2,62 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Flask](https://img.shields.io/badge/Flask-3.0%2B-000000?logo=flask&logoColor=white)
-![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-3fb950)
-![Xbox 360](https://img.shields.io/badge/Xbox%20360-Aurora%20%2B%20Salvia-107C10)
+![C++98/XDK](https://img.shields.io/badge/Xbox%20360-Native%20Dashboard%20%2B%20Plugin-107C10)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Xbox%20360-3fb950)
 
-**360Central** is an all-in-one local web application for discovering, converting, organizing, and deploying **Xbox 360 (GOD)**, **Original Xbox**, and **[Salvia 360](https://github.com/danibiker/Salvia)** retro game libraries onto a playable USB drive, external HDD, or an [Aurora Dashboard](https://consolemods.org/wiki/Xbox_360:Aurora) console over FTP.
+**360Central** is an all-in-one desktop suite (**Windows**, **macOS**, **Linux**) and **native Xbox 360 replacement dashboard (`360Central.xex`)** for discovering, converting, organizing, and playing **Xbox 360 (GOD / XBLA / DLC / Title Updates)**, **Original Xbox**, and **[Salvia 360](https://github.com/danibiker/Salvia)** retro libraries — complete with **direct-boot retro launching**, **perfected Xbox Live anti-ban protection**, **LAN PC Companion pairing**, and **Xbox 360 → PC/Mac Network Audio (Bluetooth Audio Bridge) & Live Video streaming**.
+
+---
+
+## First-Use Quick Start
+
+New to 360Central? Here is everything you need to go from a blank USB drive to playing games in four steps *(an interactive 6-step **Spotlight Walkthrough Tour** highlights each tab and control automatically on first launch — with a **Skip** button — and can be reopened anytime via **`? Quick Start`** in the top bar)*:
+
+1. **Sign In (or Continue as Guest):** Sign in with your free **Internet Archive email & password** to unlock login-restricted game archives, or choose **Guest** for public archives, local imports, and drive setup.
+2. **Build Your Playable USB Drive (`Drive Builder`):** Plug in a USB flash drive or external HDD, open **Drive Builder**, click your detected drive pill, and press **Build Playable Drive** (check **Format selected drive to FAT32 first** if it's a blank or non-FAT32 drive). 360Central installs the dashboard, retro emulators, BIOS files, and all folders automatically.
+3. **Find or Import Games (`Discover` & `Import`):** Search 42+ consoles in **Discover** (or pick Xbox 360, Original Xbox, or retro ROM files you already own in **Import**), click **Download**, and choose **Auto-Sort**. Xbox 360 ISOs automatically convert to FAT32-safe GOD format, retro ROMs sort into their emulator folders, and native 360 games offer matching Title Updates & DLCs.
+4. **Browse Your Library & Wireless Play (`Library` & `Companion & Audio/Video`):** Open **Library** to view all installed games with cover art. To route Xbox 360 sound to your PC/Mac's Bluetooth headphones or queue downloads from your TV, open **Drive Builder → Companion & Audio/Video**.
+
+> **Looking for Advanced settings?** Power-user tools live under **Drive Builder → Advanced** (and manual folder paths, FTP settings, or optional AI configuration live under the **Profile** menu in the top-right corner).
 
 ---
 
 ## Highlights
 
+### Desktop App (Windows `.exe` / macOS `.dmg` / Python Web App)
+
 | Workspace | What It Does |
 |-----------|--------------|
-| **Discover & Side-Docked Download** | Search [Internet Archive](https://archive.org) across 42 systems (Games, Packs, or All), lazy-load and filter huge romsets, and click the floating right-side **Download** button to pick **Auto-Sort**, **Downloads**, or any specific console right before downloading. |
-| **FAT32-Safe Deep Processing** | Downloads stage on your host SSD first (preventing FAT32 4 GB `"File too large"` errors on Xbox 360 ISOs and multi-disc PS1 packs), inspect binary headers + nested folders/zips for deep Auto-Sort, convert Xbox 360 ISOs to GOD in `Games Xbox360`, extract Xbox OG ISOs to `Games Xbox`, validate every Salvia core against its exact readable extensions, fix `.cue` paths, and clean up incompatible files with a summary popup. |
-| **Download Queue** | Dedicated **Queue** workspace (accessible from the **360Central** title dropdown or header pill) showing every active, queued, paused, completed, and failed download with global & per-item **Pause / Resume** (HTTP Range mid-file resume), **Retry**, **Remove**, and **Clear Finished** controls. |
-| **Zero-Lag Unified Library** | Single searchable viewer for installed Xbox 360 GOD/XBLA/DLC/TU, Original Xbox, Salvia ROMs (including nested cores like `fbneo/neocd`, `fbneo/megadrive`, and `mame2003/roms`), and `Downloads`. Covers, STFS icons, title screens, and gameplay snaps download in a non-blocking background worker pool (`XboxUnity` + GitHub Raw CDN / Libretro fuzzy index) with a **Reload Covers** button. |
-| **Import** | Batch-convert and deploy local `.iso`, `.iso.gz`, `.zip`, `.7z`, GOD folders, Original Xbox folders, XBLA, DLC, disc-embedded DLC, and Title Updates to USB/HDD or Aurora FTP. |
-| **Drive Builder** | Format a secondary USB/HDD to **FAT32** (including >32 GB drives), install **BadBuilder**-style exploit payloads (**ABadAvatar 1.3** / **BadUpdate** + **XeUnshackle** / **FreeMyXe**), **Aurora** (`Apps/Aurora`), **Salvia 360** (`Apps/Salvia` + all 40 `roms/<console>` folders), **XeXMenu**, `launch.ini`, v4 `.txbm`, and **Original Xbox `HddX`** compatibility files. |
-| **Optional AI Assistant** | **OFF by default.** Attach an **LM Studio** (local or LAN/Tailscale), **Ollama**, or OpenAI-compatible model under **Profile → AI Settings**, flip the lever ON, and switch to the quiet **Ask AI** tab inside Discover to search/budget-download games (e.g. *"find 100GB of popular N64 games and add them to my library"*), sort your `Downloads` & `LargeFiles` folders into your library, or act as an Auto-Sort tiebreaker. |
+| **Discover & Add-ons Finder** | Search [Internet Archive](https://archive.org) across 42+ systems (**Games**, **Packs**, **Title Updates**, **DLC**, **Compat Packs**, or **All**), inspect remote packs before downloading, and pick **Auto-Sort**, **Downloads**, or a specific console in the floating right-side **Download** dock. Installing a native Xbox 360 game automatically offers the **Full Experience Add-ons** modal to grab matching **XboxUnity Title Updates**, **Compatibility Packs**, and **DLCs**. |
+| **FAT32-Safe Deep Processing** | Downloads stage on your host SSD first (preventing FAT32 4 GB `"File too large"` errors on Xbox 360 ISOs and multi-disc packs), inspect binary headers + nested archives for deep Auto-Sort, convert Xbox 360 ISOs to GOD in `Games Xbox360`, extract Xbox OG ISOs to `Games Xbox`, validate every Salvia core against its exact readable extensions, rewrite `.cue` paths, and clean up incompatible files. |
+| **Download Queue** | Unified **Queue** workspace with global & per-item **Pause / Resume** (HTTP Range mid-file resume), **Retry**, **Remove**, **Clear Finished**, and post-install **Get TUs / DLC / Compat** quick action. |
+| **Zero-Lag Unified Library** | Single searchable viewer for Xbox 360 GOD/XBLA/DLC/TU, Original Xbox, all 40 Salvia ROM folders (including nested `fbneo/neocd`, `fbneo/megadrive`, and `mame2003/roms`), and `Downloads`. Covers, STFS icons, title screens, and gameplay snaps hydrate in a non-blocking background pool (`XboxUnity` + GitHub Raw CDN / Libretro fuzzy index). |
+| **Import** | Batch-convert and deploy local Xbox 360 `.iso`/`.iso.gz`/GOD/XBLA/DLC/Title Updates, Original Xbox folders/ISOs, **Salvia retro ROMs** (`.gba`, `.nes`, `.sfc`, `.z64`, `.md`, `.pce`, etc.), and archives (`.zip`, `.7z`, `.rar`) directly to USB/HDD or FTP. |
+| **Drive Builder (`Playable Drive`, `Companion & Audio/Video`, `Advanced`)** | Clean 3-tab workspace: **Playable Drive** formats USB/HDD drives to **FAT32** (including >32 GB), deploys **BadBuilder** exploit payloads (**ABadAvatar** / **BadUpdate** + **XeUnshackle-Max** with auto-generated `XeUnshackleConfig.txt` for zero-prompt seamless boot, or classic **XeUnshackle** / **FreeMyXe**), **360Central Dashboard** (`Apps/360Central`), optional **Aurora** (`Apps/Aurora`), **Salvia 360** (`Apps/Salvia` + 40 `roms/` folders), **Salvia 360 BIOS Updater** (1-click Internet Archive search & install for missing emulator BIOS files), **XeXMenu**, hardened `launch.ini`, and v5 `.txbm` (with safe handling when previously mapped external drives are unplugged). **Companion & Audio/Video** hosts the **LAN PC Companion Server** and **Xbox 360 Audio (Bluetooth Bridge) & Video Receiver**. **Advanced** houses **1-Click Local XDK Builder** (Windows), **Salvia Direct-Boot Bridge**, **Aurora Migration**, and **Original Xbox `HddX`** compatibility setup. |
+| **Optional AI Assistant** | **OFF by default.** Attach an **LM Studio** (local or LAN/Tailscale), **Ollama**, or OpenAI-compatible model under **Profile → AI Settings** to search/budget-download games, locate Xbox 360 **Title Updates / Compatibility Packs / DLCs** (`find_xbox360_addons`), audit/clean folders, sort `Downloads`/`LargeFiles`, or act as an Auto-Sort tiebreaker. |
+
+### Native Xbox 360 Dashboard (`360Central.xex`) & Resident Plugin (`360CentralPlugin.xex`)
+
+| Feature | Details |
+|---------|---------|
+| **Native 1280×720 60fps D3D9 UI** | Unified Xbox 360, XBLA, Original Xbox, and 40+ Salvia retro library browser with Grid/List views, 5,000-title LRU cover cache, multi-drive scanner (`Hdd1:`, `Usb0:`, `Usb1:`, `IntMu:`), and custom JSON themes (`xbox360-dash/themes/`). |
+| **Salvia Direct-Boot Bridge** | Selecting any retro ROM launches directly into Salvia 360 via `Apps/Salvia/salvia_handoff.json` with zero intermediate emulator menu, returning cleanly to 360Central on exit (`salvia-bridge/`). |
+| **Full Aurora / DashLaunch Parity & Live Blocking** | Built-in background **FTP Server**, dual-pane **File Manager**, **SMC Temp/Fan Monitor & Control**, **Title Update / DLC / Multi-Disc / Trainers & Salvia `.cht` Cheats**, **LiNK / XLink Kai System Link**, and an interactive **DashLaunch `launch.ini` Editor** with perfected anti-ban Live Blocking (`liveblock`, `livestrong`, `noupdater`, `signnotice`, `xhttp`, 1-click `[Y]` Harden, boot safety badge) plus `contpatch`, `xblapatch`, `licpatch`, `fakelive`, `pingpatch`, `autoswap`, and `fatalreboot`. |
+| **On-Console Game Discovery** | Browse Internet Archive directly from the Xbox 360: lightweight (`<150 MB`) retro ROMs download standalone directly on-console, while heavy Xbox 360 / OG Xbox ISOs and `.7z`/`.rar` packs delegate to your linked PC/Mac Companion for host-side GOD conversion and LAN transfer. |
+| **Bluetooth Audio Bridge & Live Video Stream** | Streams low-latency **48 kHz stereo PCM audio** over LAN UDP (`36002`) to 360Central Desktop's WebAudio player so your Windows PC or Mac acts as a **Bluetooth audio receiver** for headphones/AirPods/speakers — **both in Dashboard and in-game** via `360CentralPlugin.xex` (`plugin2`). Optional **live video streaming** over TCP (`36003`) toggles directly from the Xbox 360 Quick Menu. |
+| **`"360Central Home"` Guide Branding** | `360CentralPlugin.xex` patches Xbox Guide (`hud.xex`) `"Xbox Home"` / `"Return to Xbox Home"` labels to **`360Central Home`** in memory while `launch.ini` `Default` returns directly to `360Central.xex`. |
 
 ---
 
 ## Quick Start
 
-### 1. Prerequisites
-* **Python 3.10+** (`tkinter` included in standard Windows/macOS installers; on Debian/Ubuntu run `sudo apt install python3-tk`).
-* *(Optional)* [`iso2god-rs`](https://github.com/iliazeus/iso2god-rs) on `PATH` for native Rust ISO → GOD acceleration (360Central includes a built-in pure-Python chained SVOD/GOD converter when absent).
-* *(Optional)* `7z` (7-Zip) on `PATH` (or in `C:\Program Files\7-Zip` / next to `360Central.exe`) for `.7z` and `.rar` extraction on Windows/Linux (Windows 10/11 and macOS also detect built-in `bsdtar`; `.zip` and `.gz`/`.iso.gz` work natively everywhere).
+### 1. Run Desktop App from Source
+* **Python 3.10+** (`tkinter` included on standard Windows/macOS installers; on Debian/Ubuntu run `sudo apt install python3-tk`).
+* *(Optional)* [`iso2god-rs`](https://github.com/iliazeus/iso2god-rs) on `PATH` for native Rust ISO → GOD acceleration (pure-Python chained SVOD/GOD converter built in).
+* *(Optional)* `7z` (7-Zip) on `PATH` (or next to `360Central.exe`) for `.7z`/`.rar` extraction on Windows/Linux (Windows 10/11 and macOS also detect built-in `bsdtar`).
 
-### 2. Install & Run
 ```bash
-git clone https://github.com/lukegoblin/GameScraper.git 360Central
+git clone https://github.com/lukegoblin/360Central.git
 cd 360Central
 pip install -r requirements.txt
 python app.py
@@ -40,107 +65,107 @@ python app.py
 
 Open **`http://127.0.0.1:5000`** in your browser.
 
-> **Windows Drive Formatting Note:** If you plan to use the **FAT32 Format** option in **Drive Builder**, launch your terminal as **Administrator** before running `python app.py`.
+> **Windows FAT32 Formatting:** Launch your terminal as **Administrator** (or use the tray menu's **Restart as Administrator**) when formatting drives in **Drive Builder**.
 
-### 3. Windows Executable (`.exe`)
-* **Build `360Central.exe` from source (PowerShell or Command Prompt):**
+### 2. Windows Executable (`360Central.exe`)
 ```powershell
 .\windows\build_exe.ps1
 ```
-*(Or double-click `windows\build_exe.bat`.)*
+*(Or double-click `windows\build_exe.bat`.)* Creates `.build-venv-win`, installs dependencies + `pywebview` (Edge WebView2) + PyInstaller, generates `windows\AppIcon.ico`, and outputs **`dist\360Central.exe`**.
+* **Flags:** `-OneDir`, `-Zip`, `-Console`, `-Python "C:\Path\To\python.exe"`.
+* **Runtime options:** `--port <N>`, `--browser`, `--no-browser`, `--portable` (or place `portable.txt` next to `360Central.exe`), `--data-dir <PATH>`, `--download-dir <PATH>`.
 
-This automatically creates a local `.build-venv-win` virtual environment, installs dependencies + `pywebview` (Microsoft Edge WebView2 host) + PyInstaller, generates `windows\AppIcon.ico`, and outputs a standalone **`dist\360Central.exe`**.
-
-* **Optional build flags:**
-  * `.\windows\build_exe.ps1 -OneDir` — builds a faster-starting folder bundle (`dist\360Central\360Central.exe` + `_internal\`) instead of a single-file `.exe`.
-  * `.\windows\build_exe.ps1 -Zip` — also packages the output into `dist\360Central-win64.zip` (combinable with `-OneDir`).
-  * `.\windows\build_exe.ps1 -Console` — keeps a console window attached for debugging.
-  * `.\windows\build_exe.ps1 -Python "C:\Path\To\python.exe"` — selects a specific Python 3.10+ interpreter.
-* **Running `360Central.exe`:**
-  * Double-click `360Central.exe` to open a **native dark Windows desktop window** (embedded Microsoft Edge WebView2 with the 360Central title-bar/taskbar icon, `#0d1117` dark title bar, splash screen, and system tray icon — no browser tabs or URL bar). Falls back to your default browser automatically if WebView2 Runtime is unavailable or if `--browser` is passed.
-  * App data and caches live in `%LOCALAPPDATA%\360Central`, default downloads in `%USERPROFILE%\Downloads\360Central`, and backend logs in `%LOCALAPPDATA%\360Central\logs\backend.log`.
-  * **Portable mode:** Pass `--portable` or place an empty `portable.txt` file next to `360Central.exe` to store `data/`, `downloads/`, and logs alongside the executable.
-  * **CLI options:** `--port <N>`, `--browser` (open in default browser instead of app window), `--no-browser` (start in tray only), `--portable`, `--data-dir <PATH>`, `--download-dir <PATH>`.
-  * **FAT32 Drive Formatting:** Right-click `360Central.exe` → **Run as administrator**, or right-click the **360Central** system tray icon → **Restart as Administrator (FAT32 Format)**.
-  * Native Windows Explorer file/folder pickers work without Tkinter, optional external CLIs (`iso2god.exe`, `7z.exe`, `fat32format.exe`) are detected both on `PATH` and next to `360Central.exe`, and closing the window while downloads are active minimizes cleanly to the tray.
-
-### 4. macOS Application (`.dmg` / `.app`)
-* **Install from DMG:** Open `dist/360Central.dmg` and drag **360Central** to **Applications**.
-  * *First-launch Gatekeeper note (unsigned / ad-hoc build):* If macOS warns that the developer cannot be verified, right-click **360Central.app** in Applications → **Open** (or go to **System Settings → Privacy & Security → Open Anyway**).
-  * App data and caches live in `~/Library/Application Support/360Central`, default downloads in `~/Downloads/360Central`, and backend logs in `~/Library/Logs/360Central/backend.log`.
-  * `.7z` and `.rar` extraction uses macOS's built-in `bsdtar` (`tar`), native Finder file/folder dialogs work without Tkinter, external USB/HDD drives appear automatically as clickable pills, and **Drive Builder** formats USB drives to Xbox 360-compatible **MBR + FAT32**.
-* **Rebuild the macOS `.app` and `.dmg` from source:**
+### 3. macOS Application (`360Central.dmg` / `.app`)
+* Open `dist/360Central.dmg` and drag **360Central** to **Applications** (first launch on ad-hoc builds: right-click → **Open**).
+* **Rebuild from source:**
 ```bash
 ./macos/build_dmg.sh
 ```
-This creates `dist/360Central.app` and `dist/360Central.dmg` (requires Xcode Command Line Tools for `clang` and internet access on first run to install PyInstaller + dependencies into `.build-venv`).
+
+### 4. Xbox 360 Dashboard & Resident Plugin (`360Central.xex` + `360CentralPlugin.xex`)
+> **Legal Hygiene Notice:** No proprietary Microsoft Xbox 360 SDK (XDK) headers, libraries, or binaries are committed to this repository (enforced by `scripts/verify_repo_hygiene.py` and CI). Supply your own local XDK via `%XEDK%`.
+
+* **One-Click Build (Windows Desktop App):** Open **Drive Builder → Advanced → 360Central Xbox 360 Dashboard (XDK Build & Deploy)** and click **Build `360Central.xex`**, then **Deploy to Drive**.
+* **Command-Line Build (Windows + VS2010 + XDK):**
+```powershell
+.\xbox360-dash\scripts\build_xex.ps1
+```
+Compiles both `360Central.xex` and `360CentralPlugin.xex` and packages `dist\360Central-Xbox360.zip` (plus local Drive Builder cache copy). See [`xbox360-dash/BUILD.md`](xbox360-dash/BUILD.md), [`xbox360-plugin/README.md`](xbox360-plugin/README.md), and [`salvia-bridge/README.md`](salvia-bridge/README.md) for details.
 
 ---
 
-## Playable Drive Layout (v4)
+## Playable Drive Layout (v5)
 
-Running **Drive Builder** or clicking **Auto-Map All** under **Profile → Paths & Target** creates and binds all 51 paths to this exact layout (older v1/v2/v3 `.txbm` drives migrate automatically):
+Running **Drive Builder** or clicking **Auto-Map All** under **Profile → Paths & Target** binds all paths to this layout (v1–v4 `.txbm` drives migrate automatically to v5):
 
 ```text
 <DRIVE_ROOT>/
-├── .txbm                         # v4 target path & format metadata
-├── launch.ini                    # DashLaunch / XeUnshackle boot config (Usb:\Apps\Aurora\Aurora.xex + hidmouse.xex)
+├── .txbm                                # v5 unified Desktop + Xbox 360 dashboard metadata
+├── launch.ini                           # Hardened DashLaunch config (Default=360Central.xex,
+│                                        #   plugin1=hidmouse.xex, plugin2=360CentralPlugin.xex,
+│                                        #   liveblock/livestrong/noupdater/contpatch/xblapatch)
 ├── Apps/
-│   ├── Aurora/                   # Aurora Dashboard
-│   └── Salvia/                   # Salvia 360 executable, system/, saves/, states/, cheats/, plugins/
-│       └── roms/                 # All 40 Salvia console folders:
-│                                 #   3do/, amiga500/, amiga1200/, amigacd32/, atari800/, atari2600/,
-│                                 #   atari5200/, atarilynx/, c64/, cannonball/, dos/,
-│                                 #   fbneo/ (plus neocd/ & megadrive/), gb/, gba/, Genesis/, gg/,
-│                                 #   mame2003/roms/, megacd/, msx/, msx2/, n64/, nes/, ngp/,
-│                                 #   ngp-beetle/, pce/, pcecd/, pcfx/, prboom/, psx/, quake/,
-│                                 #   scummvm/, sega32x/, sms/, snes/, spectrum/, virtualboy/,
-│                                 #   wonderswan/, x68000/
-├── BadUpdatePayload/             # XeUnshackle / FreeMyXe / BadUpdate payload
+│   ├── 360Central/
+│   │   ├── 360Central.xex               # Native Xbox 360 replacement dashboard
+│   │   ├── 360CentralPlugin.xex         # Resident Guide ("360Central Home") + In-Game Audio plugin
+│   │   ├── consoles.json                # Shared 40+ console manifest
+│   │   ├── dashboard.json               # Dashboard settings & PC Companion config
+│   │   ├── stream_config.json           # Hot-reloaded Audio/Video stream & Guide branding config
+│   │   ├── covers/                      # Synced cover artwork cache
+│   │   ├── console_backup/              # Automatic silent first-boot console & launch.ini snapshot
+│   │   └── themes/                      # Custom JSON themes
+│   ├── Aurora/                          # Optional Aurora Dashboard (coexists cleanly)
+│   └── Salvia/                          # Salvia 360, system/ (BIOS), saves/, states/, cheats/, plugins/
+│       ├── salvia_handoff.json          # Direct-boot ROM launch handoff
+│       └── roms/                        # All 40 Salvia console folders (nes, snes, n64, psx, gba,
+│                                        #   fbneo + neocd/megadrive, mame2003/roms, pce, 3do, dos, etc.)
+├── BadUpdatePayload/                    # XeUnshackle-Max (+ XeUnshackleConfig.txt) / XeUnshackle / FreeMyXe
 ├── Content/
 │   └── 0000000000000000/
 │       └── <TITLE_ID>/
-│           ├── 000D0000/         # Xbox Live Arcade (XBLA)
-│           ├── 00000002/         # DLC / Add-ons
-│           └── 000B0000/         # Title Updates (TU)
-├── Downloads/                    # Default destination for "All Consoles" & unspecified files
-├── Emulators/                    # Standalone emulators
-├── Games Xbox/                   # Original Xbox extracted titles (default.xbe)
-├── Games Xbox360/                # Xbox 360 Games on Demand (GOD: <TITLE_ID>/00007000/)
+│           ├── 000D0000/                # Xbox Live Arcade (XBLA)
+│           ├── 00000002/                # DLC / Compatibility Packs
+│           └── 000B0000/                # Title Updates (TU)
+├── Downloads/                           # Default destination for unspecified downloads
+├── Emulators/                           # Standalone emulators
+├── Games Xbox/                          # Original Xbox extracted titles (default.xbe)
+├── Games Xbox360/                       # Xbox 360 Games on Demand (<TITLE_ID>/00007000/)
 └── Homebrew/
     ├── XeXMenu/
     ├── Simple360NANDFlasher/
-    └── HddCompatPartitionFixer/  # Staged when internal HDD needs 256MB HddX partition
+    └── HddCompatPartitionFixer/
 ```
 
 ---
 
-## Usage Guide
+## Using Audio Bluetooth Bridge & Video Streaming
 
-1. **Sign In or Continue as Guest:** Use your **Internet Archive email & password** to unlock login-restricted ROM archives, or pick **Guest** for public items and local drive tools.
-2. **Configure Paths (`Profile Icon → Paths & Target`):**
-   * Connect to a **Local / USB / HDD** path or an **Aurora FTP** console (`Hdd1`, `Usb0`, etc.).
-   * Click **Auto-Map All** on a plugged-in drive to create and bind `Apps/Aurora`, `Apps/Salvia/roms/*`, `Games Xbox360`, `Games Xbox`, `Content/0000000000000000`, `BadUpdatePayload`, `Emulators`, `Homebrew`, and `Downloads` in one step.
-   * Toggle **Auto-extract, convert 360 to GOD & delete invalid files**, **Auto-sort "All Consoles" downloads**, and your preferred cover source (**XboxUnity** or **Libretro**).
-3. **Discover & Download:** Search broadly or by console, check any files you want, and press the floating **Download** button on the right side of the screen. In the destination popup, choose **Auto-Sort (Smart Detect)**, **Save Directly to Downloads**, or any specific console. Large files stage safely on your host SSD before converting or extracting onto FAT32 drives.
-4. **Browse Library:** Open **Library** to view all installed Xbox 360, Original Xbox, Salvia, and Downloads items instantly. Missing boxart hydrates smoothly in the background; click **Reload Covers** to clear cached artwork and re-fetch, or click any card to inspect its files, STFS icon, Title Screen, and Gameplay Snap.
-5. **Original Xbox (`HddX`) Compatibility:** In **Drive Builder → Original Xbox (HddX) Setup**, click **Check Drive** to detect whether the 256 MB `HddX` partition and `/HddX/Compatibility` files exist on your console, deploy hacked compatibility `.zip` packs, or stage `HddCompatPartitionFixer` in `Homebrew/`.
+1. Pair your Bluetooth headphones, AirPods, or speakers to your Windows PC or Mac as usual.
+2. Open **360Central Desktop → Drive Builder → Companion & Audio/Video → Xbox 360 Audio (Bluetooth Bridge) & Video Receiver** and click **Listen on PC / Bluetooth Output** (or pair via **PC Companion Server** so the receiver auto-starts whenever you toggle streaming on the console).
+3. On your Xbox 360, press **Start → Audio (Bluetooth Bridge) & Video Stream...**:
+   - Toggle **Network Audio Stream (PC BT Bridge)** to **ON** (press **`[X]`** to send a stereo calibration chime).
+   - Optionally toggle **Network Video Stream** to **ON** and click **Show Video Feed** on your PC/Mac.
+   - Ensure **Resident Plugin (`plugin2`)** is **Registered** so audio streaming continues in-game and the Xbox Guide displays **`360Central Home`**.
 
 ---
 
 ## Developer Documentation
 
-See [`IMPLEMENTATION.md`](IMPLEMENTATION.md) for the full architecture guide, binary parsers, deep auto-sort rules, FAT32 staging pipeline, non-blocking cover prefetcher, REST API reference, and extension recipes.
+* [`IMPLEMENTATION.md`](IMPLEMENTATION.md) — Full architecture guide, binary parsers, GOD converter, v5 `.txbm`, PC Companion & Stream protocols, REST API reference, and extension recipes.
+* [`xbox360-dash/BUILD.md`](xbox360-dash/BUILD.md) — Xbox 360 XDK / VS2010 build guide.
+* [`xbox360-plugin/README.md`](xbox360-plugin/README.md) — Resident Guide & in-game audio plugin guide.
+* [`salvia-bridge/README.md`](salvia-bridge/README.md) — Salvia 360 Direct-Boot bridge patch guide.
+* [`shared/companion_api.md`](shared/companion_api.md) & [`shared/stream_protocol.md`](shared/stream_protocol.md) — Wire protocol specs.
 
 ---
 
 ## Troubleshooting
 
 * **Login rejected on Internet Archive:** Enter the **email address** tied to your archive.org account (not your screenname).
-* **Drive Builder can't auto-download a release:** GitHub API rate limits (60 req/hr unauthenticated) can throttle fetches—expand **Optional Local `.zip` Overrides** to supply any archive locally.
-* **Windows FAT32 format says access denied:** Close Windows Explorer windows pointing at the drive and either restart `python app.py` from an **Administrator** terminal, or (when using `360Central.exe`) right-click the **360Central** tray icon → **Restart as Administrator (FAT32 Format)**.
-* **Emulated game covers didn't appear after an offline session:** Click **Reload Covers** in the Library tab to clear the cache and re-run the background cover prefetcher.
-* **Original Xbox games won't boot on 360:** Connect to Aurora FTP and click **Check Drive** under **Original Xbox (HddX) Setup** to confirm `/HddX/Compatibility` is present.
+* **Drive Builder can't auto-download a release:** GitHub unauthenticated API rate limits (60 req/hr) can throttle fetches — expand **Optional Local `.zip` Overrides** to supply any archive locally.
+* **Windows FAT32 format says access denied:** Close Explorer windows pointing at the drive and restart as Administrator (or use the system tray's **Restart as Administrator** option).
+* **No Bluetooth audio on PC/Mac:** Ensure the Xbox 360 and PC/Mac are on the same LAN, Windows Firewall / macOS Firewall allows UDP `36002` (and TCP `36003` for video), and you clicked **Listen on PC / Bluetooth Output** in Drive Builder.
+* **Original Xbox games won't boot on 360:** Connect to FTP and click **Check Drive** under **Drive Builder → Advanced → Original Xbox (HddX) Setup** to confirm `/HddX/Compatibility` is installed.
 
 ---
 
@@ -153,7 +178,7 @@ See [`IMPLEMENTATION.md`](IMPLEMENTATION.md) for the full architecture guide, bi
 * [BadBuilder](https://github.com/Pdawg-bytes/BadBuilder)
 * [Salvia 360](https://github.com/danibiker/Salvia)
 * [Aurora Dashboard](https://consolemods.org/wiki/Xbox_360:Aurora)
-* [Xbox360BadUpdate](https://github.com/grimdoomer/Xbox360BadUpdate), [ABadAvatar](https://github.com/Bibarub/ABadAvatar), [XeUnshackle](https://github.com/Byrom90/XeUnshackle), [FreeMyXe](https://github.com/InvoxiPlayGames/FreeMyXe)
+* [Xbox360BadUpdate](https://github.com/grimdoomer/Xbox360BadUpdate), [ABadAvatar](https://github.com/Bibarub/ABadAvatar), [XeUnshackle-Max](https://github.com/klofi/XeUnshackle-Max), [XeUnshackle](https://github.com/Byrom90/XeUnshackle), [FreeMyXe](https://github.com/InvoxiPlayGames/FreeMyXe)
 * [iso2god-rs](https://github.com/iliazeus/iso2god-rs), [XboxUnity](https://xboxunity.net), [Libretro Thumbnails](https://thumbnails.libretro.com)
 
 ## License

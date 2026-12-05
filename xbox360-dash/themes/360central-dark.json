@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "360central-dark",
+  "name": "360Central Dark (Default)",
+  "author": "360Central",
+  "default_layout": "grid",
+  "grid_cols": 5,
+  "colors": {
+    "bg_primary": "#FF0D1117",
+    "bg_secondary": "#FF161B22",
+    "bg_elevated": "#FF21262D",
+    "border": "#FF30363D",
+    "accent": "#FF58A6FF",
+    "accent_soft": "#FF1F3B5C",
+    "xbox_green": "#FF3FB950",
+    "warning": "#FFD29922",
+    "danger": "#FFF85149",
+    "text_primary": "#FFE6EDF3",
+    "text_muted": "#FF8B949E",
+    "scrim": "#CC06090F"
+  }
+}

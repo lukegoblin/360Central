@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|Xbox 360">
+      <Configuration>Release</Configuration>
+      <Platform>Xbox 360</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|Xbox 360">
+      <Configuration>Debug</Configuration>
+      <Platform>Xbox 360</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{7A360C02-360C-4A9E-9B10-360C00000002}</ProjectGuid>
+    <Keyword>Xbox360Proj</Keyword>
+    <RootNamespace>Central360Plugin</RootNamespace>
+    <ProjectName>360CentralPlugin</ProjectName>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Xbox 360'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <CharacterSet>MultiByte</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Xbox 360'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <CharacterSet>MultiByte</CharacterSet>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+
+  <PropertyGroup Condition="'$(Platform)'=='Xbox 360'">
+    <TargetName>360CentralPlugin</TargetName>
+    <OutDir>$(ProjectDir)Xbox 360\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)Xbox 360\$(Configuration)\obj\</IntDir>
+    <ImageXexOutput>$(OutDir)360CentralPlugin.xex</ImageXexOutput>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Xbox 360'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <Optimization>MaxSpeed</Optimization>
+      <PreprocessorDefinitions>NDEBUG;_XBOX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\xbox360-dash\src;$(XEDK)\include\xbox;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(XEDK)\lib\xbox;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>xapilib.lib;xboxkrnl.lib;xam.lib;xnet.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+    <ImageXex>
+      <ConfigurationFile>$(ProjectDir)plugin_xex.xml</ConfigurationFile>
+      <OutputFileName>$(OutDir)360CentralPlugin.xex</OutputFileName>
+    </ImageXex>
+  </ItemDefinitionGroup>
+
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Xbox 360'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <Optimization>Disabled</Optimization>
+      <PreprocessorDefinitions>_DEBUG;_XBOX;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir)..\xbox360-dash\src;$(XEDK)\include\xbox;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(XEDK)\lib\xbox;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>xapilibd.lib;xboxkrnl.lib;xam.lib;xnetd.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+    <ImageXex>
+      <ConfigurationFile>$(ProjectDir)plugin_xex.xml</ConfigurationFile>
+      <OutputFileName>$(OutDir)360CentralPlugin.xex</OutputFileName>
+    </ImageXex>
+  </ItemDefinitionGroup>
+
+  <ItemGroup>
+    <ClCompile Include="src\plugin_main.cpp" />
+    <ClCompile Include="..\xbox360-dash\src\core\config.cpp" />
+    <ClCompile Include="..\xbox360-dash\src\services\stream_bridge.cpp" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="plugin_xex.xml" />
+  </ItemGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

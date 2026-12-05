@@ -1,0 +1,478 @@
+#include "stream_bridge.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <vector>
+
+#ifdef _XBOX
+#include <xtl.h>
+#include <winsockx.h>
+typedef SOCKET c360_st_sock_t;
+#define C360_ST_INVALID (-1)
+#define C360_ST_CLOSE(s) closesocket(static_cast<SOCKET>(s))
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET c360_st_sock_t;
+#define C360_ST_INVALID (-1)
+#define C360_ST_CLOSE(s) closesocket(static_cast<SOCKET>(s))
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#define C360_ST_INVALID (-1)
+#define C360_ST_CLOSE(s) close(s)
+#endif
+
+namespace c360 {
+
+namespace {
+
+static void WriteU16LE(u8* p, u16 v) {
+    p[0] = static_cast<u8>(v & 0xFF);
+    p[1] = static_cast<u8>((v >> 8) & 0xFF);
+}
+
+static void WriteU32LE(u8* p, u32 v) {
+    p[0] = static_cast<u8>(v & 0xFF);
+    p[1] = static_cast<u8>((v >> 8) & 0xFF);
+    p[2] = static_cast<u8>((v >> 16) & 0xFF);
+    p[3] = static_cast<u8>((v >> 24) & 0xFF);
+}
+
+static u16 ReadU16Auto(const u8* p, bool big_endian) {
+    if (big_endian) {
+        return static_cast<u16>((static_cast<u16>(p[0]) << 8) | static_cast<u16>(p[1]));
+    }
+    return static_cast<u16>(static_cast<u16>(p[0]) | (static_cast<u16>(p[1]) << 8));
+}
+
+static void WriteU16Auto(u8* p, u16 v, bool big_endian) {
+    if (big_endian) {
+        p[0] = static_cast<u8>((v >> 8) & 0xFF);
+        p[1] = static_cast<u8>(v & 0xFF);
+    } else {
+        p[0] = static_cast<u8>(v & 0xFF);
+        p[1] = static_cast<u8>((v >> 8) & 0xFF);
+    }
+}
+
+static int PatchSingleUtf16Pattern(
+    u8* buffer,
+    size_t byte_len,
+    const char* needle,
+    const char* replacement,
+    bool big_endian
+) {
+    size_t nlen = std::strlen(needle);
+    size_t rlen = std::strlen(replacement);
+    if (nlen == 0 || rlen > nlen || byte_len < (nlen + 1) * 2) return 0;
+
+    int patched = 0;
+    size_t limit = byte_len - (nlen * 2);
+    for (size_t off = 0; off <= limit; off += 2) {
+        bool match = true;
+        for (size_t k = 0; k < nlen; ++k) {
+            if (ReadU16Auto(buffer + off + k * 2, big_endian) != static_cast<u16>(static_cast<unsigned char>(needle[k]))) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) continue;
+        // Write replacement and pad any remaining chars up to original length with NUL
+        for (size_t k = 0; k < nlen; ++k) {
+            u16 ch = (k < rlen) ? static_cast<u16>(static_cast<unsigned char>(replacement[k])) : 0;
+            WriteU16Auto(buffer + off + k * 2, ch, big_endian);
+        }
+        ++patched;
+        off += (nlen - 1) * 2;
+    }
+    return patched;
+}
+
+} // namespace
+
+bool LoadStreamConfig(const std::string& dash_dir, StreamBridgeConfig& out_cfg) {
+    out_cfg = StreamBridgeConfig();
+    std::string path = JoinPath(dash_dir, kStreamConfigFilename);
+    std::ifstream ifs(path.c_str(), std::ios::in | std::ios::binary);
+    if (!ifs.is_open()) return false;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    std::string text = ss.str();
+
+    ExtractJsonBoolField(text, "audio_enabled", out_cfg.audio_enabled);
+    ExtractJsonBoolField(text, "video_enabled", out_cfg.video_enabled);
+    ExtractJsonBoolField(text, "guide_home_branding", out_cfg.guide_home_branding);
+    ExtractJsonStringField(text, "target_ip", out_cfg.target_ip);
+    ExtractJsonIntField(text, "audio_port", out_cfg.audio_port);
+    ExtractJsonIntField(text, "video_port", out_cfg.video_port);
+    ExtractJsonIntField(text, "video_fps", out_cfg.video_fps);
+    ExtractJsonIntField(text, "video_width", out_cfg.video_width);
+    ExtractJsonIntField(text, "video_height", out_cfg.video_height);
+
+    if (out_cfg.audio_port <= 0) out_cfg.audio_port = kStreamDefaultAudioUdpPort;
+    if (out_cfg.video_port <= 0) out_cfg.video_port = kStreamDefaultVideoTcpPort;
+    if (out_cfg.video_fps < 5 || out_cfg.video_fps > 30) out_cfg.video_fps = 15;
+    if (out_cfg.video_width < 160 || out_cfg.video_width > 1280) out_cfg.video_width = 640;
+    if (out_cfg.video_height < 90 || out_cfg.video_height > 720) out_cfg.video_height = 360;
+    return true;
+}
+
+bool SaveStreamConfig(const std::string& dash_dir, const StreamBridgeConfig& cfg) {
+    EnsureDir(dash_dir);
+    std::string path = JoinPath(dash_dir, kStreamConfigFilename);
+    std::ostringstream out;
+    out << "{\n";
+    out << "  \"schema_version\": 1,\n";
+    out << "  \"audio_enabled\": " << (cfg.audio_enabled ? "true" : "false") << ",\n";
+    out << "  \"video_enabled\": " << (cfg.video_enabled ? "true" : "false") << ",\n";
+    out << "  \"guide_home_branding\": " << (cfg.guide_home_branding ? "true" : "false") << ",\n";
+    out << "  \"target_ip\": \"" << EscapeJsonString(cfg.target_ip) << "\",\n";
+    out << "  \"audio_port\": " << (cfg.audio_port > 0 ? cfg.audio_port : kStreamDefaultAudioUdpPort) << ",\n";
+    out << "  \"video_port\": " << (cfg.video_port > 0 ? cfg.video_port : kStreamDefaultVideoTcpPort) << ",\n";
+    out << "  \"video_fps\": " << cfg.video_fps << ",\n";
+    out << "  \"video_width\": " << cfg.video_width << ",\n";
+    out << "  \"video_height\": " << cfg.video_height << "\n";
+    out << "}\n";
+    return AtomicWriteTextFile(path, out.str());
+}
+
+std::string FindResidentPluginPath(const std::string& dash_dir) {
+    std::string cand = JoinPath(dash_dir, "360CentralPlugin.xex");
+    if (FileExists(cand)) return cand;
+    return "";
+}
+
+int PatchUtf16GuideHomeBuffer(u8* buffer, size_t byte_len, bool big_endian_utf16) {
+    if (!buffer || byte_len < 18) return 0;
+    int total = 0;
+    // Patch longer Guide HUD strings first so shorter substrings don't partially match them
+    total += PatchSingleUtf16Pattern(buffer, byte_len, "Return to Xbox Home", "360Central Home", big_endian_utf16);
+    total += PatchSingleUtf16Pattern(buffer, byte_len, "Exit to Xbox Home",   "360Central Home", big_endian_utf16);
+    total += PatchSingleUtf16Pattern(buffer, byte_len, "Xbox 360 Dashboard",  "360Central Home", big_endian_utf16);
+    // Exact 9-char slot "Xbox Home" -> fits "360Centrl" or if 6 extra NUL bytes follow, full "360Central Home"
+    size_t nlen = 9; // "Xbox Home"
+    size_t full_rlen = 15; // "360Central Home"
+    if (byte_len >= nlen * 2) {
+        size_t limit = byte_len - nlen * 2;
+        for (size_t off = 0; off <= limit; off += 2) {
+            const char* needle = "Xbox Home";
+            bool match = true;
+            for (size_t k = 0; k < nlen; ++k) {
+                if (ReadU16Auto(buffer + off + k * 2, big_endian_utf16) != static_cast<u16>(static_cast<unsigned char>(needle[k]))) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) continue;
+            // Check if trailing buffer padding allows full 15-char "360Central Home" + NUL
+            bool room_for_full = false;
+            if (off + (full_rlen + 1) * 2 <= byte_len) {
+                room_for_full = true;
+                for (size_t k = nlen; k <= full_rlen; ++k) {
+                    if (ReadU16Auto(buffer + off + k * 2, big_endian_utf16) != 0) {
+                        room_for_full = false;
+                        break;
+                    }
+                }
+            }
+            const char* repl = room_for_full ? "360Central Home" : "360 Home";
+            size_t rlen = std::strlen(repl);
+            size_t clear_to = room_for_full ? full_rlen : nlen;
+            for (size_t k = 0; k < clear_to; ++k) {
+                u16 ch = (k < rlen) ? static_cast<u16>(static_cast<unsigned char>(repl[k])) : 0;
+                WriteU16Auto(buffer + off + k * 2, ch, big_endian_utf16);
+            }
+            ++total;
+            off += (clear_to - 1) * 2;
+        }
+    }
+    return total;
+}
+
+StreamBridgeClient::StreamBridgeClient()
+    : audio_sock_(C360_ST_INVALID),
+      video_sock_(C360_ST_INVALID),
+      audio_seq_(0),
+      video_frames_sent_(0) {}
+
+StreamBridgeClient::~StreamBridgeClient() {
+    CloseSockets();
+}
+
+void StreamBridgeClient::Configure(const StreamBridgeConfig& cfg) {
+    bool target_changed = (cfg.target_ip != cfg_.target_ip ||
+                           cfg.audio_port != cfg_.audio_port ||
+                           cfg.video_port != cfg_.video_port);
+    cfg_ = cfg;
+    if (target_changed) {
+        CloseSockets();
+    }
+}
+
+void StreamBridgeClient::CloseSockets() {
+    if (audio_sock_ != C360_ST_INVALID) {
+        C360_ST_CLOSE(audio_sock_);
+        audio_sock_ = C360_ST_INVALID;
+    }
+    if (video_sock_ != C360_ST_INVALID) {
+        C360_ST_CLOSE(video_sock_);
+        video_sock_ = C360_ST_INVALID;
+    }
+}
+
+bool StreamBridgeClient::EnsureAudioSocket() {
+    if (cfg_.target_ip.empty()) return false;
+    if (audio_sock_ != C360_ST_INVALID) return true;
+    int s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    if (s == C360_ST_INVALID) return false;
+    audio_sock_ = s;
+    return true;
+}
+
+bool StreamBridgeClient::EnsureVideoSocket() {
+    if (cfg_.target_ip.empty()) return false;
+    if (video_sock_ != C360_ST_INVALID) return true;
+    int s = static_cast<int>(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    if (s == C360_ST_INVALID) return false;
+
+#if defined(_XBOX) || defined(_WIN32)
+    DWORD tv = 2000;
+    setsockopt(static_cast<SOCKET>(s), SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+
+    struct sockaddr_in dst;
+    std::memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(static_cast<unsigned short>(cfg_.video_port > 0 ? cfg_.video_port : kStreamDefaultVideoTcpPort));
+    unsigned long ip = inet_addr(cfg_.target_ip.c_str());
+    if (ip == INADDR_NONE) {
+        C360_ST_CLOSE(s);
+        return false;
+    }
+    dst.sin_addr.s_addr = ip;
+
+    if (connect(s, reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst)) != 0) {
+        C360_ST_CLOSE(s);
+        return false;
+    }
+    video_sock_ = s;
+    return true;
+}
+
+bool StreamBridgeClient::SendAudioPcmFrame(
+    const short* pcm_s16le,
+    u16 sample_frames,
+    u32 sample_rate,
+    u8 channels,
+    bool is_test_tone
+) {
+    if (!pcm_s16le || sample_frames == 0 || (channels != 1 && channels != 2)) return false;
+    if (!EnsureAudioSocket()) return false;
+
+    size_t pcm_bytes = static_cast<size_t>(sample_frames) * static_cast<size_t>(channels) * 2;
+    if (pcm_bytes > 4096) pcm_bytes = 4096;
+
+    std::vector<u8> pkt(16 + pcm_bytes);
+    std::memcpy(&pkt[0], "C360A1", 6);
+    WriteU16LE(&pkt[6], is_test_tone ? 1 : 0);
+    WriteU32LE(&pkt[8], ++audio_seq_);
+    WriteU16LE(&pkt[12], static_cast<u16>(sample_rate / 10));
+    pkt[14] = channels;
+    pkt[15] = 16;
+
+    // Pack samples explicitly as little-endian s16le (critical on big-endian PowerPC Xbox 360!)
+    const size_t total_samples = pcm_bytes / 2;
+    for (size_t i = 0; i < total_samples; ++i) {
+        u16 u = static_cast<u16>(pcm_s16le[i]);
+        pkt[16 + i * 2]     = static_cast<u8>(u & 0xFF);
+        pkt[16 + i * 2 + 1] = static_cast<u8>((u >> 8) & 0xFF);
+    }
+
+    struct sockaddr_in dst;
+    std::memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(static_cast<unsigned short>(cfg_.audio_port > 0 ? cfg_.audio_port : kStreamDefaultAudioUdpPort));
+    dst.sin_addr.s_addr = inet_addr(cfg_.target_ip.c_str());
+
+    int sent = sendto(
+        audio_sock_,
+        reinterpret_cast<const char*>(&pkt[0]),
+        static_cast<int>(pkt.size()),
+        0,
+        reinterpret_cast<struct sockaddr*>(&dst),
+        sizeof(dst)
+    );
+    return sent == static_cast<int>(pkt.size());
+}
+
+bool StreamBridgeClient::SendTestToneBurst(int duration_ms) {
+    if (cfg_.target_ip.empty()) return false;
+    if (duration_ms < 50) duration_ms = 50;
+    if (duration_ms > 1500) duration_ms = 1500;
+
+    const u32 sr = 48000;
+    const u16 chunk_frames = 256;
+    const int total_frames = (static_cast<int>(sr) * duration_ms) / 1000;
+    std::vector<short> buf(chunk_frames * 2);
+
+    const double pi2 = 6.283185307179586;
+    int sent_ok = 0;
+    for (int base = 0; base < total_frames; base += chunk_frames) {
+        for (u16 i = 0; i < chunk_frames; ++i) {
+            int idx = base + static_cast<int>(i);
+            double t = static_cast<double>(idx) / static_cast<double>(sr);
+            double env = 1.0;
+            if (idx < 600) env = static_cast<double>(idx) / 600.0;
+            if (idx > total_frames - 1200) env = static_cast<double>(total_frames - idx) / 1200.0;
+            if (env < 0.0) env = 0.0;
+            double left  = std::sin(pi2 * 440.0 * t) * 9000.0 * env;
+            double right = std::sin(pi2 * 659.25 * t) * 9000.0 * env;
+            buf[i * 2]     = static_cast<short>(left);
+            buf[i * 2 + 1] = static_cast<short>(right);
+        }
+        if (SendAudioPcmFrame(&buf[0], chunk_frames, sr, 2, true)) {
+            ++sent_ok;
+        }
+        // Pace at ~4ms per 5.33ms chunk so the chime plays smoothly over Bluetooth without bursting
+#if defined(_XBOX) || defined(_WIN32)
+        Sleep(4);
+#else
+        usleep(4000);
+#endif
+    }
+    return sent_ok > 0;
+}
+
+bool StreamBridgeClient::SendVideoFrame(
+    u8 codec,
+    u16 width,
+    u16 height,
+    const u8* payload,
+    u32 payload_bytes
+) {
+    if (!payload || payload_bytes == 0 || payload_bytes > 2 * 1024 * 1024) return false;
+    if (!EnsureVideoSocket()) return false;
+
+    u8 hdr[16];
+    std::memcpy(hdr, "C360V1", 6);
+    hdr[6] = codec;
+    hdr[7] = 0;
+    WriteU16LE(&hdr[8], width);
+    WriteU16LE(&hdr[10], height);
+    WriteU32LE(&hdr[12], payload_bytes);
+
+    int h_sent = send(video_sock_, reinterpret_cast<const char*>(hdr), 16, 0);
+    if (h_sent != 16) {
+        C360_ST_CLOSE(video_sock_);
+        video_sock_ = C360_ST_INVALID;
+        return false;
+    }
+
+    u32 offset = 0;
+    while (offset < payload_bytes) {
+        u32 remain = payload_bytes - offset;
+        int chunk = (remain > 32768) ? 32768 : static_cast<int>(remain);
+        int n = send(video_sock_, reinterpret_cast<const char*>(payload + offset), chunk, 0);
+        if (n <= 0) {
+            C360_ST_CLOSE(video_sock_);
+            video_sock_ = C360_ST_INVALID;
+            return false;
+        }
+        offset += static_cast<u32>(n);
+    }
+
+    ++video_frames_sent_;
+    return true;
+}
+
+bool StreamBridgeClient::SendSyntheticRgb565Frame(u16 width, u16 height) {
+    if (width == 0 || height == 0) return false;
+    std::vector<u8> pixels(static_cast<size_t>(width) * static_cast<size_t>(height) * 2);
+    for (u16 y = 0; y < height; ++y) {
+        for (u16 x = 0; x < width; ++x) {
+            u16 r = static_cast<u16>((x * 31) / width);
+            u16 g = static_cast<u16>((y * 63) / height);
+            u16 b = static_cast<u16>(((video_frames_sent_ * 7 + x) % 32));
+            u16 px = static_cast<u16>((r << 11) | (g << 5) | b);
+            size_t idx = (static_cast<size_t>(y) * width + x) * 2;
+            pixels[idx]     = static_cast<u8>(px & 0xFF);
+            pixels[idx + 1] = static_cast<u8>((px >> 8) & 0xFF);
+        }
+    }
+    return SendVideoFrame(kStreamVideoCodecRgb565, width, height, &pixels[0], static_cast<u32>(pixels.size()));
+}
+
+#ifdef _XBOX
+bool StreamBridgeClient::CaptureAndSendD3D9FrontBuffer(IDirect3DDevice9* device) {
+    if (!device || !cfg_.video_enabled || cfg_.target_ip.empty()) return false;
+
+    IDirect3DSurface9* backbuf = NULL;
+    if (FAILED(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backbuf)) || !backbuf) {
+        return false;
+    }
+
+    D3DSURFACE_DESC desc;
+    ZeroMemory(&desc, sizeof(desc));
+    backbuf->GetDesc(&desc);
+    backbuf->Release();
+    if (desc.Width == 0 || desc.Height == 0) return false;
+
+    // On Xbox 360 Xenos GPU, EDRAM render targets cannot be locked directly;
+    // Resolve EDRAM -> linear D3DFMT_LIN_A8R8G8B8 texture before LockRect.
+    IDirect3DTexture9* linear_tex = NULL;
+    if (FAILED(device->CreateTexture(
+            desc.Width, desc.Height, 1, 0,
+            D3DFMT_LIN_A8R8G8B8, D3DPOOL_DEFAULT, &linear_tex, NULL)) || !linear_tex) {
+        return false;
+    }
+
+    bool sent = false;
+    if (SUCCEEDED(device->Resolve(
+            D3DRESOLVE_RENDERTARGET0, NULL, linear_tex, NULL,
+            0, 0, NULL, 0.0f, 0, NULL))) {
+        D3DLOCKED_RECT lr;
+        ZeroMemory(&lr, sizeof(lr));
+        if (SUCCEEDED(linear_tex->LockRect(0, &lr, NULL, D3DLOCK_READONLY)) && lr.pBits) {
+            u16 out_w = static_cast<u16>(cfg_.video_width > 0 ? cfg_.video_width : 480);
+            u16 out_h = static_cast<u16>(cfg_.video_height > 0 ? cfg_.video_height : 270);
+            std::vector<u8> rgb565(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 2);
+
+            const u8* src_base = reinterpret_cast<const u8*>(lr.pBits);
+            for (u16 y = 0; y < out_h; ++y) {
+                UINT sy = (static_cast<UINT>(y) * desc.Height) / out_h;
+                const u32* row = reinterpret_cast<const u32*>(src_base + sy * lr.Pitch);
+                for (u16 x = 0; x < out_w; ++x) {
+                    UINT sx = (static_cast<UINT>(x) * desc.Width) / out_w;
+                    u32 argb = row[sx];
+                    u16 r5 = static_cast<u16>(((argb >> 16) & 0xFF) >> 3);
+                    u16 g6 = static_cast<u16>(((argb >> 8)  & 0xFF) >> 2);
+                    u16 b5 = static_cast<u16>((argb & 0xFF) >> 3);
+                    u16 px = static_cast<u16>((r5 << 11) | (g6 << 5) | b5);
+                    size_t dst = (static_cast<size_t>(y) * out_w + x) * 2;
+                    rgb565[dst]     = static_cast<u8>(px & 0xFF);
+                    rgb565[dst + 1] = static_cast<u8>((px >> 8) & 0xFF);
+                }
+            }
+            linear_tex->UnlockRect(0);
+            sent = SendVideoFrame(kStreamVideoCodecRgb565, out_w, out_h, &rgb565[0], static_cast<u32>(rgb565.size()));
+        }
+    }
+    linear_tex->Release();
+    return sent;
+}
+#endif
+
+} // namespace c360

@@ -58,6 +58,8 @@ static void drawIconAtSize(CGFloat size) {
     [innerRim stroke];
 }
 
+static NSImage *gMasterIcon = nil;
+
 static NSData *renderPNG(NSInteger px) {
     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
         initWithBitmapDataPlanes:NULL
@@ -75,9 +77,33 @@ static NSData *renderPNG(NSInteger px) {
     NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
     [NSGraphicsContext saveGraphicsState];
     [NSGraphicsContext setCurrentContext:ctx];
+    ctx.imageInterpolation = NSImageInterpolationHigh;
     [[NSColor clearColor] setFill];
     NSRectFill(NSMakeRect(0, 0, px, px));
-    drawIconAtSize((CGFloat)px);
+    if (gMasterIcon) {
+        CGFloat size = (CGFloat)px;
+        // Official macOS HIG app icon grid: 824x824 squircle on 1024x1024 canvas (matches Spotify / native apps)
+        CGFloat pad = size * 0.09765625;
+        NSRect cardRect = NSInsetRect(NSMakeRect(0, 0, size, size), pad, pad);
+        CGFloat corner = size * 0.181;
+        NSBezierPath *card = [NSBezierPath bezierPathWithRoundedRect:cardRect xRadius:corner yRadius:corner];
+        [NSGraphicsContext saveGraphicsState];
+        [card addClip];
+        [[NSColor blackColor] setFill];
+        NSRectFill(cardRect);
+        CGFloat innerPad = cardRect.size.width * 0.08;
+        NSRect artRect = NSInsetRect(cardRect, innerPad, innerPad);
+        [gMasterIcon drawInRect:artRect
+                       fromRect:NSZeroRect
+                      operation:NSCompositingOperationSourceOver
+                       fraction:1.0];
+        [NSGraphicsContext restoreGraphicsState];
+        [[NSColor colorWithSRGBRed:0.20 green:0.24 blue:0.28 alpha:0.55] setStroke];
+        [card setLineWidth:MAX(1.0, size * 0.010)];
+        [card stroke];
+    } else {
+        drawIconAtSize((CGFloat)px);
+    }
     [ctx flushGraphics];
     [NSGraphicsContext restoreGraphicsState];
 
@@ -96,6 +122,10 @@ int main(int argc, const char *argv[]) {
             return 1;
         }
         NSString *outPath = [NSString stringWithUTF8String:argv[1]];
+        if (argc >= 3) {
+            NSString *srcPng = [NSString stringWithUTF8String:argv[2]];
+            gMasterIcon = [[NSImage alloc] initWithContentsOfFile:srcPng];
+        }
         NSArray *chunks = @[
             @{@"tag": @"icp4", @"px": @16},
             @{@"tag": @"icp5", @"px": @32},
