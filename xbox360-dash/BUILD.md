@@ -27,7 +27,7 @@ sudo apt install -y build-essential bison flex texinfo libgmp-dev libmpfr-dev li
     curl xz-utils patch python3 cmake ninja-build git
 
 git clone https://github.com/xenosworks/xsdk.git ~/xsdk
-cd ~/xsdk && PREFIX=$HOME/xsdk-gcc WORK=/tmp/xsdk-work JOBS=$(nproc) tools/toolchain/build.sh
+cd ~/xsdk && PREFIX=$HOME/xsdk-gcc WORK=/tmp/xsdk-work JOBS=$(nproc) bash tools/toolchain/build.sh
 rm -rf /tmp/xsdk-work
 
 git clone --depth 1 --branch xenon https://github.com/xenosworks/glslang-xenon.git ~/glslang-xenon

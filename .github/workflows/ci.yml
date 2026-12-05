@@ -98,7 +98,7 @@ jobs:
           git clone https://github.com/xenosworks/xsdk.git "$HOME/xsdk"
           git -C "$HOME/xsdk" checkout "$XSDK_REF"
           cd "$HOME/xsdk"
-          PREFIX="$HOME/xsdk-gcc" WORK=/tmp/xsdk-work JOBS="$(nproc)" tools/toolchain/build.sh
+          PREFIX="$HOME/xsdk-gcc" WORK=/tmp/xsdk-work JOBS="$(nproc)" bash tools/toolchain/build.sh
           rm -rf /tmp/xsdk-work
 
           git clone --depth 1 --branch xenon https://github.com/xenosworks/glslang-xenon.git /tmp/glslang-xenon
@@ -113,7 +113,7 @@ jobs:
           rm -rf /tmp/glslang-xenon
 
           cd "$HOME/xsdk"
-          PATH="$HOME/xsdk-gcc/bin:$PATH" make -j"$(nproc)" TOOLCHAIN="$HOME/xsdk-gcc/bin/powerpc-xsdk-elf-"
+          PATH="$HOME/xsdk-gcc/bin:$PATH" make -j"$(nproc)" build/libxsdk.a build/libxsdk_plugin.a build/host/libxsc.so TOOLCHAIN="$HOME/xsdk-gcc/bin/powerpc-xsdk-elf-"
 
       - name: Compile & Package 360Central.xex (xsdk)
         run: |
