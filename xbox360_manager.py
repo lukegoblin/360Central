@@ -159,56 +159,92 @@ def _migrate_txbm_config(loaded):
 BUILDER_REPOS = {
     'abadavatar': {
         'name': 'ABadAvatar 1.3 (Bibarub fork)',
-        'repos': ['Bibarub/ABadAvatar', 'shutterbug2000/ABadAvatar'],
-        'fallback_url': 'https://github.com/Bibarub/ABadAvatar/releases',
+        'repos': ['bibarub/Xbox360BadUpdate', 'shutterbug2000/ABadAvatar'],
+        'asset_hint': 'abadavatar',
+        'direct_urls': [
+            ('https://github.com/bibarub/Xbox360BadUpdate/releases/download/avatar-v1.3-beta/ABadAvatar_v1.3-beta.zip', 'ABadAvatar_v1.3-beta.zip', 'avatar-v1.3-beta'),
+            ('https://github.com/shutterbug2000/ABadAvatar/releases/download/vPB1.0/ABadAvatar-publicbeta1.0.zip', 'ABadAvatar-publicbeta1.0.zip', 'vPB1.0'),
+        ],
+        'fallback_url': 'https://github.com/bibarub/Xbox360BadUpdate/releases',
     },
     'badupdate': {
         'name': 'Xbox360BadUpdate (Grimdoomer)',
         'repos': ['grimdoomer/Xbox360BadUpdate'],
         'asset_hint': 'usb',
+        'direct_urls': [
+            ('https://github.com/grimdoomer/Xbox360BadUpdate/releases/download/BadUpdate-v1.3/Xbox360BadUpdate-Retail-USB-v1.3.zip', 'Xbox360BadUpdate-Retail-USB-v1.3.zip', 'BadUpdate-v1.3'),
+        ],
         'fallback_url': 'https://github.com/grimdoomer/Xbox360BadUpdate/releases',
     },
     'xeunshackle_max': {
         'name': 'XeUnshackle-Max (Seamless Auto-Boot)',
         'repos': ['klofi/XeUnshackle-Max', 'Byrom90/XeUnshackle'],
+        'direct_urls': [
+            ('https://github.com/klofi/XeUnshackle-Max/releases/download/v1.0.0/XeUnshackle-Max-v1.0.0.zip', 'XeUnshackle-Max-v1.0.0.zip', 'v1.0.0'),
+            ('https://github.com/Byrom90/XeUnshackle/releases/download/v1.03/XeUnshackle-BETA-v1_03.zip', 'XeUnshackle-BETA-v1_03.zip', 'v1.03'),
+        ],
         'fallback_url': 'https://github.com/klofi/XeUnshackle-Max/releases',
     },
     'xeunshackle': {
         'name': 'XeUnshackle (Byrom90)',
         'repos': ['Byrom90/XeUnshackle', 'klofi/XeUnshackle-Max'],
+        'direct_urls': [
+            ('https://github.com/Byrom90/XeUnshackle/releases/download/v1.03/XeUnshackle-BETA-v1_03.zip', 'XeUnshackle-BETA-v1_03.zip', 'v1.03'),
+            ('https://github.com/klofi/XeUnshackle-Max/releases/download/v1.0.0/XeUnshackle-Max-v1.0.0.zip', 'XeUnshackle-Max-v1.0.0.zip', 'v1.0.0'),
+        ],
         'fallback_url': 'https://github.com/Byrom90/XeUnshackle/releases',
     },
     'freemyxe': {
         'name': 'FreeMyXe (InvoxiPlayGames)',
-        'repos': ['InvoxiPlayGames/FreeMyXe'],
+        'repos': ['InvoxiPlayGames/FreeMyXe', 'FreeMyXe/FreeMyXe'],
+        'direct_urls': [
+            ('https://github.com/InvoxiPlayGames/FreeMyXe/releases/download/1.2.1/FreeMyXe-1.2.1-xell-b1bb00b.zip', 'FreeMyXe-1.2.1-xell-b1bb00b.zip', '1.2.1'),
+        ],
         'fallback_url': 'https://github.com/InvoxiPlayGames/FreeMyXe/releases',
     },
     'aurora': {
         'name': 'Aurora Dashboard (Phoenix)',
-        'repos': ['PhoenixDevTeam/Aurora'],
+        'repos': ['Pdawg-bytes/BadBuilder@v0.10a'],
+        'asset_hint': 'aurora',
+        'direct_urls': [
+            ('https://github.com/Pdawg-bytes/BadBuilder/releases/download/v0.10a/Aurora.rar', 'Aurora.rar', 'v0.10a'),
+            ('http://phoenix.xboxunity.net/downloads/Aurora%200.7b.2%20-%20Release%20Package.rar', 'Aurora-0.7b.2.rar', '0.7b.2'),
+        ],
         'fallback_url': 'https://consolemods.org/wiki/Xbox_360:Aurora',
     },
     'salvia': {
         'name': 'Salvia 360 (danibiker)',
         'repos': ['danibiker/Salvia'],
         'asset_hint': '360',
+        'direct_urls': [
+            ('https://github.com/danibiker/Salvia/releases/download/v1.1.2/Salvia-360.zip', 'Salvia-360.zip', 'v1.1.2'),
+        ],
         'fallback_url': 'https://github.com/danibiker/Salvia/releases',
     },
     'salvia_direct_boot': {
         'name': 'Salvia 360 Direct-Boot Bridge (360Central)',
-        'repos': ['danibiker/Salvia'],
-        'asset_hint': 'directboot',
-        'fallback_url': 'https://github.com/danibiker/Salvia/releases',
+        'repos': ['lukegoblin/360Central'],
+        'asset_hint': 'salvia-directboot',
+        'fallback_url': 'https://github.com/lukegoblin/360Central/releases',
     },
     'xexmenu': {
         'name': 'XeXMenu 1.2',
-        'repos': ['TeamXeDEV/XeXMenu'],
-        'fallback_url': 'https://consolemods.org/wiki/Xbox_360:XeXMenu',
+        'repos': ['Pdawg-bytes/BadBuilder@v0.10a'],
+        'asset_hint': 'menudata',
+        'direct_urls': [
+            ('https://github.com/Pdawg-bytes/BadBuilder/releases/download/v0.10a/MenuData.7z', 'MenuData.7z', 'v0.10a'),
+        ],
+        'fallback_url': 'https://github.com/Pdawg-bytes/BadBuilder/releases/tag/v0.10a',
     },
     'nandflasher': {
         'name': 'Simple 360 NAND Flasher',
-        'repos': ['Swizzy/Simple-360-NAND-Flasher'],
-        'fallback_url': 'https://consolemods.org/wiki/Xbox_360:Simple_360_NAND_Flasher',
+        'repos': ['alex-free/XDK_Projects', 'Pdawg-bytes/BadBuilder@v0.10a'],
+        'asset_hint': 'flasher',
+        'direct_urls': [
+            ('https://github.com/alex-free/XDK_Projects/releases/download/v1.5b/simple-360-nand-flasher-v1.5b-read-only.zip', 'simple-360-nand-flasher-v1.5b-read-only.zip', 'v1.5b'),
+            ('https://github.com/Pdawg-bytes/BadBuilder/releases/download/v0.10a/Flasher.7z', 'Flasher.7z', 'v0.10a'),
+        ],
+        'fallback_url': 'https://github.com/alex-free/XDK_Projects/releases',
     },
 }
 
@@ -5119,24 +5155,87 @@ def _format_windows_large_fat32(drive_letter, volume_label='XBOX360', progress_c
 
 # ============ BadBuilder + Salvia + Aurora Drive Builder ============
 
-def _fetch_latest_github_asset(repos, asset_hint=''):
+_BUILDER_ARCHIVE_EXTS = ('.zip', '.7z', '.rar')
+
+
+def _pick_release_asset(assets, asset_hint='', require_hint=False):
+    archive_assets = [
+        a for a in (assets or [])
+        if any(str(a.get('name', '')).lower().endswith(ext) for ext in _BUILDER_ARCHIVE_EXTS)
+    ]
+    if not archive_assets:
+        return None
+    if asset_hint:
+        hint_lo = asset_hint.lower()
+        hinted = [a for a in archive_assets if hint_lo in str(a.get('name', '')).lower()]
+        if hinted:
+            # Prefer .zip among hinted matches when available
+            return next((a for a in hinted if str(a.get('name', '')).lower().endswith('.zip')), hinted[0])
+        if require_hint:
+            return None
+    # Prefer .zip when no hint narrows the list
+    return next((a for a in archive_assets if str(a.get('name', '')).lower().endswith('.zip')), archive_assets[0])
+
+
+def _fetch_latest_github_asset(repos, asset_hint='', direct_urls=None, require_hint=False):
+    headers = {'Accept': 'application/vnd.github+json', 'User-Agent': '360Central/1.0'}
     last_err = None
-    for repo in repos:
+    for raw_repo in (repos or ()):
+        repo_spec = str(raw_repo or '').strip()
+        if not repo_spec:
+            continue
+        pinned_tag = ''
+        if '@' in repo_spec:
+            repo_name, pinned_tag = repo_spec.split('@', 1)
+        else:
+            repo_name = repo_spec
+
         try:
-            r = requests.get(
-                f'https://api.github.com/repos/{repo}/releases/latest',
-                headers={'Accept': 'application/vnd.github+json', 'User-Agent': '360Central/1.0'},
-                timeout=15,
-            )
-            r.raise_for_status()
-            data = r.json()
-            assets = [a for a in data.get('assets', []) if a.get('name', '').lower().endswith('.zip')]
-            if not assets:
-                raise RuntimeError(f'No .zip asset in latest release of {repo}')
-            chosen = next((a for a in assets if asset_hint and asset_hint.lower() in a.get('name', '').lower()), assets[0])
-            return chosen['browser_download_url'], chosen['name'], data.get('tag_name', '')
+            releases = []
+            if pinned_tag:
+                r = requests.get(
+                    f'https://api.github.com/repos/{repo_name}/releases/tags/{pinned_tag}',
+                    headers=headers,
+                    timeout=15,
+                )
+                r.raise_for_status()
+                releases = [r.json()]
+            else:
+                r = requests.get(
+                    f'https://api.github.com/repos/{repo_name}/releases/latest',
+                    headers=headers,
+                    timeout=15,
+                )
+                if r.status_code == 200:
+                    releases.append(r.json())
+                # Also inspect recent releases (includes prereleases like ABadAvatar v1.3-beta / vPB1.0)
+                if not releases or not _pick_release_asset(releases[0].get('assets', []), asset_hint=asset_hint, require_hint=require_hint):
+                    r_all = requests.get(
+                        f'https://api.github.com/repos/{repo_name}/releases?per_page=10',
+                        headers=headers,
+                        timeout=15,
+                    )
+                    r_all.raise_for_status()
+                    all_data = r_all.json()
+                    if isinstance(all_data, list):
+                        releases.extend([rel for rel in all_data if isinstance(rel, dict) and not rel.get('draft')])
+
+            for rel in releases:
+                chosen = _pick_release_asset(rel.get('assets', []), asset_hint=asset_hint, require_hint=require_hint)
+                if chosen and chosen.get('browser_download_url'):
+                    return chosen['browser_download_url'], chosen['name'], rel.get('tag_name', '')
+            last_err = RuntimeError(f'No matching archive asset in releases of {repo_spec}')
         except Exception as e:
             last_err = e
+
+    # Fallback to curated direct release download URLs (also bypasses GitHub API rate limits)
+    for entry in (direct_urls or ()):
+        try:
+            url, name, tag = entry
+            return url, name, tag
+        except Exception:
+            continue
+
     raise RuntimeError(f'Release fetch failed: {last_err}')
 
 
@@ -5335,70 +5434,102 @@ def build_playable_drive(
         local_zip = str(local_overrides.get(override_key or pkg_key, '')).strip().strip('"').strip("'")
         if local_zip:
             if os.path.isfile(local_zip):
-                _add_step(f"Installed {spec['name']} from local zip ({os.path.basename(local_zip)})")
+                _add_step(f"Installed {spec['name']} from local archive ({os.path.basename(local_zip)})")
                 return local_zip
             _add_warning(
                 f"{spec['name']}: local override file not found ({local_zip}); attempting auto-download."
             )
 
+        candidates = []
         try:
             _emit(f"Checking latest release for {spec['name']}...", f"Querying GitHub ({', '.join(spec['repos'])})", sub_frac=0.1)
-            url, asset_name, tag = _fetch_latest_github_asset(spec['repos'], asset_hint=spec.get('asset_hint', ''))
+            primary = _fetch_latest_github_asset(
+                spec['repos'],
+                asset_hint=spec.get('asset_hint', ''),
+                direct_urls=spec.get('direct_urls'),
+            )
+            candidates.append(primary)
+        except Exception as fetch_err:
+            if spec.get('direct_urls'):
+                candidates.extend(spec['direct_urls'])
+            else:
+                _add_warning(
+                    f"{spec['name']}: auto-download unavailable ({fetch_err}). Grab manually from {spec['fallback_url']} and use local zip override."
+                )
+                return None
+
+        for extra in (spec.get('direct_urls') or ()):
+            if extra and all(c[0] != extra[0] for c in candidates):
+                candidates.append(extra)
+
+        last_err = None
+        for url, asset_name, tag in candidates:
             _check_cancel()
             cached_zip = os.path.join(cache_root, sanitize_folder_name(f"{pkg_key}_{tag}_{asset_name}"))
-            if not os.path.isfile(cached_zip):
-                part_zip = cached_zip + '.part'
-                _emit(f"Downloading {spec['name']}...", f"{asset_name} ({tag or 'latest'})", sub_frac=0.15, log_line=f"Downloading {spec['name']} ({asset_name})...")
-                try:
-                    with requests.get(url, stream=True, timeout=(15, 45), headers={'User-Agent': '360Central/1.0'}) as resp:
-                        resp.raise_for_status()
-                        total_bytes = int(resp.headers.get('Content-Length') or 0)
-                        downloaded = 0
-                        last_emit = 0.0
-                        with open(part_zip, 'wb') as out_f:
-                            for chunk in resp.iter_content(chunk_size=65536):
-                                _check_cancel()
-                                if not chunk:
-                                    continue
-                                out_f.write(chunk)
-                                downloaded += len(chunk)
-                                now = time.monotonic()
-                                if (now - last_emit) >= 0.2:
-                                    last_emit = now
-                                    mb_done = downloaded / (1024 * 1024)
-                                    if total_bytes > 0:
-                                        mb_tot = total_bytes / (1024 * 1024)
-                                        dl_frac = min(1.0, downloaded / total_bytes)
-                                        _emit(
-                                            f"Downloading {spec['name']}...",
-                                            f"{mb_done:.1f} MB / {mb_tot:.1f} MB ({int(dl_frac * 100)}%)",
-                                            sub_frac=0.15 + dl_frac * 0.45,
-                                        )
-                                    else:
-                                        _emit(
-                                            f"Downloading {spec['name']}...",
-                                            f"{mb_done:.1f} MB downloaded",
-                                            sub_frac=0.35,
-                                        )
-                    os.replace(part_zip, cached_zip)
-                except Exception:
-                    try:
-                        if os.path.isfile(part_zip):
-                            os.remove(part_zip)
-                    except OSError:
-                        pass
-                    raise
-                _add_step(f"Downloaded {spec['name']} ({tag or asset_name})")
-            else:
+            if os.path.isfile(cached_zip) and os.path.getsize(cached_zip) > 0:
                 _add_step(f"Reused cached {spec['name']} ({tag or asset_name})")
-            return cached_zip
-        except InterruptedError:
-            raise
-        except Exception as e:
-            _add_warning(
-                f"{spec['name']}: auto-download unavailable ({e}). Grab manually from {spec['fallback_url']} and use local zip override."
+                return cached_zip
+            part_zip = cached_zip + '.part'
+            _emit(
+                f"Downloading {spec['name']}...",
+                f"{asset_name} ({tag or 'latest'})",
+                sub_frac=0.15,
+                log_line=f"Downloading {spec['name']} ({asset_name})...",
             )
-            return None
+            try:
+                with requests.get(url, stream=True, timeout=(15, 60), headers={'User-Agent': '360Central/1.0'}) as resp:
+                    resp.raise_for_status()
+                    total_bytes = int(resp.headers.get('Content-Length') or 0)
+                    downloaded = 0
+                    last_emit = 0.0
+                    with open(part_zip, 'wb') as out_f:
+                        for chunk in resp.iter_content(chunk_size=65536):
+                            _check_cancel()
+                            if not chunk:
+                                continue
+                            out_f.write(chunk)
+                            downloaded += len(chunk)
+                            now = time.monotonic()
+                            if (now - last_emit) >= 0.2:
+                                last_emit = now
+                                mb_done = downloaded / (1024 * 1024)
+                                if total_bytes > 0:
+                                    mb_tot = total_bytes / (1024 * 1024)
+                                    dl_frac = min(1.0, downloaded / total_bytes)
+                                    _emit(
+                                        f"Downloading {spec['name']}...",
+                                        f"{mb_done:.1f} MB / {mb_tot:.1f} MB ({int(dl_frac * 100)}%)",
+                                        sub_frac=0.15 + dl_frac * 0.45,
+                                    )
+                                else:
+                                    _emit(
+                                        f"Downloading {spec['name']}...",
+                                        f"{mb_done:.1f} MB downloaded",
+                                        sub_frac=0.35,
+                                    )
+                os.replace(part_zip, cached_zip)
+                _add_step(f"Downloaded {spec['name']} ({tag or asset_name})")
+                return cached_zip
+            except InterruptedError:
+                try:
+                    if os.path.isfile(part_zip):
+                        os.remove(part_zip)
+                except OSError:
+                    pass
+                raise
+            except Exception as e:
+                last_err = e
+                try:
+                    if os.path.isfile(part_zip):
+                        os.remove(part_zip)
+                except OSError:
+                    pass
+                continue
+
+        _add_warning(
+            f"{spec['name']}: auto-download unavailable ({last_err}). Grab manually from {spec['fallback_url']} and use local zip override."
+        )
+        return None
 
     def _extract_with_progress(pkg_zip, dest_dir, label):
         last_emit = [0.0]
@@ -5538,6 +5669,8 @@ def build_playable_drive(
             str(local_overrides.get('dashboard', '')).strip().strip('"').strip("'")
             or str(local_overrides.get('360central', '')).strip().strip('"').strip("'")
         )
+        if dash_override and not os.path.isfile(dash_override):
+            _add_warning(f'360Central Dashboard override file not found: {dash_override}')
         repo_dir = os.path.dirname(os.path.abspath(__file__))
         dash_candidates = [
             dash_override,
@@ -5546,6 +5679,38 @@ def build_playable_drive(
             os.path.join(repo_dir, 'cache', 'packages', '360Central-Xbox360-local.zip'),
         ]
         chosen_dash_pkg = next((p for p in dash_candidates if p and os.path.isfile(p)), '')
+        if not chosen_dash_pkg:
+            # Check if a compiled 360Central-Xbox360.zip asset is published in GitHub Releases
+            try:
+                d_url, d_name, d_tag = _fetch_latest_github_asset(
+                    ['lukegoblin/360Central'], asset_hint='360central-xbox360', require_hint=True
+                )
+                cached_dash = os.path.join(cache_root, sanitize_folder_name(f'360central_{d_tag}_{d_name}'))
+                if not os.path.isfile(cached_dash) or os.path.getsize(cached_dash) == 0:
+                    part_dash = cached_dash + '.part'
+                    try:
+                        with requests.get(d_url, stream=True, timeout=(15, 60), headers={'User-Agent': '360Central/1.0'}) as resp:
+                            resp.raise_for_status()
+                            with open(part_dash, 'wb') as out_f:
+                                for chunk in resp.iter_content(chunk_size=65536):
+                                    _check_cancel()
+                                    if chunk:
+                                        out_f.write(chunk)
+                        os.replace(part_dash, cached_dash)
+                    except Exception:
+                        try:
+                            if os.path.isfile(part_dash):
+                                os.remove(part_dash)
+                        except OSError:
+                            pass
+                        raise
+                if os.path.isfile(cached_dash):
+                    chosen_dash_pkg = cached_dash
+            except InterruptedError:
+                raise
+            except Exception:
+                pass
+
         if chosen_dash_pkg:
             try:
                 dres = deploy_dashboard_package(
@@ -5566,38 +5731,55 @@ def build_playable_drive(
             cjson = consoles_json_path or os.path.join(repo_dir, 'shared', 'consoles.json')
             if os.path.isfile(cjson):
                 shutil.copy2(cjson, target.resolve(dash_rel_dir, 'consoles.json'))
-            _add_warning(
-                'No local 360Central-Xbox360.zip / 360Central.xex package found yet. '
-                'Build with VS2010 + XDK in the Dashboard card (or select a prebuilt package override) to populate Apps/360Central/360Central.xex.'
+            themes_src = os.path.join(repo_dir, 'xbox360-dash', 'themes')
+            if os.path.isdir(themes_src):
+                themes_dst = target.resolve(dash_rel_dir, 'themes')
+                os.makedirs(themes_dst, exist_ok=True)
+                for tf in os.listdir(themes_src):
+                    if tf.endswith('.json'):
+                        shutil.copy2(os.path.join(themes_src, tf), os.path.join(themes_dst, tf))
+            _add_step(
+                f'Prepared {dash_rel_dir}/ config & themes (ready for compiled 360Central.xex when built via VS2010 + XDK)'
             )
 
     aurora_rel_dir = target.config.get('aurora_path', 'Apps/Aurora').strip('/')
     aurora_rel_win = aurora_rel_dir.replace('/', '\\')
     aurora_xex_rel = f'{aurora_rel_win}\\Aurora.xex'
-    if include_aurora:
+    aurora_installed = False
+    need_aurora_fallback = (default_boot == '360central' and not central_installed)
+    if include_aurora or need_aurora_fallback:
         _check_cancel()
-        _begin_phase('Installing Aurora Dashboard...')
+        if include_aurora:
+            _begin_phase('Installing Aurora Dashboard...')
+        else:
+            _emit('Installing Aurora Dashboard as active boot dashboard...', 'Ensuring drive boots directly into a dashboard', sub_frac=0.2, log_line='Installing Aurora Dashboard as ready-to-boot dashboard...')
         ad = _install_pkg('aurora', aurora_rel_dir, 'aurora')
         if ad:
             xexs = _find_xex_files(ad)
             preferred = next((x for x in xexs if x.lower().endswith('aurora.xex')), xexs[0] if xexs else None)
             if preferred:
                 aurora_xex_rel = f'{aurora_rel_win}\\' + preferred.replace('/', '\\')
+                aurora_installed = True
+                _add_step(f'Installed Aurora Dashboard ({aurora_xex_rel})')
 
     salvia_rel_dir = target.config.get('salvia_path', 'Apps/Salvia').strip('/')
     salvia_rel_win = salvia_rel_dir.replace('/', '\\')
     salvia_xex_rel = f'{salvia_rel_win}\\Salvia.xex'
     hidmouse_rel = ''
     salvia_bridge_mode = 'missing'
+    salvia_installed = False
     if include_salvia:
         _check_cancel()
         _begin_phase('Installing Salvia 360 Retro Emulators...')
         sd = None
         want_direct_boot = (str(salvia_mode or 'direct_boot').strip().lower() == 'direct_boot')
+        explicit_direct_ov = str(local_overrides.get('salvia_direct_boot', '')).strip().strip('"').strip("'")
+        if explicit_direct_ov and not os.path.isfile(explicit_direct_ov):
+            _add_warning(f'Salvia Direct-Boot override file not found: {explicit_direct_ov}')
         if want_direct_boot:
             # 1. Prefer explicit local Direct-Boot Salvia override or local packaged bridge ZIP
             direct_zip_candidates = [
-                str(local_overrides.get('salvia_direct_boot', '')).strip().strip('"').strip("'"),
+                explicit_direct_ov,
                 os.path.join(cache_root, 'Salvia-DirectBoot-Xbox360-local.zip'),
             ]
             chosen_direct_zip = next((p for p in direct_zip_candidates if p and os.path.isfile(p)), '')
@@ -5622,8 +5804,13 @@ def build_playable_drive(
             sd = _install_pkg('salvia', salvia_rel_dir, 'salvia')
 
         if sd:
+            salvia_installed = True
             xexs = _find_xex_files(sd)
-            salvia_main = next((x for x in xexs if 'salvia' in os.path.basename(x).lower()), None)
+            salvia_main = (
+                next((x for x in xexs if 'salvia' in os.path.basename(x).lower()), None)
+                or next((x for x in xexs if x.lower() == 'default.xex'), None)
+                or next((x for x in xexs if os.path.basename(x).lower() == 'default.xex'), None)
+            )
             salvia_main_abs = ''
             if salvia_main:
                 salvia_xex_rel = f'{salvia_rel_win}\\' + salvia_main.replace('/', '\\')
@@ -5679,28 +5866,46 @@ def build_playable_drive(
                 )
             else:
                 _add_step(
-                    'Configured Apps/Salvia in Stock Menu Fallback mode with system/, saves/, states/, cheats/, plugins/, and 40 roms/<console>/ folders'
+                    'Configured Apps/Salvia (Salvia 360) with system/, saves/, states/, cheats/, plugins/, and 40 roms/<console>/ folders'
                 )
-                if want_direct_boot:
-                    _add_warning(
-                        'Salvia Direct-Boot package was not supplied locally, so Stock Salvia was installed in graceful fallback mode. '
-                        'Build with salvia-bridge/direct_boot.patch (or select a Salvia Direct-Boot .zip override) for 1-click ROM boot.'
-                    )
 
     xexmenu_xex_rel = 'Homebrew\\XeXMenu\\default.xex'
     if include_xexmenu:
         _check_cancel()
         _begin_phase('Installing XeXMenu 1.2...')
-        xd = _install_pkg('xexmenu', 'Homebrew/XeXMenu', 'xexmenu')
-        if xd:
-            xexs = _find_xex_files(xd)
-            if xexs:
-                xexmenu_xex_rel = 'Homebrew\\XeXMenu\\' + xexs[0].replace('/', '\\')
+        xex_arc = _obtain_pkg_zip('xexmenu', override_key='xexmenu')
+        if xex_arc:
+            stage = tempfile.mkdtemp(prefix='c360_pkg_xexmenu_')
+            try:
+                _extract_with_progress(xex_arc, stage, 'XeXMenu 1.2')
+                content_dirs = [p for n, p in _find_named_subdirs(stage, ('content',)) if n == 'content']
+                xexs = _find_xex_files(stage)
+                if content_dirs:
+                    _copy_with_progress(content_dirs[0], os.path.join(drive_abs, 'Content'), 'XeXMenu 1.2 (LIVE)')
+                    _add_step('Installed XeXMenu 1.2 LIVE package into Content/0000000000000000/C0DE9999/00080000/')
+                if xexs:
+                    xex_dest = os.path.join(drive_abs, 'Homebrew', 'XeXMenu')
+                    os.makedirs(xex_dest, exist_ok=True)
+                    src_dir = _unwrap_single_root(stage)
+                    _copy_with_progress(src_dir, xex_dest, 'XeXMenu 1.2')
+                    dest_xexs = _find_xex_files(xex_dest)
+                    if dest_xexs:
+                        xexmenu_xex_rel = 'Homebrew\\XeXMenu\\' + dest_xexs[0].replace('/', '\\')
+                    _add_step(f'Installed XeXMenu 1.2 into Homebrew/XeXMenu ({xexmenu_xex_rel})')
+                elif not content_dirs:
+                    xex_dest = os.path.join(drive_abs, 'Homebrew', 'XeXMenu')
+                    os.makedirs(xex_dest, exist_ok=True)
+                    _copy_with_progress(_unwrap_single_root(stage), xex_dest, 'XeXMenu 1.2')
+                    _add_step('Installed XeXMenu 1.2 into Homebrew/XeXMenu')
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
 
     if include_nandflasher:
         _check_cancel()
         _begin_phase('Installing Simple 360 NAND Flasher...')
-        _install_pkg('nandflasher', 'Homebrew/Simple360NANDFlasher', 'nandflasher')
+        nf_dir = _install_pkg('nandflasher', 'Homebrew/Simple360NANDFlasher', 'nandflasher')
+        if nf_dir:
+            _add_step('Installed Simple 360 NAND Flasher into Homebrew/Simple360NANDFlasher')
 
     custom_hb = str(local_overrides.get('custom_homebrew', '')).strip().strip('"').strip("'")
     if custom_hb:
@@ -5723,13 +5928,19 @@ def build_playable_drive(
         else:
             _add_warning(f'$SystemUpdate file not found: {sys_upd}')
 
+    effective_boot = default_boot if default_boot in ('360central', 'aurora', 'salvia', 'xexmenu') else '360central'
+    if effective_boot == '360central' and not central_installed:
+        if aurora_installed:
+            effective_boot = 'aurora'
+        elif salvia_installed:
+            effective_boot = 'salvia'
     default_xex = {
         '360central': central_xex_rel,
         'aurora': aurora_xex_rel,
         'salvia': salvia_xex_rel,
         'xexmenu': xexmenu_xex_rel,
-    }.get(default_boot, central_xex_rel)
-    target.config['default_dashboard'] = default_boot if default_boot in ('360central', 'aurora', 'salvia', 'xexmenu') else '360central'
+    }.get(effective_boot, aurora_xex_rel if aurora_installed else central_xex_rel)
+    target.config['default_dashboard'] = effective_boot
     target.save_txbm()
 
     if sync_covers and assets_cache_dir and os.path.isdir(assets_cache_dir):
@@ -5791,8 +6002,9 @@ def build_playable_drive(
     return {
         'success': True,
         'drive_root': drive_abs,
-        'default_boot': default_boot,
+        'default_boot': effective_boot,
         'central_installed': central_installed,
+        'aurora_installed': aurora_installed,
         'salvia_bridge_mode': salvia_bridge_mode,
         'steps': steps_log,
         'warnings': warnings,

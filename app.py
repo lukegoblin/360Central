@@ -3599,7 +3599,7 @@ def api_drive_build():
         exploit=str(data.get('exploit', 'abadavatar')),
         bootstrap=str(data.get('bootstrap', 'xeunshackle_max')),
         include_360central=bool(data.get('include_360central', True)),
-        include_aurora=bool(data.get('include_aurora', False)),
+        include_aurora=bool(data.get('include_aurora', True)),
         include_salvia=include_salvia,
         salvia_mode=str(data.get('salvia_mode', 'direct_boot')),
         include_xexmenu=bool(data.get('include_xexmenu', True)),
