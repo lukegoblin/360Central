@@ -373,6 +373,7 @@ class Central360 {
             document.getElementById('drvFormatConfirmWrap').style.display = armed ? 'block' : 'none';
             document.getElementById('drvFormatBox')?.classList.toggle('armed', armed);
             if (!armed) document.getElementById('drvFormatConfirmInput').value = '';
+            this._updateFormatAdminHint();
         });
         document.querySelectorAll('[data-pick-zip]').forEach(btn => {
             btn.addEventListener('click', async () => {
@@ -499,6 +500,7 @@ class Central360 {
         if (viewName === 'builder') {
             this.loadDetectedDrives();
             this.loadDashboardToolchain();
+            this.checkActiveDriveBuild();
         }
     }
 
@@ -2587,6 +2589,29 @@ class Central360 {
 
     // ============ DRIVE BUILDER & ORIGINAL XBOX HddX ============
 
+    _updateFormatAdminHint() {
+        const hint = document.getElementById('drvFormatAdminHint');
+        if (!hint) return;
+        const armed = document.getElementById('drvFormatFirst')?.checked;
+        const env = this.driveEnvInfo;
+        if (armed && env && env.is_windows && !env.is_admin) {
+            hint.textContent = env.is_frozen
+                ? 'Administrator privileges are required to format drives on Windows. Right-click the 360Central system tray icon and choose "Restart as Administrator" (or run 360Central.exe as Administrator).'
+                : 'Administrator privileges are required to format drives on Windows. Restart your terminal as Administrator and relaunch 360Central.';
+            hint.style.display = 'block';
+        } else {
+            hint.textContent = '';
+            hint.style.display = 'none';
+        }
+    }
+
+    _formatElapsedSec(sec) {
+        const s = Math.max(0, Math.floor(Number(sec) || 0));
+        const m = Math.floor(s / 60);
+        const rem = s % 60;
+        return `${m}:${String(rem).padStart(2, '0')}`;
+    }
+
     async inspectBuilderDrive() {
         const path = document.getElementById('drvPath').value.trim();
         const out = document.getElementById('drvInspectResult');
@@ -2600,6 +2625,13 @@ class Central360 {
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || 'Inspect failed');
 
+            this.driveEnvInfo = {
+                is_windows: Boolean(data.is_windows),
+                is_admin: Boolean(data.is_admin),
+                is_frozen: Boolean(data.is_frozen),
+            };
+            this._updateFormatAdminHint();
+
             const fmtNote = data.needs_fat32_format ? ' (FAT32 format recommended for 360)' : ' (FAT32 ready)';
             const safeNote = data.safe_to_format ? '' : ` — ${data.safety_note}`;
             out.textContent = `FS: ${data.filesystem}${fmtNote} • ${this.formatSize(data.free_bytes)} free / ${this.formatSize(data.total_bytes)}${safeNote}`;
@@ -2608,6 +2640,167 @@ class Central360 {
             out.textContent = err.message;
             out.className = 'hint-line error';
         }
+    }
+
+    async checkActiveDriveBuild() {
+        if (this.driveBuildPoll) return;
+        try {
+            const res = await fetch('/api/drive/build/active');
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data.active && data.job && data.job.job_id) {
+                this.driveBuildJobId = data.job.job_id;
+                const buildBtn = document.getElementById('drvBuildBtn');
+                if (buildBtn) buildBtn.disabled = true;
+                this.renderDriveBuildProgress(data.job);
+                this.pollDriveBuild();
+            }
+        } catch (_) {
+            // ignore transient check failure
+        }
+    }
+
+    renderDriveBuildProgress(job) {
+        const out = document.getElementById('drvBuildOutput');
+        if (!out || !job) return;
+        const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+        const elapsed = this._formatElapsedSec(job.elapsed_sec || 0);
+        const stage = job.stage || 'Building playable drive...';
+        const detail = job.detail || '';
+        const logs = Array.isArray(job.logs) ? job.logs : [];
+        const isRunning = job.status === 'running' || job.status === 'cancelling';
+        const isCancelling = job.status === 'cancelling';
+        const cancelDisabled = isCancelling || job.cancellable === false;
+        const cancelTitle = job.cancellable === false
+            ? 'Cannot cancel while disk formatting is in progress'
+            : 'Cancel this drive build';
+
+        out.innerHTML = `
+            <div class="drive-build-progress">
+                <div class="drive-build-header">
+                    <div class="drive-build-stage">
+                        ${isRunning ? '<span class="spinner"></span>' : ''}
+                        <span>${this.escapeHtml(stage)}</span>
+                    </div>
+                    <div class="drive-build-meta">
+                        <span>${pct}%</span>
+                        <span>•</span>
+                        <span>${elapsed}</span>
+                        ${isRunning ? `<button type="button" class="btn btn-sm btn-outline" id="drvCancelBuildBtn" ${cancelDisabled ? 'disabled' : ''} title="${this.escapeHtml(cancelTitle)}">${isCancelling ? 'Cancelling...' : 'Cancel'}</button>` : ''}
+                    </div>
+                </div>
+                <div class="progress-bar">
+                    <div class="progress-fill" style="width: ${pct}%;"></div>
+                </div>
+                ${detail ? `<div class="drive-build-detail">${this.escapeHtml(detail)}</div>` : ''}
+                <pre class="drive-build-log" id="drvBuildLiveLog">${this.escapeHtml(logs.join('\n') || 'Starting...')}</pre>
+            </div>
+        `;
+
+        const logEl = document.getElementById('drvBuildLiveLog');
+        if (logEl) logEl.scrollTop = logEl.scrollHeight;
+        document.getElementById('drvCancelBuildBtn')?.addEventListener('click', () => this.cancelDriveBuild());
+    }
+
+    async cancelDriveBuild() {
+        const jobId = this.driveBuildJobId;
+        if (!jobId) return;
+        const btn = document.getElementById('drvCancelBuildBtn');
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = 'Cancelling...';
+        }
+        try {
+            await fetch(`/api/drive/build/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
+        } catch (_) {
+            // poll loop will reflect state
+        }
+    }
+
+    pollDriveBuild() {
+        if (this.driveBuildPoll) {
+            clearInterval(this.driveBuildPoll);
+            this.driveBuildPoll = null;
+        }
+        const jobId = this.driveBuildJobId;
+        if (!jobId) return;
+
+        let consecutiveErrors = 0;
+        const tick = async () => {
+            try {
+                const res = await fetch(`/api/drive/build/${encodeURIComponent(jobId)}`);
+                if (!res.ok) {
+                    consecutiveErrors += 1;
+                    if (consecutiveErrors >= 5) {
+                        clearInterval(this.driveBuildPoll);
+                        this.driveBuildPoll = null;
+                        const buildBtn = document.getElementById('drvBuildBtn');
+                        if (buildBtn) buildBtn.disabled = false;
+                        const out = document.getElementById('drvBuildOutput');
+                        if (out) out.innerHTML = '<div class="error-inline">Lost connection to Drive Builder job status.</div>';
+                    }
+                    return;
+                }
+                consecutiveErrors = 0;
+                const job = await res.json();
+
+                if (job.status === 'running' || job.status === 'cancelling') {
+                    this.renderDriveBuildProgress(job);
+                    return;
+                }
+
+                clearInterval(this.driveBuildPoll);
+                this.driveBuildPoll = null;
+                this.driveBuildJobId = null;
+                const buildBtn = document.getElementById('drvBuildBtn');
+                if (buildBtn) buildBtn.disabled = false;
+                const out = document.getElementById('drvBuildOutput');
+
+                if (job.status === 'completed' && job.result) {
+                    const data = job.result;
+                    if (data.drive_root) {
+                        document.getElementById('drvPath').value = data.drive_root;
+                    }
+                    const warnHtml = data.warnings && data.warnings.length > 0
+                        ? `<div class="restricted-notice" style="margin-top: 8px;">${data.warnings.map(w => `<div>${this.escapeHtml(w)}</div>`).join('')}</div>`
+                        : '';
+                    const elapsed = this._formatElapsedSec(job.elapsed_sec || 0);
+                    out.innerHTML = `
+                        <div class="success-box">
+                            <strong>Playable drive ready: ${this.escapeHtml(data.drive_root)}</strong>
+                            <span class="hint-line" style="margin-left: 8px;">Completed in ${elapsed}</span>
+                            <ul>${(data.steps || []).map(s => `<li>${this.escapeHtml(s)}</li>`).join('')}</ul>
+                            ${warnHtml}
+                        </div>
+                    `;
+
+                    document.getElementById('drvFormatFirst').checked = false;
+                    document.getElementById('drvFormatBox')?.classList.remove('armed');
+                    document.getElementById('drvFormatConfirmWrap').style.display = 'none';
+                    document.getElementById('drvFormatConfirmInput').value = '';
+                    this._updateFormatAdminHint();
+
+                    await this.loadPathsAndTarget();
+                    this.loadLibrary();
+                    this.loadSalviaBridgeStatus();
+                    this.loadCompanionServerConfig();
+                } else {
+                    const logs = Array.isArray(job.logs) ? job.logs : [];
+                    const msg = job.status === 'cancelled'
+                        ? 'Drive build was cancelled.'
+                        : (job.error || 'Drive build failed.');
+                    const logHtml = logs.length > 0
+                        ? `<pre class="drive-build-log" style="margin-top: 8px;">${this.escapeHtml(logs.join('\n'))}</pre>`
+                        : '';
+                    out.innerHTML = `<div class="error-inline">${this.escapeHtml(msg)}</div>${logHtml}`;
+                }
+            } catch (_) {
+                consecutiveErrors += 1;
+            }
+        };
+
+        tick();
+        this.driveBuildPoll = setInterval(tick, 500);
     }
 
     async runDriveBuilder() {
@@ -2634,7 +2827,15 @@ class Central360 {
 
         const buildBtn = document.getElementById('drvBuildBtn');
         buildBtn.disabled = true;
-        out.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Building playable drive (formatting / downloading packages / creating Aurora &amp; Salvia folders)...</div>';
+        this.renderDriveBuildProgress({
+            status: 'running',
+            stage: 'Starting Drive Builder...',
+            detail: `Target: ${drivePath}`,
+            percent: 1,
+            elapsed_sec: 0,
+            cancellable: !formatFirst,
+            logs: [`Starting playable drive build for ${drivePath}...`],
+        });
 
         try {
             const res = await fetch('/api/drive/build', {
@@ -2676,34 +2877,18 @@ class Central360 {
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || 'Drive build failed');
 
-            if (data.drive_root) {
-                document.getElementById('drvPath').value = data.drive_root;
+            if (data.job_id) {
+                this.driveBuildJobId = data.job_id;
+                this.renderDriveBuildProgress(data);
+                this.pollDriveBuild();
+                return;
             }
 
-            const warnHtml = data.warnings && data.warnings.length > 0
-                ? `<div class="restricted-notice" style="margin-top: 8px;">${data.warnings.map(w => `<div>${this.escapeHtml(w)}</div>`).join('')}</div>`
-                : '';
-
-            out.innerHTML = `
-                <div class="success-box">
-                    <strong>Playable drive ready: ${this.escapeHtml(data.drive_root)}</strong>
-                    <ul>${(data.steps || []).map(s => `<li>${this.escapeHtml(s)}</li>`).join('')}</ul>
-                    ${warnHtml}
-                </div>
-            `;
-
-            document.getElementById('drvFormatFirst').checked = false;
-            document.getElementById('drvFormatBox')?.classList.remove('armed');
-            document.getElementById('drvFormatConfirmWrap').style.display = 'none';
-            document.getElementById('drvFormatConfirmInput').value = '';
-
-            await this.loadPathsAndTarget();
-            this.loadLibrary();
-            this.loadSalviaBridgeStatus();
-            this.loadCompanionServerConfig();
+            // Backwards-compatible fallback if a synchronous response is ever returned
+            buildBtn.disabled = false;
+            out.innerHTML = `<div class="success-box"><strong>Playable drive ready: ${this.escapeHtml(data.drive_root || drivePath)}</strong></div>`;
         } catch (err) {
             out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
-        } finally {
             buildBtn.disabled = false;
         }
     }

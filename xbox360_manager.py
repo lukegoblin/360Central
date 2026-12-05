@@ -4722,7 +4722,117 @@ def list_removable_volumes():
     return volumes
 
 
-def format_drive_fat32(drive_path, label='XBOX360', confirmed=False):
+def is_windows_admin():
+    """Return True when running with Administrator privileges on Windows."""
+    if platform.system() != 'Windows':
+        return False
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _query_windows_volume_bytes(drive_letter):
+    """Query logical volume byte length via IOCTL_DISK_GET_LENGTH_INFO (works even on RAW volumes)."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.DeviceIoControl.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    k32.DeviceIoControl.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    invalid_handle = wintypes.HANDLE(-1).value
+    handle = k32.CreateFileW(
+        f'\\\\.\\{drive_letter}:', 0x80000000, 0x1 | 0x2, None, 3, 0, None,
+    )
+    if handle in (invalid_handle, 0, None):
+        return 0
+    try:
+        len_buf = ctypes.c_longlong(0)
+        bytes_ret = wintypes.DWORD(0)
+        if k32.DeviceIoControl(
+            handle, 0x0007405C, None, 0,
+            ctypes.byref(len_buf), ctypes.sizeof(len_buf), ctypes.byref(bytes_ret), None,
+        ):
+            return max(0, int(len_buf.value))
+        return 0
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _wait_windows_drive_ready(drive_letter, timeout_sec=10.0):
+    """Wait briefly for Windows to finish remounting a freshly formatted volume."""
+    root = f'{drive_letter}:\\'
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        try:
+            if os.path.isdir(root):
+                os.listdir(root)
+                return True
+        except OSError:
+            pass
+        time.sleep(0.25)
+    return os.path.isdir(root)
+
+
+def _run_windows_format_com(drive_letter, clean_label):
+    """Run Windows format.com with /X /Y so removable drives & open handles dismount cleanly."""
+    sys_root = os.environ.get('SystemRoot', r'C:\Windows')
+    format_exe = os.path.join(sys_root, 'System32', 'format.com')
+    if not os.path.isfile(format_exe):
+        format_exe = 'format.com'
+
+    # /X forces volume dismount if another process holds handles; /Y suppresses interactive prompts.
+    # Also feed stdin answers in case an older Windows build ignores /Y and still prompts.
+    cmd = [format_exe, f'{drive_letter}:', '/FS:FAT32', '/Q', f'/V:{clean_label}', '/X', '/Y']
+    proc = subprocess.run(
+        cmd, input='\nY\nY\n', capture_output=True, text=True, timeout=180, **_win_no_window_kwargs()
+    )
+    if proc.returncode == 0:
+        return True, ''
+
+    raw_out = ' '.join((proc.stderr or proc.stdout or '').split())
+    if any(tok in raw_out.lower() for tok in ('invalid parameter', 'invalid switch', '/y')):
+        cmd_no_y = [format_exe, f'{drive_letter}:', '/FS:FAT32', '/Q', f'/V:{clean_label}', '/X']
+        proc2 = subprocess.run(
+            cmd_no_y, input='\nY\nY\n', capture_output=True, text=True, timeout=180, **_win_no_window_kwargs()
+        )
+        if proc2.returncode == 0:
+            return True, ''
+        raw_out = ' '.join((proc2.stderr or proc2.stdout or '').split())
+    return False, raw_out
+
+
+def _run_windows_powershell_format(drive_letter, clean_label):
+    """Fallback formatter using Windows Storage API (Format-Volume) with forced dismount."""
+    ps_cmd = (
+        f"Format-Volume -DriveLetter '{drive_letter}' -FileSystem FAT32 "
+        f"-NewFileSystemLabel '{clean_label}' -Force -Confirm:$false -ErrorAction Stop | Out-Null"
+    )
+    try:
+        proc = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-Command', ps_cmd],
+            capture_output=True, text=True, timeout=180, **_win_no_window_kwargs()
+        )
+    except Exception as exc:
+        return False, str(exc)
+    if proc.returncode == 0:
+        return True, ''
+    return False, ' '.join((proc.stderr or proc.stdout or '').split())
+
+
+def format_drive_fat32(drive_path, label='XBOX360', confirmed=False, progress_cb=None):
     if not confirmed:
         raise ValueError('Format confirmation is required before wiping a drive.')
 
@@ -4733,17 +4843,19 @@ def format_drive_fat32(drive_path, label='XBOX360', confirmed=False):
     clean_label = re.sub(r'[^A-Za-z0-9_-]', '', (label or 'XBOX360').upper())[:11] or 'XBOX360'
     sys_name = platform.system()
 
-    if sys_name == 'Windows':
-        drive_letter = target_id.rstrip(':\\')
-        usage = shutil.disk_usage(drive_letter + ':\\')
+    def _emit(msg):
+        if progress_cb:
+            try:
+                progress_cb(msg)
+            except Exception:
+                pass
 
-        is_admin = False
-        try:
-            import ctypes
-            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
-        except Exception:
-            pass
-        if not is_admin:
+    if sys_name == 'Windows':
+        drive_letter = target_id.rstrip(':\\').upper()
+        if not re.fullmatch(r'[A-Z]', drive_letter):
+            raise ValueError(f'Invalid Windows drive letter: {target_id}')
+
+        if not is_windows_admin():
             if getattr(sys, 'frozen', False):
                 raise PermissionError(
                     'Formatting on Windows requires Administrator privileges. Right-click 360Central.exe and select "Run as administrator" (or choose "Restart as Administrator" from the system tray icon).'
@@ -4752,17 +4864,36 @@ def format_drive_fat32(drive_path, label='XBOX360', confirmed=False):
                 'Formatting on Windows requires Administrator privileges. Restart your terminal as Administrator and run `python app.py`.'
             )
 
-        if usage.total <= 32 * 1024 * 1024 * 1024:
-            proc = subprocess.run(
-                ['cmd', '/c', f'echo Y| format {drive_letter}: /FS:FAT32 /Q /V:{clean_label}'],
-                capture_output=True, text=True, timeout=180, **_win_no_window_kwargs()
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f'Windows format failed: {proc.stderr.strip() or proc.stdout.strip()}')
+        try:
+            total_bytes = shutil.disk_usage(drive_letter + ':\\').total
+        except OSError:
+            total_bytes = _query_windows_volume_bytes(drive_letter)
+
+        if 0 < total_bytes <= 32 * 1024 * 1024 * 1024 or total_bytes == 0:
+            _emit(f'Formatting {drive_letter}:\\ as FAT32 (dismounting active handles if needed)...')
+            ok, err_fmt = _run_windows_format_com(drive_letter, clean_label)
+            if not ok:
+                _emit(f'format.com could not lock {drive_letter}:\\ — retrying with Windows Format-Volume...')
+                ok, err_ps = _run_windows_powershell_format(drive_letter, clean_label)
+                if not ok:
+                    _emit(f'Retrying {drive_letter}:\\ with direct FAT32 dismount & formatter...')
+                    try:
+                        _format_windows_large_fat32(drive_letter, clean_label, progress_cb=_emit)
+                        ok = True
+                    except Exception as err_direct:
+                        detail = str(err_direct) or err_ps or err_fmt
+                        raise RuntimeError(
+                            f'Windows format failed on {drive_letter}:\\. '
+                            f'Close any File Explorer windows, terminals, or apps using {drive_letter}:\\ and retry. '
+                            f'Details: {detail}'
+                        )
+            _emit(f'Waiting for {drive_letter}:\\ to remount...')
+            _wait_windows_drive_ready(drive_letter)
             return {'success': True, 'drive': f'{drive_letter}:\\', 'filesystem': 'FAT32', 'label': clean_label}
 
         fat32_cli = _find_bundled_or_path_cli(('fat32format',))
         if fat32_cli:
+            _emit(f'Formatting large drive {drive_letter}:\\ as FAT32 via fat32format...')
             proc = subprocess.run(
                 [fat32_cli, '-c64', f'{drive_letter}:'],
                 input='Y\n', capture_output=True, text=True, timeout=300, **_win_no_window_kwargs()
@@ -4770,9 +4901,13 @@ def format_drive_fat32(drive_path, label='XBOX360', confirmed=False):
             if proc.returncode != 0:
                 raise RuntimeError(f'fat32format failed: {proc.stderr.strip() or proc.stdout.strip()}')
             subprocess.run(['cmd', '/c', f'label {drive_letter}: {clean_label}'], capture_output=True, **_win_no_window_kwargs())
+            _wait_windows_drive_ready(drive_letter)
             return {'success': True, 'drive': f'{drive_letter}:\\', 'filesystem': 'FAT32', 'label': clean_label}
 
-        _format_windows_large_fat32(drive_letter, clean_label)
+        _emit(f'Formatting large drive {drive_letter}:\\ as FAT32 (direct 32KB cluster formatter)...')
+        _format_windows_large_fat32(drive_letter, clean_label, progress_cb=_emit)
+        _emit(f'Waiting for {drive_letter}:\\ to remount...')
+        _wait_windows_drive_ready(drive_letter)
         return {'success': True, 'drive': f'{drive_letter}:\\', 'filesystem': 'FAT32', 'label': clean_label}
 
     elif sys_name == 'Linux':
@@ -4834,26 +4969,67 @@ def format_drive_fat32(drive_path, label='XBOX360', confirmed=False):
     raise RuntimeError(f'Unsupported OS for automatic formatting: {sys_name}')
 
 
-def _format_windows_large_fat32(drive_letter, volume_label='XBOX360'):
-    """Write a clean MBR-compatible FAT32 filesystem (>32GB) directly onto a Windows logical volume."""
+def _format_windows_large_fat32(drive_letter, volume_label='XBOX360', progress_cb=None):
+    """Write a clean MBR-compatible FAT32 filesystem directly onto a Windows logical volume."""
     import ctypes
     from ctypes import wintypes
 
-    k32 = ctypes.windll.kernel32
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.DeviceIoControl.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    k32.DeviceIoControl.restype = wintypes.BOOL
+    k32.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD,
+    ]
+    k32.SetFilePointerEx.restype = wintypes.BOOL
+    k32.WriteFile.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    k32.WriteFile.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
     GENERIC_READ, GENERIC_WRITE = 0x80000000, 0x40000000
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING = 0x1, 0x2, 3
     FSCTL_LOCK_VOLUME, FSCTL_DISMOUNT_VOLUME, FSCTL_UNLOCK_VOLUME = 0x00090018, 0x00090020, 0x0009001C
     IOCTL_DISK_GET_LENGTH_INFO = 0x0007405C
+    INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 
     vol_path = f'\\\\.\\{drive_letter}:'
-    handle = k32.CreateFileW(vol_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, 0, None)
-    if handle in (-1, 0):
-        raise RuntimeError(f'Could not open {vol_path} (err {k32.GetLastError()}). Close Explorer windows on {drive_letter}: and retry as Administrator.')
+    handle = k32.CreateFileW(
+        vol_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None, OPEN_EXISTING, 0, None,
+    )
+    if handle in (INVALID_HANDLE_VALUE, 0, None):
+        err = ctypes.get_last_error()
+        raise RuntimeError(
+            f'Could not open {vol_path} (Win32 error {err}). Close Explorer windows on {drive_letter}:\\ and retry as Administrator.'
+        )
 
     try:
         bytes_ret = wintypes.DWORD(0)
-        if not k32.DeviceIoControl(handle, FSCTL_LOCK_VOLUME, None, 0, None, 0, ctypes.byref(bytes_ret), None):
-            raise RuntimeError(f'Volume {drive_letter}: is busy. Close apps using it and retry.')
+        locked = False
+        for attempt in range(4):
+            if k32.DeviceIoControl(handle, FSCTL_LOCK_VOLUME, None, 0, None, 0, ctypes.byref(bytes_ret), None):
+                locked = True
+                break
+            # Force dismount first to invalidate open Explorer/indexer handles, then retry lock.
+            k32.DeviceIoControl(handle, FSCTL_DISMOUNT_VOLUME, None, 0, None, 0, ctypes.byref(bytes_ret), None)
+            time.sleep(0.35 * (attempt + 1))
+
+        if not locked:
+            err = ctypes.get_last_error()
+            raise RuntimeError(
+                f'Volume {drive_letter}: is locked by another process (Win32 error {err}). '
+                f'Close Explorer windows, terminals, or apps using {drive_letter}:\\ and retry.'
+            )
         k32.DeviceIoControl(handle, FSCTL_DISMOUNT_VOLUME, None, 0, None, 0, ctypes.byref(bytes_ret), None)
 
         len_buf = ctypes.c_longlong(0)
@@ -4864,8 +5040,20 @@ def _format_windows_large_fat32(drive_letter, volume_label='XBOX360'):
         total_sectors = len_buf.value // bps
         if total_sectors < 66600:
             raise RuntimeError('Volume is too small for FAT32.')
+        if total_sectors > 0xFFFFFFFF:
+            raise RuntimeError('Volume exceeds the 2 TB FAT32 MBR limit. Create a partition <= 2 TB and retry.')
 
-        spc = 64  # 32KB clusters (optimal for Xbox 360 FAT32 drives up to 2TB)
+        if total_sectors >= 67108864:      # >= 32 GB: 32KB clusters (optimal for Xbox 360 up to 2TB)
+            spc = 64
+        elif total_sectors >= 33554432:    # 16-32 GB: 16KB clusters
+            spc = 32
+        elif total_sectors >= 16777216:    # 8-16 GB: 8KB clusters
+            spc = 16
+        elif total_sectors >= 532480:      # 260 MB-8 GB: 4KB clusters
+            spc = 8
+        else:
+            spc = 1
+
         reserved, num_fats = 32, 2
         tmp1 = total_sectors - reserved
         tmp2 = ((256 * spc) + num_fats) // 2
@@ -4889,10 +5077,14 @@ def _format_windows_large_fat32(drive_letter, volume_label='XBOX360'):
         fsinfo[510:512] = b'\x55\xAA'
 
         def _write_at(offset, data_bytes):
-            k32.SetFilePointerEx(handle, ctypes.c_longlong(offset), None, 0)
+            if not k32.SetFilePointerEx(handle, ctypes.c_longlong(offset), None, 0):
+                raise RuntimeError(f'SetFilePointerEx failed at {offset} (Win32 error {ctypes.get_last_error()}).')
             written = wintypes.DWORD(0)
             if not k32.WriteFile(handle, data_bytes, len(data_bytes), ctypes.byref(written), None):
-                raise RuntimeError(f'WriteFile failed at {offset} (err {k32.GetLastError()}).')
+                raise RuntimeError(f'WriteFile failed at {offset} (Win32 error {ctypes.get_last_error()}).')
+
+        if progress_cb:
+            progress_cb(f'Writing FAT32 boot sectors & allocation tables to {drive_letter}:\\...')
 
         _write_at(0, bytes(reserved * bps))
         _write_at(0, bytes(boot))
@@ -4982,6 +5174,33 @@ def _find_named_subdirs(directory, target_names):
     return matches
 
 
+def _copytree_with_progress(src_dir, dest_dir, ignore_names=None, progress_cb=None, cancel_event=None):
+    """Copy a directory tree with live file-count progress and cancellation support."""
+    ignore_lower = {n.lower() for n in (ignore_names or ())}
+    file_pairs = []
+    for root_d, dirs, files in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d.lower() != '__macosx']
+        rel_dir = os.path.relpath(root_d, src_dir)
+        target_dir = dest_dir if rel_dir == '.' else os.path.join(dest_dir, rel_dir)
+        os.makedirs(target_dir, exist_ok=True)
+        for fn in files:
+            if fn.lower() in ignore_lower or _is_ignorable_dotfile(fn):
+                continue
+            file_pairs.append((os.path.join(root_d, fn), os.path.join(target_dir, fn), fn))
+
+    total = len(file_pairs)
+    last_emit = 0.0
+    for idx, (src_f, dst_f, fn) in enumerate(file_pairs, 1):
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError('Drive build cancelled by user.')
+        shutil.copy2(src_f, dst_f)
+        now = time.monotonic()
+        if progress_cb and (idx == total or idx == 1 or (now - last_emit) >= 0.2):
+            last_emit = now
+            progress_cb(idx, total, fn)
+    return total
+
+
 def build_playable_drive(
     drive_root,
     salvia_console_folders,
@@ -5002,6 +5221,8 @@ def build_playable_drive(
     consoles_json_path='',
     assets_cache_dir='',
     sync_covers=False,
+    progress_cb=None,
+    cancel_event=None,
 ):
     """Full BadBuilder + Salvia + Aurora playable drive builder."""
     local_overrides = local_overrides or {}
@@ -5009,10 +5230,82 @@ def build_playable_drive(
     steps_log = []
     warnings = []
 
+    planned_steps = []
     if format_first:
-        fmt_res = format_drive_fat32(drive_abs, label=volume_label, confirmed=format_confirmed)
+        planned_steps.append('format')
+    planned_steps.append('structure')
+    if exploit in ('abadavatar', 'badupdate'):
+        planned_steps.append('exploit')
+    if bootstrap in ('xeunshackle_max', 'xeunshackle', 'freemyxe'):
+        planned_steps.append('bootstrap')
+    if include_360central:
+        planned_steps.append('360central')
+    if include_aurora:
+        planned_steps.append('aurora')
+    if include_salvia:
+        planned_steps.append('salvia')
+    if include_xexmenu:
+        planned_steps.append('xexmenu')
+    if include_nandflasher:
+        planned_steps.append('nandflasher')
+    if str(local_overrides.get('custom_homebrew', '')).strip().strip('"').strip("'"):
+        planned_steps.append('custom_homebrew')
+    if str(local_overrides.get('system_update', '')).strip().strip('"').strip("'"):
+        planned_steps.append('system_update')
+    if sync_covers and assets_cache_dir and os.path.isdir(assets_cache_dir):
+        planned_steps.append('sync_covers')
+    planned_steps.append('launch_ini')
+
+    total_phases = max(1, len(planned_steps))
+    phase_idx = 0
+
+    def _check_cancel():
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError('Drive build cancelled by user.')
+
+    def _emit(stage, detail='', sub_frac=0.0, log_line=None, cancellable=True):
+        if not progress_cb:
+            return
+        clamped = max(0.0, min(1.0, float(sub_frac or 0.0)))
+        pct = int(round(((max(0, phase_idx - 1) + clamped) / total_phases) * 100.0))
+        pct = max(0, min(100, pct))
+        try:
+            progress_cb({
+                'stage': stage,
+                'detail': detail,
+                'percent': pct,
+                'step_index': phase_idx,
+                'total_steps': total_phases,
+                'log': log_line,
+                'cancellable': cancellable,
+            })
+        except Exception:
+            pass
+
+    def _add_step(msg):
+        steps_log.append(msg)
+        _emit(msg, '', sub_frac=1.0, log_line=msg)
+
+    def _add_warning(msg):
+        warnings.append(msg)
+        _emit('Notice', msg, sub_frac=0.95, log_line=f'Warning: {msg}')
+
+    def _begin_phase(stage, detail='', cancellable=True):
+        nonlocal phase_idx
+        phase_idx = min(total_phases, phase_idx + 1)
+        _emit(stage, detail, sub_frac=0.02, log_line=f'[{phase_idx}/{total_phases}] {stage}', cancellable=cancellable)
+
+    _check_cancel()
+    if format_first:
+        _begin_phase(f'Formatting {drive_abs} as FAT32...', 'Preparing volume and dismounting open handles', cancellable=False)
+        fmt_res = format_drive_fat32(
+            drive_abs,
+            label=volume_label,
+            confirmed=format_confirmed,
+            progress_cb=lambda msg: _emit(f'Formatting {drive_abs} as FAT32...', msg, sub_frac=0.5, log_line=msg, cancellable=False),
+        )
         drive_abs = os.path.abspath(fmt_res['drive'])
-        steps_log.append(f"Formatted {fmt_res['drive']} as FAT32 (label: {fmt_res['label']})")
+        _add_step(f"Formatted {fmt_res['drive']} as FAT32 (label: {fmt_res['label']})")
     elif not os.path.isdir(drive_abs):
         if (
             (sys.platform == 'darwin' and drive_abs.startswith('/Volumes/'))
@@ -5023,75 +5316,146 @@ def build_playable_drive(
                 f"Target drive '{drive_abs}' is not currently connected. Plug in your USB/HDD drive and try again."
             )
 
+    _check_cancel()
+    _begin_phase('Creating Xbox 360 & Salvia folder structure...', f'Initializing {drive_abs}')
     os.makedirs(drive_abs, exist_ok=True)
     cache_root = download_cache_dir or os.path.join(tempfile.gettempdir(), '360central_pkg_cache')
     os.makedirs(cache_root, exist_ok=True)
 
     target = LocalTarget(drive_abs, txbm_config=dict(DEFAULT_TXBM_CONFIG))
     target.init_structure(salvia_console_folders=salvia_console_folders)
-    steps_log.append(
+    _add_step(
         f"Created Apps/Aurora, Apps/Salvia (with {len(salvia_console_folders)} roms/<console> folders), "
         f"BadUpdatePayload, Emulators, Games Xbox, Games Xbox360, Homebrew, Downloads & Content + .txbm"
     )
 
     def _obtain_pkg_zip(pkg_key, override_key=''):
+        _check_cancel()
         spec = BUILDER_REPOS[pkg_key]
         local_zip = str(local_overrides.get(override_key or pkg_key, '')).strip().strip('"').strip("'")
         if local_zip:
             if os.path.isfile(local_zip):
-                steps_log.append(f"Installed {spec['name']} from local zip ({os.path.basename(local_zip)})")
+                _add_step(f"Installed {spec['name']} from local zip ({os.path.basename(local_zip)})")
                 return local_zip
-            warnings.append(
+            _add_warning(
                 f"{spec['name']}: local override file not found ({local_zip}); attempting auto-download."
             )
 
         try:
+            _emit(f"Checking latest release for {spec['name']}...", f"Querying GitHub ({', '.join(spec['repos'])})", sub_frac=0.1)
             url, asset_name, tag = _fetch_latest_github_asset(spec['repos'], asset_hint=spec.get('asset_hint', ''))
+            _check_cancel()
             cached_zip = os.path.join(cache_root, sanitize_folder_name(f"{pkg_key}_{tag}_{asset_name}"))
             if not os.path.isfile(cached_zip):
                 part_zip = cached_zip + '.part'
-                with requests.get(url, stream=True, timeout=120, headers={'User-Agent': '360Central/1.0'}) as resp:
-                    resp.raise_for_status()
-                    with open(part_zip, 'wb') as out_f:
-                        for chunk in resp.iter_content(chunk_size=65536):
-                            if chunk:
+                _emit(f"Downloading {spec['name']}...", f"{asset_name} ({tag or 'latest'})", sub_frac=0.15, log_line=f"Downloading {spec['name']} ({asset_name})...")
+                try:
+                    with requests.get(url, stream=True, timeout=(15, 45), headers={'User-Agent': '360Central/1.0'}) as resp:
+                        resp.raise_for_status()
+                        total_bytes = int(resp.headers.get('Content-Length') or 0)
+                        downloaded = 0
+                        last_emit = 0.0
+                        with open(part_zip, 'wb') as out_f:
+                            for chunk in resp.iter_content(chunk_size=65536):
+                                _check_cancel()
+                                if not chunk:
+                                    continue
                                 out_f.write(chunk)
-                os.replace(part_zip, cached_zip)
-                steps_log.append(f"Downloaded {spec['name']} ({tag or asset_name})")
+                                downloaded += len(chunk)
+                                now = time.monotonic()
+                                if (now - last_emit) >= 0.2:
+                                    last_emit = now
+                                    mb_done = downloaded / (1024 * 1024)
+                                    if total_bytes > 0:
+                                        mb_tot = total_bytes / (1024 * 1024)
+                                        dl_frac = min(1.0, downloaded / total_bytes)
+                                        _emit(
+                                            f"Downloading {spec['name']}...",
+                                            f"{mb_done:.1f} MB / {mb_tot:.1f} MB ({int(dl_frac * 100)}%)",
+                                            sub_frac=0.15 + dl_frac * 0.45,
+                                        )
+                                    else:
+                                        _emit(
+                                            f"Downloading {spec['name']}...",
+                                            f"{mb_done:.1f} MB downloaded",
+                                            sub_frac=0.35,
+                                        )
+                    os.replace(part_zip, cached_zip)
+                except Exception:
+                    try:
+                        if os.path.isfile(part_zip):
+                            os.remove(part_zip)
+                    except OSError:
+                        pass
+                    raise
+                _add_step(f"Downloaded {spec['name']} ({tag or asset_name})")
             else:
-                steps_log.append(f"Reused cached {spec['name']} ({tag or asset_name})")
+                _add_step(f"Reused cached {spec['name']} ({tag or asset_name})")
             return cached_zip
+        except InterruptedError:
+            raise
         except Exception as e:
-            warnings.append(
+            _add_warning(
                 f"{spec['name']}: auto-download unavailable ({e}). Grab manually from {spec['fallback_url']} and use local zip override."
             )
             return None
 
+    def _extract_with_progress(pkg_zip, dest_dir, label):
+        last_emit = [0.0]
+
+        def _on_extract(done, total, fname):
+            now = time.monotonic()
+            if done >= total or (now - last_emit[0]) >= 0.2:
+                last_emit[0] = now
+                frac = min(1.0, done / max(1, total))
+                _emit(
+                    f'Extracting {label}...',
+                    f'{os.path.basename(fname)} ({int(frac * 100)}%)',
+                    sub_frac=0.60 + frac * 0.20,
+                )
+
+        extract_input_archive(pkg_zip, dest_dir, progress_cb=_on_extract, cancel_event=cancel_event)
+
+    def _copy_with_progress(src_dir, dest_dir, label, ignore_names=None):
+        _copytree_with_progress(
+            src_dir,
+            dest_dir,
+            ignore_names=ignore_names,
+            progress_cb=lambda idx, total, fn: _emit(
+                f'Copying {label} to drive...',
+                f'{idx}/{total} files ({fn})',
+                sub_frac=0.80 + (idx / max(1, total)) * 0.19,
+            ),
+            cancel_event=cancel_event,
+        )
+
     def _install_pkg(pkg_key, dest_subdir, override_key='', unwrap_root=True):
+        spec = BUILDER_REPOS[pkg_key]
         pkg_zip = _obtain_pkg_zip(pkg_key, override_key=override_key)
         if not pkg_zip:
             return None
         dest_dir = os.path.join(drive_abs, dest_subdir) if dest_subdir else drive_abs
         os.makedirs(dest_dir, exist_ok=True)
         if not unwrap_root:
-            extract_input_archive(pkg_zip, dest_dir)
+            _extract_with_progress(pkg_zip, dest_dir, spec['name'])
             return dest_dir
         stage = tempfile.mkdtemp(prefix=f'c360_pkg_{pkg_key}_')
         try:
-            extract_input_archive(pkg_zip, stage)
+            _extract_with_progress(pkg_zip, stage, spec['name'])
             src_dir = _unwrap_single_root(stage)
-            shutil.copytree(src_dir, dest_dir, dirs_exist_ok=True)
+            _copy_with_progress(src_dir, dest_dir, spec['name'])
             return dest_dir
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
     def _install_exploit_pkg(pkg_key):
+        spec = BUILDER_REPOS[pkg_key]
         pkg_zip = _obtain_pkg_zip(pkg_key, override_key='exploit')
         if not pkg_zip:
             return
         stage = tempfile.mkdtemp(prefix='c360_exp_')
         try:
-            extract_input_archive(pkg_zip, stage)
+            _extract_with_progress(pkg_zip, stage, spec['name'])
             named = _find_named_subdirs(stage, ('content', 'badupdatepayload'))
             content_dirs = [p for n, p in named if n == 'content']
             payload_dirs = [p for n, p in named if n == 'badupdatepayload']
@@ -5099,18 +5463,19 @@ def build_playable_drive(
             if content_dirs or payload_dirs:
                 if content_dirs:
                     chosen_c = next((p for p in content_dirs if 'rock band blitz' in p.lower()), content_dirs[0])
-                    shutil.copytree(chosen_c, os.path.join(drive_abs, 'Content'), dirs_exist_ok=True)
+                    _copy_with_progress(chosen_c, os.path.join(drive_abs, 'Content'), f"{spec['name']} Content")
                 if payload_dirs:
                     chosen_p = next((p for p in payload_dirs if 'rock band blitz' in p.lower()), payload_dirs[0])
-                    shutil.copytree(chosen_p, os.path.join(drive_abs, 'BadUpdatePayload'), dirs_exist_ok=True)
+                    _copy_with_progress(chosen_p, os.path.join(drive_abs, 'BadUpdatePayload'), f"{spec['name']} Payload")
             else:
                 unwrapped = _unwrap_single_root(stage)
                 dest = drive_abs if pkg_key == 'abadavatar' else os.path.join(drive_abs, 'BadUpdatePayload')
-                shutil.copytree(unwrapped, dest, dirs_exist_ok=True)
+                _copy_with_progress(unwrapped, dest, spec['name'])
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
     def _install_bootstrap_pkg(pkg_key):
+        spec = BUILDER_REPOS[pkg_key]
         pkg_zip = _obtain_pkg_zip(pkg_key, override_key='bootstrap')
         if not pkg_zip:
             return
@@ -5118,14 +5483,10 @@ def build_playable_drive(
         payload_dest = os.path.join(drive_abs, 'BadUpdatePayload')
         os.makedirs(payload_dest, exist_ok=True)
         try:
-            extract_input_archive(pkg_zip, stage)
+            _extract_with_progress(pkg_zip, stage, spec['name'])
             named = _find_named_subdirs(stage, ('badupdatepayload',))
             src_dir = named[0][1] if named else _unwrap_single_root(stage)
-            shutil.copytree(
-                src_dir, payload_dest,
-                ignore=lambda _d, names: [n for n in names if n.lower() == 'launch.ini'],
-                dirs_exist_ok=True,
-            )
+            _copy_with_progress(src_dir, payload_dest, spec['name'], ignore_names=('launch.ini',))
             default_xex = os.path.join(payload_dest, 'default.xex')
             if not os.path.isfile(default_xex):
                 xexs = _find_xex_files(payload_dest)
@@ -5139,9 +5500,13 @@ def build_playable_drive(
             shutil.rmtree(stage, ignore_errors=True)
 
     if exploit in ('abadavatar', 'badupdate'):
+        _check_cancel()
+        _begin_phase(f"Installing exploit ({BUILDER_REPOS[exploit]['name']})...")
         _install_exploit_pkg(exploit)
 
     if bootstrap in ('xeunshackle_max', 'xeunshackle', 'freemyxe'):
+        _check_cancel()
+        _begin_phase(f"Installing bootstrap ({BUILDER_REPOS[bootstrap]['name']})...")
         _install_bootstrap_pkg(bootstrap)
         if bootstrap in ('xeunshackle_max', 'xeunshackle'):
             # Write unattended XeUnshackleConfig.txt so ABadAvatar boots straight into
@@ -5157,7 +5522,7 @@ def build_playable_drive(
             )
             with open(cfg_path, 'w', encoding='utf-8', newline='\r\n') as cf:
                 cf.write(cfg_text)
-            steps_log.append(
+            _add_step(
                 "Configured BadUpdatePayload/XeUnshackleConfig.txt (AutoStartDelay=1.50, PlayVideo=0) "
                 "for seamless hands-free boot into 360Central without pressing BACK"
             )
@@ -5167,6 +5532,8 @@ def build_playable_drive(
     central_xex_rel = f'{dash_rel_win}\\360Central.xex'
     central_installed = False
     if include_360central:
+        _check_cancel()
+        _begin_phase('Setting up 360Central Dashboard...')
         dash_override = (
             str(local_overrides.get('dashboard', '')).strip().strip('"').strip("'")
             or str(local_overrides.get('360central', '')).strip().strip('"').strip("'")
@@ -5189,17 +5556,17 @@ def build_playable_drive(
                     backup_launch_ini=False,
                 )
                 central_installed = True
-                steps_log.append(
+                _add_step(
                     f"Installed 360Central Dashboard ({dres['files_count']} file(s) -> {dash_rel_dir}/)"
                 )
             except Exception as exc:
-                warnings.append(f'360Central Dashboard package install failed ({exc}).')
+                _add_warning(f'360Central Dashboard package install failed ({exc}).')
         else:
             os.makedirs(target.resolve(dash_rel_dir), exist_ok=True)
             cjson = consoles_json_path or os.path.join(repo_dir, 'shared', 'consoles.json')
             if os.path.isfile(cjson):
                 shutil.copy2(cjson, target.resolve(dash_rel_dir, 'consoles.json'))
-            warnings.append(
+            _add_warning(
                 'No local 360Central-Xbox360.zip / 360Central.xex package found yet. '
                 'Build with VS2010 + XDK in the Dashboard card (or select a prebuilt package override) to populate Apps/360Central/360Central.xex.'
             )
@@ -5208,6 +5575,8 @@ def build_playable_drive(
     aurora_rel_win = aurora_rel_dir.replace('/', '\\')
     aurora_xex_rel = f'{aurora_rel_win}\\Aurora.xex'
     if include_aurora:
+        _check_cancel()
+        _begin_phase('Installing Aurora Dashboard...')
         ad = _install_pkg('aurora', aurora_rel_dir, 'aurora')
         if ad:
             xexs = _find_xex_files(ad)
@@ -5221,6 +5590,8 @@ def build_playable_drive(
     hidmouse_rel = ''
     salvia_bridge_mode = 'missing'
     if include_salvia:
+        _check_cancel()
+        _begin_phase('Installing Salvia 360 Retro Emulators...')
         sd = None
         want_direct_boot = (str(salvia_mode or 'direct_boot').strip().lower() == 'direct_boot')
         if want_direct_boot:
@@ -5233,13 +5604,13 @@ def build_playable_drive(
             if chosen_direct_zip:
                 stage = tempfile.mkdtemp(prefix='c360_pkg_salvia_db_')
                 try:
-                    extract_input_archive(chosen_direct_zip, stage)
+                    _extract_with_progress(chosen_direct_zip, stage, 'Salvia 360 Direct-Boot')
                     src_dir = _unwrap_single_root(stage)
                     dest_dir = os.path.join(drive_abs, salvia_rel_dir)
                     os.makedirs(dest_dir, exist_ok=True)
-                    shutil.copytree(src_dir, dest_dir, dirs_exist_ok=True)
+                    _copy_with_progress(src_dir, dest_dir, 'Salvia 360 Direct-Boot')
                     sd = dest_dir
-                    steps_log.append(
+                    _add_step(
                         f'Installed Salvia 360 Direct-Boot package ({os.path.basename(chosen_direct_zip)})'
                     )
                 finally:
@@ -5275,7 +5646,7 @@ def build_playable_drive(
                     except OSError:
                         same_dir = os.path.normcase(os.path.abspath(nested_roms)) == os.path.normcase(os.path.abspath(root_roms))
                     if not same_dir:
-                        shutil.copytree(nested_roms, root_roms, dirs_exist_ok=True)
+                        _copy_with_progress(nested_roms, root_roms, 'Salvia ROM folders')
                         shutil.rmtree(nested_roms, ignore_errors=True)
             for folder in salvia_console_folders:
                 os.makedirs(target.resolve(roms_rel_dir, folder), exist_ok=True)
@@ -5303,21 +5674,23 @@ def build_playable_drive(
             _write_drive_text_file(bridge_manifest_path, json.dumps(bridge_payload, indent=2) + '\n')
 
             if direct_enabled:
-                steps_log.append(
+                _add_step(
                     'Configured Apps/Salvia with Direct-Boot Handoff enabled (zero-menu ROM launch + auto-return to 360Central)'
                 )
             else:
-                steps_log.append(
+                _add_step(
                     'Configured Apps/Salvia in Stock Menu Fallback mode with system/, saves/, states/, cheats/, plugins/, and 40 roms/<console>/ folders'
                 )
                 if want_direct_boot:
-                    warnings.append(
+                    _add_warning(
                         'Salvia Direct-Boot package was not supplied locally, so Stock Salvia was installed in graceful fallback mode. '
                         'Build with salvia-bridge/direct_boot.patch (or select a Salvia Direct-Boot .zip override) for 1-click ROM boot.'
                     )
 
     xexmenu_xex_rel = 'Homebrew\\XeXMenu\\default.xex'
     if include_xexmenu:
+        _check_cancel()
+        _begin_phase('Installing XeXMenu 1.2...')
         xd = _install_pkg('xexmenu', 'Homebrew/XeXMenu', 'xexmenu')
         if xd:
             xexs = _find_xex_files(xd)
@@ -5325,18 +5698,30 @@ def build_playable_drive(
                 xexmenu_xex_rel = 'Homebrew\\XeXMenu\\' + xexs[0].replace('/', '\\')
 
     if include_nandflasher:
+        _check_cancel()
+        _begin_phase('Installing Simple 360 NAND Flasher...')
         _install_pkg('nandflasher', 'Homebrew/Simple360NANDFlasher', 'nandflasher')
 
     custom_hb = str(local_overrides.get('custom_homebrew', '')).strip().strip('"').strip("'")
-    if custom_hb and os.path.isfile(custom_hb):
-        hb_name = sanitize_folder_name(Path(custom_hb).stem)
-        extract_input_archive(custom_hb, target.resolve('Homebrew', hb_name))
-        steps_log.append(f'Installed custom homebrew into Homebrew/{hb_name}')
+    if custom_hb:
+        _check_cancel()
+        _begin_phase('Installing custom homebrew package...')
+        if os.path.isfile(custom_hb):
+            hb_name = sanitize_folder_name(Path(custom_hb).stem)
+            _extract_with_progress(custom_hb, target.resolve('Homebrew', hb_name), f'Homebrew/{hb_name}')
+            _add_step(f'Installed custom homebrew into Homebrew/{hb_name}')
+        else:
+            _add_warning(f'Custom homebrew file not found: {custom_hb}')
 
     sys_upd = str(local_overrides.get('system_update', '')).strip().strip('"').strip("'")
-    if sys_upd and os.path.isfile(sys_upd):
-        extract_input_archive(sys_upd, os.path.join(drive_abs, '$SystemUpdate'))
-        steps_log.append('Extracted 2.0.17559.0 $SystemUpdate to drive root')
+    if sys_upd:
+        _check_cancel()
+        _begin_phase('Extracting $SystemUpdate package...')
+        if os.path.isfile(sys_upd):
+            _extract_with_progress(sys_upd, os.path.join(drive_abs, '$SystemUpdate'), '$SystemUpdate')
+            _add_step('Extracted 2.0.17559.0 $SystemUpdate to drive root')
+        else:
+            _add_warning(f'$SystemUpdate file not found: {sys_upd}')
 
     default_xex = {
         '360central': central_xex_rel,
@@ -5348,10 +5733,24 @@ def build_playable_drive(
     target.save_txbm()
 
     if sync_covers and assets_cache_dir and os.path.isdir(assets_cache_dir):
-        cov_res = sync_covers_to_target(target, assets_cache_dir)
-        steps_log.append(
+        _check_cancel()
+        _begin_phase('Syncing cover art cache to drive...')
+        cov_res = sync_covers_to_target(
+            target,
+            assets_cache_dir,
+            progress_cb=lambda idx, total, fn: _emit(
+                'Syncing cover art cache to drive...',
+                f'{idx}/{total} covers ({fn})',
+                sub_frac=idx / max(1, total),
+            ),
+            cancel_event=cancel_event,
+        )
+        _add_step(
             f"Synced {cov_res['copied']} cover asset(s) to {cov_res['dest_rel']}/ ({cov_res['skipped']} already up-to-date)"
         )
+
+    _check_cancel()
+    _begin_phase('Writing launch.ini configuration...')
     plugin_rel_disk = os.path.join(drive_abs, dash_rel_dir, '360CentralPlugin.xex')
     plugin2_line = (
         f"plugin2 = Usb:\\{dash_rel_win}\\360CentralPlugin.xex"
@@ -5387,7 +5786,7 @@ def build_playable_drive(
         "",
     ]
     _write_drive_text_file(os.path.join(drive_abs, 'launch.ini'), '\n'.join(launch_lines))
-    steps_log.append(f'Wrote launch.ini (Default = Usb:\\{default_xex})')
+    _add_step(f'Wrote launch.ini (Default = Usb:\\{default_xex})')
 
     return {
         'success': True,
@@ -6059,7 +6458,7 @@ def _target_dashlaunch_prefix(target):
     return 'Usb:'
 
 
-def sync_covers_to_target(target, assets_cache_dir):
+def sync_covers_to_target(target, assets_cache_dir, progress_cb=None, cancel_event=None):
     """Copy already-prefetched desktop covers/icons/backdrops from cache/assets/ into
     Apps/360Central/cache/assets/ on either a LocalTarget or FTPTarget so the Xbox 360
     dashboard boots with full boxart immediately.
@@ -6092,32 +6491,46 @@ def sync_covers_to_target(target, assets_cache_dir):
     copied = 0
     skipped = 0
     total_bytes = 0
+    total_files = len(files)
+    last_emit = 0.0
 
     if isinstance(target, LocalTarget):
         dest_abs = target.resolve(dest_rel)
         os.makedirs(dest_abs, exist_ok=True)
-        for src_full, dest_name, fsize in files:
+        for idx, (src_full, dest_name, fsize) in enumerate(files, 1):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError('Drive build cancelled by user.')
             dst_full = os.path.join(dest_abs, dest_name)
             if os.path.isfile(dst_full) and os.path.getsize(dst_full) == fsize:
                 skipped += 1
-                continue
-            shutil.copy2(src_full, dst_full)
-            copied += 1
-            total_bytes += fsize
+            else:
+                shutil.copy2(src_full, dst_full)
+                copied += 1
+                total_bytes += fsize
+            now = time.monotonic()
+            if progress_cb and (idx == total_files or idx == 1 or (now - last_emit) >= 0.2):
+                last_emit = now
+                progress_cb(idx, total_files, dest_name)
     else:
         existing_remote = set(n.lower() for n in target.list_names(dest_rel))
         ftp = target._connect()
         try:
             remote_dir = target._remote_path(dest_rel)
             target._ensure_remote_dir(ftp, remote_dir)
-            for src_full, dest_name, fsize in files:
+            for idx, (src_full, dest_name, fsize) in enumerate(files, 1):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError('Drive build cancelled by user.')
                 if dest_name.lower() in existing_remote:
                     skipped += 1
-                    continue
-                with open(src_full, 'rb') as f:
-                    ftp.storbinary(f'STOR {remote_dir}/{dest_name}', f, blocksize=65536)
-                copied += 1
-                total_bytes += fsize
+                else:
+                    with open(src_full, 'rb') as f:
+                        ftp.storbinary(f'STOR {remote_dir}/{dest_name}', f, blocksize=65536)
+                    copied += 1
+                    total_bytes += fsize
+                now = time.monotonic()
+                if progress_cb and (idx == total_files or idx == 1 or (now - last_emit) >= 0.2):
+                    last_emit = now
+                    progress_cb(idx, total_files, dest_name)
         finally:
             try:
                 ftp.quit()

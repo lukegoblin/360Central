@@ -3403,6 +3403,37 @@ def api_import_cancel(job_id):
 
 # ============ Drive Builder, Formatter & Original Xbox HddX Compatibility ============
 
+drive_build_jobs = {}
+drive_build_lock = threading.Lock()
+drive_build_cancel_events = {}
+
+
+def _serialize_drive_build_job(job):
+    started_mono = job.get('_started_mono', 0.0)
+    finished_mono = job.get('_finished_mono')
+    if started_mono:
+        end_t = finished_mono if finished_mono is not None else time.monotonic()
+        elapsed_sec = max(0, int(round(end_t - started_mono)))
+    else:
+        elapsed_sec = 0
+    return {
+        'job_id': job['id'],
+        'id': job['id'],
+        'status': job['status'],
+        'drive_path': job.get('drive_path', ''),
+        'stage': job.get('stage', ''),
+        'detail': job.get('detail', ''),
+        'percent': job.get('percent', 0),
+        'cancellable': bool(job.get('cancellable', True)),
+        'started_at': job.get('started_at'),
+        'completed_at': job.get('completed_at'),
+        'elapsed_sec': elapsed_sec,
+        'logs': list(job.get('logs') or []),
+        'result': job.get('result'),
+        'error': job.get('error', ''),
+    }
+
+
 @app.route('/api/drive/inspect', methods=['POST'])
 def api_drive_inspect():
     auth_err = require_session()
@@ -3424,7 +3455,60 @@ def api_drive_inspect():
         'needs_fat32_format': not x360.is_fat32_filesystem(fs),
         'total_bytes': usage.total,
         'free_bytes': usage.free,
+        'is_windows': sys.platform == 'win32',
+        'is_admin': x360.is_windows_admin(),
+        'is_frozen': IS_FROZEN,
     })
+
+
+@app.route('/api/drive/build/active', methods=['GET'])
+def api_drive_build_active():
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with drive_build_lock:
+        active = next(
+            (j for j in drive_build_jobs.values() if j.get('status') in ('running', 'cancelling')),
+            None,
+        )
+        if not active:
+            return jsonify({'active': False, 'job': None})
+        return jsonify({'active': True, 'job': _serialize_drive_build_job(active)})
+
+
+@app.route('/api/drive/build/<job_id>', methods=['GET'])
+def api_drive_build_status(job_id):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with drive_build_lock:
+        job = drive_build_jobs.get(job_id)
+        if not job:
+            return jsonify({'error': 'Drive build job not found.'}), 404
+        return jsonify(_serialize_drive_build_job(job))
+
+
+@app.route('/api/drive/build/<job_id>/cancel', methods=['POST'])
+def api_drive_build_cancel(job_id):
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    with drive_build_lock:
+        job = drive_build_jobs.get(job_id)
+        if not job:
+            return jsonify({'error': 'Drive build job not found.'}), 404
+        if job.get('status') not in ('running', 'cancelling'):
+            return jsonify({'success': True, 'status': job.get('status')})
+        ev = drive_build_cancel_events.get(job_id)
+        if ev:
+            ev.set()
+        job['status'] = 'cancelling'
+        if not job.get('cancellable', True):
+            job['detail'] = 'Waiting for active format step to finish before cancelling...'
+        else:
+            job['detail'] = 'Cancelling drive build...'
+        job['logs'].append('Cancellation requested by user...')
+    return jsonify({'success': True, 'status': 'cancelling'})
 
 
 @app.route('/api/drive/build', methods=['POST'])
@@ -3437,72 +3521,275 @@ def api_drive_build():
     if not drive_path:
         return jsonify({'error': 'Select a USB drive or external HDD first.'}), 400
 
+    format_first = bool(data.get('format_first', False))
+    format_confirmed = bool(data.get('format_confirmed', False))
+
+    # Immediate pre-flight validation so errors fail instantaneously before spawning a job
+    if format_first:
+        if not format_confirmed:
+            return jsonify({'error': 'Format confirmation is required before wiping a drive.'}), 400
+        safe, target_info = x360.is_safe_formattable_drive(drive_path)
+        if not safe:
+            return jsonify({'error': target_info}), 400
+        if sys.platform == 'win32' and not x360.is_windows_admin():
+            if IS_FROZEN:
+                return jsonify({
+                    'error': 'Formatting on Windows requires Administrator privileges. Right-click 360Central.exe and select "Run as administrator" (or choose "Restart as Administrator" from the system tray icon).'
+                }), 403
+            return jsonify({
+                'error': 'Formatting on Windows requires Administrator privileges. Restart your terminal as Administrator and run `python app.py`.'
+            }), 403
+
     raw_overrides = data.get('local_overrides') or {}
     cleaned_overrides = {
         k: clean_user_path(v) for k, v in raw_overrides.items()
     } if isinstance(raw_overrides, dict) else {}
 
-    try:
-        res = x360.build_playable_drive(
-            drive_root=drive_path,
-            salvia_console_folders=SALVIA_CONSOLE_FOLDERS,
-            format_first=bool(data.get('format_first', False)),
-            format_confirmed=bool(data.get('format_confirmed', False)),
-            volume_label=str(data.get('volume_label', 'XBOX360')),
-            exploit=str(data.get('exploit', 'abadavatar')),
-            bootstrap=str(data.get('bootstrap', 'xeunshackle_max')),
-            include_360central=bool(data.get('include_360central', True)),
-            include_aurora=bool(data.get('include_aurora', False)),
-            include_salvia=bool(data.get('include_salvia', True)),
-            salvia_mode=str(data.get('salvia_mode', 'direct_boot')),
-            include_xexmenu=bool(data.get('include_xexmenu', True)),
-            include_nandflasher=bool(data.get('include_nandflasher', False)),
-            default_boot=str(data.get('default_boot', '360central')),
-            local_overrides=cleaned_overrides,
-            download_cache_dir=PKG_CACHE_DIR,
-            consoles_json_path=_resolve_shared_consoles_json_path(),
-            assets_cache_dir=ASSETS_CACHE_DIR,
-            sync_covers=bool(data.get('sync_covers', True)),
+    with drive_build_lock:
+        active = next(
+            (j for j in drive_build_jobs.values() if j.get('status') in ('running', 'cancelling')),
+            None,
         )
-        if data.get('include_salvia_bios', True) and bool(data.get('include_salvia', True)):
-            bios_target = x360.LocalTarget(res['drive_root'])
-            local_bios_override = cleaned_overrides.get('salvia_bios', '')
-            if local_bios_override and os.path.exists(local_bios_override):
-                try:
-                    bres = x360.install_salvia_bios_from_local(bios_target, local_bios_override, only_missing=True)
-                    inst = bres.get('installed') or []
-                    bst = bres.get('status') or {}
-                    res['steps'].append(
-                        f"Salvia BIOS Updater (local pack): installed {len(inst)} BIOS file(s) ({bst.get('present_count', 0)}/{bst.get('total_count', 0)} ready)"
-                    )
-                    res['bios_status'] = bst
-                except Exception as bexc:
-                    res.setdefault('warnings', []).append(f'Salvia local BIOS import skipped: {bexc}')
-            else:
-                try:
-                    bios_query = str(data.get('bios_query') or '').strip()
-                    run_salvia_bios_updater_job(bios_target, get_current_ia_session(), custom_query=bios_query, overwrite=False)
-                    with bios_updater_lock:
-                        bst = dict(bios_updater_state.get('status') or {})
-                        inst = list(bios_updater_state.get('installed') or [])
-                        berr = str(bios_updater_state.get('error') or '')
-                    if berr:
-                        res.setdefault('warnings', []).append(f'Salvia BIOS Updater warning: {berr}')
-                    else:
-                        res['steps'].append(
-                            f"Salvia BIOS Updater (Internet Archive): installed {len(inst)} BIOS file(s) ({bst.get('present_count', 0)}/{bst.get('total_count', 0)} ready)"
-                        )
-                    res['bios_status'] = bst
-                except Exception as bexc:
-                    res.setdefault('warnings', []).append(f'Salvia BIOS Updater skipped: {bexc}')
+        if active:
+            payload = _serialize_drive_build_job(active)
+            payload['reused'] = True
+            return jsonify(payload), 202
 
-        if data.get('auto_map_paths', True):
-            map_all_paths_to_drive(res['drive_root'])
-            res['steps'].append('Auto-mapped all 360Central download & library paths to this drive')
-        return jsonify(res)
-    except Exception as e:
-        logger.exception("Drive build failed")
-        return jsonify({'error': str(e)}), 400
+        # Keep bounded history of finished jobs
+        if len(drive_build_jobs) > 20:
+            finished_ids = [jid for jid, j in drive_build_jobs.items() if j.get('status') not in ('running', 'cancelling')]
+            for old_id in finished_ids[:-10]:
+                drive_build_jobs.pop(old_id, None)
+                drive_build_cancel_events.pop(old_id, None)
+
+        job_id = uuid.uuid4().hex[:12]
+        cancel_ev = threading.Event()
+        now_mono = time.monotonic()
+        job = {
+            'id': job_id,
+            'status': 'running',
+            'drive_path': drive_path,
+            'stage': 'Starting Drive Builder...',
+            'detail': f'Target: {drive_path}',
+            'percent': 1,
+            'cancellable': not format_first,
+            'started_at': datetime.now().isoformat(),
+            'completed_at': None,
+            '_started_mono': now_mono,
+            '_finished_mono': None,
+            'logs': [f'Starting playable drive build for {drive_path}...'],
+            'result': None,
+            'error': '',
+        }
+        drive_build_jobs[job_id] = job
+        drive_build_cancel_events[job_id] = cancel_ev
+
+    include_salvia = bool(data.get('include_salvia', True))
+    include_salvia_bios = bool(data.get('include_salvia_bios', True)) and include_salvia
+    bios_query = str(data.get('bios_query') or '').strip()
+    auto_map_paths = bool(data.get('auto_map_paths', True))
+    ia_sess = get_current_ia_session() if include_salvia_bios else None
+
+    build_kwargs = dict(
+        drive_root=drive_path,
+        salvia_console_folders=SALVIA_CONSOLE_FOLDERS,
+        format_first=format_first,
+        format_confirmed=format_confirmed,
+        volume_label=str(data.get('volume_label', 'XBOX360')),
+        exploit=str(data.get('exploit', 'abadavatar')),
+        bootstrap=str(data.get('bootstrap', 'xeunshackle_max')),
+        include_360central=bool(data.get('include_360central', True)),
+        include_aurora=bool(data.get('include_aurora', False)),
+        include_salvia=include_salvia,
+        salvia_mode=str(data.get('salvia_mode', 'direct_boot')),
+        include_xexmenu=bool(data.get('include_xexmenu', True)),
+        include_nandflasher=bool(data.get('include_nandflasher', False)),
+        default_boot=str(data.get('default_boot', '360central')),
+        local_overrides=cleaned_overrides,
+        download_cache_dir=PKG_CACHE_DIR,
+        consoles_json_path=_resolve_shared_consoles_json_path(),
+        assets_cache_dir=ASSETS_CACHE_DIR,
+        sync_covers=bool(data.get('sync_covers', True)),
+    )
+
+    def _update_job(stage=None, detail=None, percent=None, log_line=None, cancellable=None):
+        with drive_build_lock:
+            j = drive_build_jobs.get(job_id)
+            if not j:
+                return
+            if stage is not None:
+                j['stage'] = stage
+            if detail is not None:
+                j['detail'] = detail
+            if percent is not None:
+                j['percent'] = max(0, min(100, int(percent)))
+            if cancellable is not None:
+                j['cancellable'] = bool(cancellable)
+            if log_line:
+                if not j['logs'] or j['logs'][-1] != log_line:
+                    j['logs'].append(str(log_line))
+                    if len(j['logs']) > 250:
+                        j['logs'] = j['logs'][-250:]
+
+    def _worker():
+        core_weight = 78 if include_salvia_bios else 96
+        try:
+            def _on_core_progress(evt):
+                if not isinstance(evt, dict):
+                    return
+                raw_pct = int(evt.get('percent', 0) or 0)
+                scaled_pct = max(1, min(core_weight, int(round((raw_pct / 100.0) * core_weight))))
+                _update_job(
+                    stage=evt.get('stage'),
+                    detail=evt.get('detail', ''),
+                    percent=scaled_pct,
+                    log_line=evt.get('log'),
+                    cancellable=evt.get('cancellable', True),
+                )
+
+            res = x360.build_playable_drive(
+                progress_cb=_on_core_progress,
+                cancel_event=cancel_ev,
+                **build_kwargs,
+            )
+
+            if cancel_ev.is_set():
+                raise InterruptedError('Drive build cancelled by user.')
+
+            if include_salvia_bios:
+                bios_target = x360.LocalTarget(res['drive_root'])
+                local_bios_override = cleaned_overrides.get('salvia_bios', '')
+                if local_bios_override and os.path.exists(local_bios_override):
+                    _update_job(
+                        stage='Installing Salvia 360 BIOS pack...',
+                        detail=os.path.basename(local_bios_override),
+                        percent=85,
+                        log_line=f'Importing local Salvia BIOS pack ({os.path.basename(local_bios_override)})...',
+                        cancellable=True,
+                    )
+                    try:
+                        bres = x360.install_salvia_bios_from_local(bios_target, local_bios_override, only_missing=True)
+                        inst = bres.get('installed') or []
+                        bst = bres.get('status') or {}
+                        step_msg = (
+                            f"Salvia BIOS Updater (local pack): installed {len(inst)} BIOS file(s) "
+                            f"({bst.get('present_count', 0)}/{bst.get('total_count', 0)} ready)"
+                        )
+                        res['steps'].append(step_msg)
+                        res['bios_status'] = bst
+                        _update_job(stage='Salvia BIOS import complete', detail=step_msg, percent=95, log_line=step_msg)
+                    except Exception as bexc:
+                        warn_msg = f'Salvia local BIOS import skipped: {bexc}'
+                        res.setdefault('warnings', []).append(warn_msg)
+                        _update_job(log_line=f'Warning: {warn_msg}')
+                else:
+                    _update_job(
+                        stage='Running Salvia 360 BIOS Updater...',
+                        detail='Searching Internet Archive for missing emulator BIOS files',
+                        percent=80,
+                        log_line='Starting Salvia 360 BIOS Updater (Internet Archive)...',
+                        cancellable=True,
+                    )
+                    try:
+                        def _on_bios_progress(stage_txt, detail_txt='', frac=0.0, log_msg=None):
+                            pct = 80 + int(round(max(0.0, min(1.0, float(frac or 0.0))) * 16))
+                            _update_job(
+                                stage='Salvia 360 BIOS Updater',
+                                detail=stage_txt + (f' — {detail_txt}' if detail_txt else ''),
+                                percent=pct,
+                                log_line=log_msg,
+                                cancellable=True,
+                            )
+
+                        run_salvia_bios_updater_job(
+                            bios_target,
+                            ia_sess,
+                            custom_query=bios_query,
+                            overwrite=False,
+                            cancel_event=cancel_ev,
+                            progress_cb=_on_bios_progress,
+                        )
+                        if cancel_ev.is_set():
+                            raise InterruptedError('Drive build cancelled by user.')
+                        with bios_updater_lock:
+                            bst = dict(bios_updater_state.get('status') or {})
+                            inst = list(bios_updater_state.get('installed') or [])
+                            berr = str(bios_updater_state.get('error') or '')
+                        if berr:
+                            warn_msg = f'Salvia BIOS Updater warning: {berr}'
+                            res.setdefault('warnings', []).append(warn_msg)
+                            _update_job(log_line=f'Warning: {warn_msg}')
+                        else:
+                            step_msg = (
+                                f"Salvia BIOS Updater (Internet Archive): installed {len(inst)} BIOS file(s) "
+                                f"({bst.get('present_count', 0)}/{bst.get('total_count', 0)} ready)"
+                            )
+                            res['steps'].append(step_msg)
+                            _update_job(stage='Salvia BIOS Updater complete', detail=step_msg, percent=96, log_line=step_msg)
+                        res['bios_status'] = bst
+                    except InterruptedError:
+                        raise
+                    except Exception as bexc:
+                        warn_msg = f'Salvia BIOS Updater skipped: {bexc}'
+                        res.setdefault('warnings', []).append(warn_msg)
+                        _update_job(log_line=f'Warning: {warn_msg}')
+
+            if cancel_ev.is_set():
+                raise InterruptedError('Drive build cancelled by user.')
+
+            if auto_map_paths:
+                _update_job(
+                    stage='Mapping 360Central paths...',
+                    detail=res['drive_root'],
+                    percent=98,
+                    log_line=f"Auto-mapping 360Central download & library paths to {res['drive_root']}...",
+                )
+                map_all_paths_to_drive(res['drive_root'])
+                res['steps'].append('Auto-mapped all 360Central download & library paths to this drive')
+
+            with drive_build_lock:
+                j = drive_build_jobs.get(job_id)
+                if j:
+                    j['status'] = 'completed'
+                    j['stage'] = 'Playable drive ready!'
+                    j['detail'] = res['drive_root']
+                    j['percent'] = 100
+                    j['cancellable'] = False
+                    j['completed_at'] = datetime.now().isoformat()
+                    j['_finished_mono'] = time.monotonic()
+                    j['result'] = res
+                    j['logs'].append(f"Build completed successfully: {res['drive_root']}")
+        except InterruptedError as exc:
+            logger.info("Drive build job %s cancelled: %s", job_id, exc)
+            with drive_build_lock:
+                j = drive_build_jobs.get(job_id)
+                if j:
+                    j['status'] = 'cancelled'
+                    j['stage'] = 'Drive build cancelled'
+                    j['detail'] = str(exc)
+                    j['cancellable'] = False
+                    j['completed_at'] = datetime.now().isoformat()
+                    j['_finished_mono'] = time.monotonic()
+                    j['error'] = str(exc)
+                    j['logs'].append('Drive build cancelled.')
+        except Exception as e:
+            logger.exception("Drive build failed")
+            with drive_build_lock:
+                j = drive_build_jobs.get(job_id)
+                if j:
+                    j['status'] = 'error'
+                    j['stage'] = 'Drive build failed'
+                    j['detail'] = str(e)
+                    j['cancellable'] = False
+                    j['completed_at'] = datetime.now().isoformat()
+                    j['_finished_mono'] = time.monotonic()
+                    j['error'] = str(e)
+                    j['logs'].append(f'ERROR: {e}')
+
+    threading.Thread(target=_worker, name=f'DriveBuilder-{job_id}', daemon=True).start()
+    with drive_build_lock:
+        payload = _serialize_drive_build_job(drive_build_jobs[job_id])
+    return jsonify(payload), 202
 
 
 @app.route('/api/og/compat-status', methods=['GET'])
@@ -3648,8 +3935,8 @@ def _resolve_bios_target(drive_path='', create_if_missing=True):
     return build_active_target(create_if_missing=create_if_missing)
 
 
-def _download_single_bios_url(ia_sess, url, dest_local_path, max_bytes=32 * 1024 * 1024):
-    with ia_sess.get(url, stream=True, timeout=(15, 60), allow_redirects=True) as resp:
+def _download_single_bios_url(ia_sess, url, dest_local_path, max_bytes=32 * 1024 * 1024, cancel_event=None):
+    with ia_sess.get(url, stream=True, timeout=(15, 45), allow_redirects=True) as resp:
         if resp.status_code != 200:
             return False
         cl = safe_int(resp.headers.get('Content-Length'), 0)
@@ -3658,6 +3945,8 @@ def _download_single_bios_url(ia_sess, url, dest_local_path, max_bytes=32 * 1024
         written = 0
         with open(dest_local_path, 'wb') as f:
             for chunk in resp.iter_content(chunk_size=65536):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError('Cancelled by user.')
                 if not chunk:
                     continue
                 written += len(chunk)
@@ -3667,7 +3956,15 @@ def _download_single_bios_url(ia_sess, url, dest_local_path, max_bytes=32 * 1024
         return written > 0
 
 
-def run_salvia_bios_updater_job(target, ia_sess, custom_query='', overwrite=False, max_ia_items=6):
+def run_salvia_bios_updater_job(
+    target,
+    ia_sess,
+    custom_query='',
+    overwrite=False,
+    max_ia_items=6,
+    cancel_event=None,
+    progress_cb=None,
+):
     """Search Internet Archive using BIOS keywords, inspect loose files and remote .zip packs,
     and download/install ONLY missing canonical Salvia 360 BIOS files into Apps/Salvia/system/.
     """
@@ -3680,6 +3977,17 @@ def run_salvia_bios_updater_job(target, ia_sess, custom_query='', overwrite=Fals
         if overwrite or not e['present']
     }
 
+    def _check_cancel():
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError('Cancelled by user.')
+
+    def _emit_prog(stage_txt, detail_txt='', frac=0.0, log_msg=None):
+        if progress_cb:
+            try:
+                progress_cb(stage_txt, detail_txt, frac, log_msg)
+            except Exception:
+                pass
+
     def _upd(**kwargs):
         with bios_updater_lock:
             for k, v in kwargs.items():
@@ -3690,6 +3998,7 @@ def run_salvia_bios_updater_job(target, ia_sess, custom_query='', overwrite=Fals
             bios_updater_state['log'].append(msg)
             if len(bios_updater_state['log']) > 80:
                 bios_updater_state['log'] = bios_updater_state['log'][-80:]
+        _emit_prog(bios_updater_state.get('stage') or 'Salvia BIOS Updater', '', 0.0, log_msg=msg)
 
     _upd(
         running=True,
@@ -3706,6 +4015,7 @@ def run_salvia_bios_updater_job(target, ia_sess, custom_query='', overwrite=Fals
     if not missing_canon:
         _log(f'All {before["total_count"]} canonical Salvia BIOS files are already installed!')
         _upd(running=False, stage='Up to date', status=before)
+        _emit_prog('All Salvia BIOS files already present', '', 1.0)
         return
 
     queries = []
@@ -3718,124 +4028,153 @@ def run_salvia_bios_updater_job(target, ia_sess, custom_query='', overwrite=Fals
 
     candidate_items = []
     seen_ids = set()
-    for q in queries:
-        if len(candidate_items) >= max_ia_items:
-            break
-        _upd(stage=f'Searching Internet Archive: "{q}"...')
-        try:
-            res, code = run_ia_search(query=q, console='all', search_type='all', page=1, limit=8, ia_session=ia_sess)
-            if code == 200 and isinstance(res, dict):
-                for it in (res.get('items') or []):
-                    ident = str(it.get('identifier') or '').strip()
-                    if not ident or ident in seen_ids:
-                        continue
-                    seen_ids.add(ident)
-                    candidate_items.append(it)
-                    if len(candidate_items) >= max_ia_items:
-                        break
-        except Exception as exc:
-            _log(f'Search "{q}" skipped: {exc}')
-
-    if not candidate_items:
-        _log('No matching Internet Archive items returned for BIOS keywords.')
-        _upd(running=False, stage='Completed (no matching hosts found)', status=x360.check_salvia_bios_status(target))
-        return
-
-    temp_dir = tempfile.mkdtemp(prefix='c360_bios_upd_')
-    installed_list = []
-    searched_ids = []
     try:
-        for item_meta in candidate_items:
-            if not missing_canon:
+        for q_idx, q in enumerate(queries):
+            _check_cancel()
+            if len(candidate_items) >= max_ia_items:
                 break
-            ident = item_meta['identifier']
-            searched_ids.append(ident)
-            _upd(stage=f'Inspecting {ident} ({len(missing_canon)} BIOS remaining)...', searched_items=list(searched_ids))
+            stage_msg = f'Searching Internet Archive: "{q}"...'
+            _upd(stage=stage_msg)
+            _emit_prog(stage_msg, '', 0.05 + (q_idx / max(1, len(queries))) * 0.15, log_msg=stage_msg)
             try:
-                ia_item = ia_sess.get_item(ident)
-                raw_files = ia_item.files if isinstance(getattr(ia_item, 'files', None), list) else []
+                res, code = run_ia_search(query=q, console='all', search_type='all', page=1, limit=8, ia_session=ia_sess)
+                if code == 200 and isinstance(res, dict):
+                    for it in (res.get('items') or []):
+                        ident = str(it.get('identifier') or '').strip()
+                        if not ident or ident in seen_ids:
+                            continue
+                        seen_ids.add(ident)
+                        candidate_items.append(it)
+                        if len(candidate_items) >= max_ia_items:
+                            break
             except Exception as exc:
-                _log(f'Could not inspect {ident}: {exc}')
-                continue
+                _log(f'Search "{q}" skipped: {exc}')
 
-            zip_candidates = []
-            # Pass 1: Loose BIOS files directly inside the Internet Archive item
-            for fobj in raw_files:
+        if not candidate_items:
+            _log('No matching Internet Archive items returned for BIOS keywords.')
+            _upd(running=False, stage='Completed (no matching hosts found)', status=x360.check_salvia_bios_status(target))
+            return
+
+        temp_dir = tempfile.mkdtemp(prefix='c360_bios_upd_')
+        installed_list = []
+        searched_ids = []
+        total_items = max(1, len(candidate_items))
+        try:
+            for item_idx, item_meta in enumerate(candidate_items):
+                _check_cancel()
                 if not missing_canon:
                     break
-                fname = str(fobj.get('name') or '')
-                if not fname or fobj.get('source') == 'metadata':
-                    continue
-                base_lo = os.path.basename(fname.replace('\\', '/')).lower()
-                spec = lookup.get(base_lo)
-                if spec and spec['filename'].lower() in missing_canon:
-                    sz = safe_int(fobj.get('size'), 0)
-                    if sz > 32 * 1024 * 1024:
-                        continue
-                    url = build_ia_download_url(ident, fname)
-                    local_tmp = os.path.join(temp_dir, spec['filename'])
-                    _upd(stage=f'Downloading {spec["filename"]} from {ident}...')
-                    try:
-                        if _download_single_bios_url(ia_sess, url, local_tmp):
-                            x360.install_salvia_bios_file(target, local_tmp, spec)
-                            missing_canon.pop(spec['filename'].lower(), None)
-                            installed_list.append(spec['filename'])
-                            _log(f'Installed {spec["filename"]} ({spec["console_name"]}) from {ident}')
-                            _upd(installed=list(installed_list), still_missing=sorted([s['filename'] for s in missing_canon.values()]))
-                    except Exception as exc:
-                        _log(f'Failed downloading {spec["filename"]} from {ident}: {exc}')
-                elif base_lo.endswith('.zip'):
-                    sz = safe_int(fobj.get('size'), 0)
-                    if 1024 <= sz <= 512 * 1024 * 1024:
-                        zip_candidates.append(fname)
-
-            # Pass 2: Remotely browse .zip packs inside the IA item and pull ONLY missing BIOS files
-            for zname in zip_candidates[:4]:
-                if not missing_canon:
-                    break
-                _upd(stage=f'Scanning remote ZIP {os.path.basename(zname)} in {ident}...')
+                ident = item_meta['identifier']
+                searched_ids.append(ident)
+                base_frac = 0.20 + (item_idx / total_items) * 0.78
+                stage_msg = f'Inspecting {ident} ({len(missing_canon)} BIOS remaining)...'
+                _upd(stage=stage_msg, searched_items=list(searched_ids))
+                _emit_prog(stage_msg, f'Source {item_idx + 1}/{total_items}', base_frac, log_msg=stage_msg)
                 try:
-                    zinfo = fetch_ia_archive_entries(ident, zname, ia_session=ia_sess)
-                except Exception:
+                    try:
+                        ia_item = ia_sess.get_item(ident, request_kwargs={'timeout': (15, 25)})
+                    except TypeError:
+                        ia_item = ia_sess.get_item(ident)
+                    raw_files = ia_item.files if isinstance(getattr(ia_item, 'files', None), list) else []
+                except Exception as exc:
+                    _log(f'Could not inspect {ident}: {exc}')
                     continue
-                if not zinfo.get('supported'):
-                    continue
-                for entry in (zinfo.get('entries') or []):
+
+                zip_candidates = []
+                # Pass 1: Loose BIOS files directly inside the Internet Archive item
+                for fobj in raw_files:
+                    _check_cancel()
                     if not missing_canon:
                         break
-                    inner = str(entry.get('name') or '')
-                    if not inner or inner.endswith('/'):
+                    fname = str(fobj.get('name') or '')
+                    if not fname or fobj.get('source') == 'metadata':
                         continue
-                    base_lo = os.path.basename(inner.replace('\\', '/')).lower()
+                    base_lo = os.path.basename(fname.replace('\\', '/')).lower()
                     spec = lookup.get(base_lo)
-                    if not spec or spec['filename'].lower() not in missing_canon:
-                        continue
-                    url = build_ia_download_url(ident, f'{zname}/{inner}')
-                    local_tmp = os.path.join(temp_dir, spec['filename'])
-                    _upd(stage=f'Extracting {spec["filename"]} from {os.path.basename(zname)}...')
-                    try:
-                        if _download_single_bios_url(ia_sess, url, local_tmp):
-                            x360.install_salvia_bios_file(target, local_tmp, spec)
-                            missing_canon.pop(spec['filename'].lower(), None)
-                            installed_list.append(spec['filename'])
-                            _log(f'Installed {spec["filename"]} ({spec["console_name"]}) from {ident}/{os.path.basename(zname)}')
-                            _upd(installed=list(installed_list), still_missing=sorted([s['filename'] for s in missing_canon.values()]))
-                    except Exception as exc:
-                        _log(f'Skipped {spec["filename"]} in {zname}: {exc}')
+                    if spec and spec['filename'].lower() in missing_canon:
+                        sz = safe_int(fobj.get('size'), 0)
+                        if sz > 32 * 1024 * 1024:
+                            continue
+                        url = build_ia_download_url(ident, fname)
+                        local_tmp = os.path.join(temp_dir, spec['filename'])
+                        dl_stage = f'Downloading {spec["filename"]} from {ident}...'
+                        _upd(stage=dl_stage)
+                        _emit_prog(dl_stage, f'{len(installed_list)} installed', base_frac)
+                        try:
+                            if _download_single_bios_url(ia_sess, url, local_tmp, cancel_event=cancel_event):
+                                x360.install_salvia_bios_file(target, local_tmp, spec)
+                                missing_canon.pop(spec['filename'].lower(), None)
+                                installed_list.append(spec['filename'])
+                                _log(f'Installed {spec["filename"]} ({spec["console_name"]}) from {ident}')
+                                _upd(installed=list(installed_list), still_missing=sorted([s['filename'] for s in missing_canon.values()]))
+                        except InterruptedError:
+                            raise
+                        except Exception as exc:
+                            _log(f'Failed downloading {spec["filename"]} from {ident}: {exc}')
+                    elif base_lo.endswith('.zip'):
+                        sz = safe_int(fobj.get('size'), 0)
+                        if 1024 <= sz <= 512 * 1024 * 1024:
+                            zip_candidates.append(fname)
 
-        after = x360.check_salvia_bios_status(target)
-        _upd(
-            running=False,
-            stage=f'Finished — installed {len(installed_list)} BIOS file(s) ({after["present_count"]}/{after["total_count"]} ready)',
-            installed=sorted(installed_list),
-            still_missing=sorted([s['filename'] for s in missing_canon.values()]),
-            status=after,
-        )
+                # Pass 2: Remotely browse .zip packs inside the IA item and pull ONLY missing BIOS files
+                for zname in zip_candidates[:4]:
+                    _check_cancel()
+                    if not missing_canon:
+                        break
+                    scan_stage = f'Scanning remote ZIP {os.path.basename(zname)} in {ident}...'
+                    _upd(stage=scan_stage)
+                    _emit_prog(scan_stage, f'{len(missing_canon)} BIOS remaining', base_frac)
+                    try:
+                        zinfo = fetch_ia_archive_entries(ident, zname, ia_session=ia_sess)
+                    except Exception:
+                        continue
+                    if not zinfo.get('supported'):
+                        continue
+                    for entry in (zinfo.get('entries') or []):
+                        _check_cancel()
+                        if not missing_canon:
+                            break
+                        inner = str(entry.get('name') or '')
+                        if not inner or inner.endswith('/'):
+                            continue
+                        base_lo = os.path.basename(inner.replace('\\', '/')).lower()
+                        spec = lookup.get(base_lo)
+                        if not spec or spec['filename'].lower() not in missing_canon:
+                            continue
+                        url = build_ia_download_url(ident, f'{zname}/{inner}')
+                        local_tmp = os.path.join(temp_dir, spec['filename'])
+                        ext_stage = f'Extracting {spec["filename"]} from {os.path.basename(zname)}...'
+                        _upd(stage=ext_stage)
+                        _emit_prog(ext_stage, f'{len(installed_list)} installed', base_frac)
+                        try:
+                            if _download_single_bios_url(ia_sess, url, local_tmp, cancel_event=cancel_event):
+                                x360.install_salvia_bios_file(target, local_tmp, spec)
+                                missing_canon.pop(spec['filename'].lower(), None)
+                                installed_list.append(spec['filename'])
+                                _log(f'Installed {spec["filename"]} ({spec["console_name"]}) from {ident}/{os.path.basename(zname)}')
+                                _upd(installed=list(installed_list), still_missing=sorted([s['filename'] for s in missing_canon.values()]))
+                        except InterruptedError:
+                            raise
+                        except Exception as exc:
+                            _log(f'Skipped {spec["filename"]} in {zname}: {exc}')
+
+            after = x360.check_salvia_bios_status(target)
+            _upd(
+                running=False,
+                stage=f'Finished — installed {len(installed_list)} BIOS file(s) ({after["present_count"]}/{after["total_count"]} ready)',
+                installed=sorted(installed_list),
+                still_missing=sorted([s['filename'] for s in missing_canon.values()]),
+                status=after,
+            )
+            _emit_prog(f'Installed {len(installed_list)} BIOS file(s)', '', 1.0)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+    except InterruptedError:
+        _upd(running=False, stage='Cancelled', error='', status=x360.check_salvia_bios_status(target))
+        raise
     except Exception as exc:
         logger.exception('Salvia BIOS Updater error')
         _upd(running=False, stage='Failed', error=str(exc), status=x360.check_salvia_bios_status(target))
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @app.route('/api/salvia/bios-status', methods=['GET'])
@@ -7835,12 +8174,18 @@ def browse_files_api():
 
 
 def has_active_background_work():
-    """Return True if any download queue items, import/drive deploy jobs, or AI runs are actively running."""
+    """Return True if any download queue items, import/drive deploy jobs, drive builds, or AI runs are actively running."""
     with queue_lock:
         if any(it.get('status') not in ('completed', 'error', 'cancelled', 'paused') for it in DOWNLOAD_QUEUE):
             return True
     with deploy_jobs_lock:
         if any(j.get('status') not in ('completed', 'done', 'error', 'failed', 'cancelled') for j in deploy_jobs.values()):
+            return True
+    with drive_build_lock:
+        if any(j.get('status') in ('running', 'cancelling') for j in drive_build_jobs.values()):
+            return True
+    with bios_updater_lock:
+        if bios_updater_state.get('running'):
             return True
     with ai_runs_lock:
         if any(r.get('status') in ('running', 'cancelling') for r in ai_runs.values()):
@@ -7852,12 +8197,15 @@ def has_active_background_work():
 
 
 def cancel_all_background_work():
-    """Signal all active downloads, deploy jobs, and AI runs to stop cleanly."""
+    """Signal all active downloads, deploy jobs, drive builds, and AI runs to stop cleanly."""
     with queue_lock:
         if _active_item_cancel_event:
             _active_item_cancel_event.set()
     with deploy_jobs_lock:
         for ev in deploy_cancel_events.values():
+            ev.set()
+    with drive_build_lock:
+        for ev in drive_build_cancel_events.values():
             ev.set()
     with ai_runs_lock:
         for ev in ai_cancel_events.values():
