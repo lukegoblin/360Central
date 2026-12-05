@@ -3915,10 +3915,19 @@ bios_updater_state = {
     'status': None,
 }
 
+DEFAULT_BIOS_IA_IDENTIFIERS = [
+    'retroarch_bios',
+    'system_20220722_1130',
+    'retroarch_bios_pack',
+    'retroarch-system',
+    '2019-07-21-retro-arch-libretro-bios',
+    'RetroarchSystemFiles',
+]
+
 DEFAULT_BIOS_IA_QUERIES = [
-    'retroarch bios',
-    'libretro system bios',
-    'retroarch system bios pack',
+    'title:(retroarch AND bios)',
+    'title:(libretro AND bios)',
+    'title:(retroarch AND system)',
 ]
 
 
@@ -3956,17 +3965,37 @@ def _download_single_bios_url(ia_sess, url, dest_local_path, max_bytes=32 * 1024
         return written > 0
 
 
+def _fetch_ia_item_files(ia_sess, ident):
+    """Fetch an Internet Archive item's file list quickly with explicit timeouts."""
+    try:
+        meta_url = f'https://archive.org/metadata/{quote(ident)}'
+        resp = ia_sess.get(meta_url, timeout=(15, 25))
+        if resp.status_code == 200:
+            data = resp.json()
+            files = data.get('files') if isinstance(data, dict) else None
+            if isinstance(files, list):
+                return files
+    except Exception:
+        pass
+    try:
+        ia_item = ia_sess.get_item(ident, request_kwargs={'timeout': (15, 25)})
+    except TypeError:
+        ia_item = ia_sess.get_item(ident)
+    return ia_item.files if isinstance(getattr(ia_item, 'files', None), list) else []
+
+
 def run_salvia_bios_updater_job(
     target,
     ia_sess,
     custom_query='',
     overwrite=False,
-    max_ia_items=6,
+    max_ia_items=10,
     cancel_event=None,
     progress_cb=None,
 ):
-    """Search Internet Archive using BIOS keywords, inspect loose files and remote .zip packs,
-    and download/install ONLY missing canonical Salvia 360 BIOS files into Apps/Salvia/system/.
+    """Inspect verified public Internet Archive BIOS collections (plus keyword search fallback),
+    browse loose files and remote .zip packs, and install ONLY missing canonical Salvia 360 BIOS files
+    into Apps/Salvia/system/.
     """
     lookup = x360._salvia_bios_lookup_map()
     before = x360.check_salvia_bios_status(target)
@@ -4018,163 +4047,226 @@ def run_salvia_bios_updater_job(
         _emit_prog('All Salvia BIOS files already present', '', 1.0)
         return
 
-    queries = []
-    cq = str(custom_query or '').strip()
-    if cq:
-        queries.append(cq)
-    for dq in DEFAULT_BIOS_IA_QUERIES:
-        if dq not in queries:
-            queries.append(dq)
+    bios_cache_dir = os.path.join(PKG_CACHE_DIR, 'salvia_bios')
+    os.makedirs(bios_cache_dir, exist_ok=True)
 
-    candidate_items = []
-    seen_ids = set()
+    installed_list = []
+    searched_ids = []
+    temp_dir = tempfile.mkdtemp(prefix='c360_bios_upd_')
+    total_missing_start = max(1, len(missing_canon))
+
+    def _progress_frac():
+        done = total_missing_start - len(missing_canon)
+        return max(0.05, min(0.98, done / total_missing_start))
+
     try:
-        for q_idx, q in enumerate(queries):
+        # Step 0: Reuse any previously cached BIOS files instantly
+        for canon_lo in list(missing_canon.keys()):
             _check_cancel()
-            if len(candidate_items) >= max_ia_items:
-                break
-            stage_msg = f'Searching Internet Archive: "{q}"...'
-            _upd(stage=stage_msg)
-            _emit_prog(stage_msg, '', 0.05 + (q_idx / max(1, len(queries))) * 0.15, log_msg=stage_msg)
+            spec = missing_canon[canon_lo]
+            cached_path = os.path.join(bios_cache_dir, spec['filename'])
+            if os.path.isfile(cached_path) and os.path.getsize(cached_path) > 0:
+                x360.install_salvia_bios_file(target, cached_path, spec)
+                missing_canon.pop(canon_lo, None)
+                installed_list.append(spec['filename'])
+                _log(f'Installed {spec["filename"]} ({spec["console_name"]}) from local BIOS cache')
+                _upd(installed=list(installed_list), still_missing=sorted([s['filename'] for s in missing_canon.values()]))
+
+        def _process_ia_identifier(ident):
+            if not missing_canon:
+                return
+            _check_cancel()
+            searched_ids.append(ident)
+            stage_msg = f'Inspecting {ident} ({len(missing_canon)} BIOS remaining)...'
+            _upd(stage=stage_msg, searched_items=list(searched_ids))
+            _emit_prog(stage_msg, f'{len(installed_list)}/{total_missing_start} installed', _progress_frac(), log_msg=stage_msg)
             try:
-                res, code = run_ia_search(query=q, console='all', search_type='all', page=1, limit=8, ia_session=ia_sess)
+                raw_files = _fetch_ia_item_files(ia_sess, ident)
+            except Exception as exc:
+                _log(f'Could not inspect {ident}: {exc}')
+                return
+
+            zip_candidates = []
+            # Pass 1: Loose BIOS files directly inside the Internet Archive item
+            for fobj in raw_files:
+                _check_cancel()
+                if not missing_canon:
+                    break
+                fname = str(fobj.get('name') or '')
+                if not fname or fobj.get('source') == 'metadata':
+                    continue
+                base_lo = os.path.basename(fname.replace('\\', '/')).lower()
+                spec = lookup.get(base_lo)
+                if spec and spec['filename'].lower() in missing_canon:
+                    sz = safe_int(fobj.get('size'), 0)
+                    if sz > 32 * 1024 * 1024:
+                        continue
+                    url = build_ia_download_url(ident, fname)
+                    local_tmp = os.path.join(temp_dir, spec['filename'])
+                    dl_stage = f'Downloading {spec["filename"]} from {ident}...'
+                    _upd(stage=dl_stage)
+                    _emit_prog(dl_stage, f'{len(installed_list)}/{total_missing_start} installed', _progress_frac())
+                    try:
+                        if _download_single_bios_url(ia_sess, url, local_tmp, cancel_event=cancel_event):
+                            x360.install_salvia_bios_file(target, local_tmp, spec)
+                            try:
+                                shutil.copy2(local_tmp, os.path.join(bios_cache_dir, spec['filename']))
+                            except OSError:
+                                pass
+                            missing_canon.pop(spec['filename'].lower(), None)
+                            installed_list.append(spec['filename'])
+                            _log(f'Installed {spec["filename"]} ({spec["console_name"]}) from {ident}')
+                            _upd(installed=list(installed_list), still_missing=sorted([s['filename'] for s in missing_canon.values()]))
+                    except InterruptedError:
+                        raise
+                    except Exception as exc:
+                        _log(f'Failed downloading {spec["filename"]} from {ident}: {exc}')
+                elif base_lo.endswith('.zip'):
+                    sz = safe_int(fobj.get('size'), 0)
+                    if 1024 <= sz <= 512 * 1024 * 1024:
+                        zip_candidates.append(fname)
+
+            if not missing_canon or not zip_candidates:
+                return
+
+            # Prioritize BIOS/system zips over unrelated archives
+            def _zip_priority(zn):
+                lo = zn.lower()
+                if any(k in lo for k in ('bios', 'system', 'retroarch')):
+                    return (0, len(zn))
+                return (1, len(zn))
+
+            zip_candidates.sort(key=_zip_priority)
+
+            # Pass 2: Remotely browse .zip packs inside the IA item and pull ONLY missing BIOS files
+            for zname in zip_candidates[:10]:
+                _check_cancel()
+                if not missing_canon:
+                    break
+                scan_stage = f'Scanning remote ZIP {os.path.basename(zname)} in {ident}...'
+                _upd(stage=scan_stage)
+                _emit_prog(scan_stage, f'{len(missing_canon)} BIOS remaining', _progress_frac())
+                try:
+                    zinfo = fetch_ia_archive_entries(ident, zname, ia_session=ia_sess)
+                except Exception:
+                    continue
+                if not zinfo.get('supported'):
+                    continue
+                for entry in (zinfo.get('entries') or []):
+                    _check_cancel()
+                    if not missing_canon:
+                        break
+                    inner = str(entry.get('name') or '')
+                    if not inner or inner.endswith('/'):
+                        continue
+                    base_lo = os.path.basename(inner.replace('\\', '/')).lower()
+                    spec = lookup.get(base_lo)
+                    if not spec or spec['filename'].lower() not in missing_canon:
+                        continue
+                    url = build_ia_download_url(ident, f'{zname}/{inner}')
+                    local_tmp = os.path.join(temp_dir, spec['filename'])
+                    ext_stage = f'Extracting {spec["filename"]} from {os.path.basename(zname)}...'
+                    _upd(stage=ext_stage)
+                    _emit_prog(ext_stage, f'{len(installed_list)}/{total_missing_start} installed', _progress_frac())
+                    try:
+                        if _download_single_bios_url(ia_sess, url, local_tmp, cancel_event=cancel_event):
+                            x360.install_salvia_bios_file(target, local_tmp, spec)
+                            try:
+                                shutil.copy2(local_tmp, os.path.join(bios_cache_dir, spec['filename']))
+                            except OSError:
+                                pass
+                            missing_canon.pop(spec['filename'].lower(), None)
+                            installed_list.append(spec['filename'])
+                            _log(f'Installed {spec["filename"]} ({spec["console_name"]}) from {ident}/{os.path.basename(zname)}')
+                            _upd(installed=list(installed_list), still_missing=sorted([s['filename'] for s in missing_canon.values()]))
+                    except InterruptedError:
+                        raise
+                    except Exception as exc:
+                        _log(f'Skipped {spec["filename"]} in {zname}: {exc}')
+
+        seen_ids = set()
+        cq = str(custom_query or '').strip()
+
+        # Step 1: If user supplied a custom query, search that first
+        if cq and missing_canon:
+            stage_msg = f'Searching Internet Archive: "{cq}"...'
+            _upd(stage=stage_msg)
+            _emit_prog(stage_msg, '', 0.05, log_msg=stage_msg)
+            try:
+                res, code = run_ia_search(query=cq, console='all', search_type='all', page=1, limit=6, ia_session=ia_sess)
                 if code == 200 and isinstance(res, dict):
                     for it in (res.get('items') or []):
+                        if not missing_canon:
+                            break
                         ident = str(it.get('identifier') or '').strip()
                         if not ident or ident in seen_ids:
                             continue
                         seen_ids.add(ident)
-                        candidate_items.append(it)
-                        if len(candidate_items) >= max_ia_items:
-                            break
+                        _process_ia_identifier(ident)
+            except InterruptedError:
+                raise
             except Exception as exc:
-                _log(f'Search "{q}" skipped: {exc}')
+                _log(f'Custom search "{cq}" skipped: {exc}')
 
-        if not candidate_items:
-            _log('No matching Internet Archive items returned for BIOS keywords.')
-            _upd(running=False, stage='Completed (no matching hosts found)', status=x360.check_salvia_bios_status(target))
-            return
+        # Step 2: Check curated, verified public RetroArch BIOS packs (covers 29/29 loose files cleanly)
+        for curated_id in DEFAULT_BIOS_IA_IDENTIFIERS:
+            if not missing_canon:
+                break
+            if curated_id in seen_ids:
+                continue
+            seen_ids.add(curated_id)
+            _process_ia_identifier(curated_id)
 
-        temp_dir = tempfile.mkdtemp(prefix='c360_bios_upd_')
-        installed_list = []
-        searched_ids = []
-        total_items = max(1, len(candidate_items))
-        try:
-            for item_idx, item_meta in enumerate(candidate_items):
+        # Step 3: Fallback targeted BIOS-title keyword search only if anything is still missing
+        if missing_canon:
+            extra_items = []
+            for q in DEFAULT_BIOS_IA_QUERIES:
                 _check_cancel()
+                if len(extra_items) >= max_ia_items:
+                    break
+                stage_msg = f'Searching Internet Archive: "{q}"...'
+                _upd(stage=stage_msg)
+                _emit_prog(stage_msg, f'{len(missing_canon)} BIOS remaining', _progress_frac(), log_msg=stage_msg)
+                try:
+                    res, code = run_ia_search(query=q, console='all', search_type='all', page=1, limit=8, ia_session=ia_sess)
+                    if code == 200 and isinstance(res, dict):
+                        for it in (res.get('items') or []):
+                            ident = str(it.get('identifier') or '').strip()
+                            sz = safe_int(it.get('size'), 0)
+                            # Skip giant multi-100GB ROM megasets during BIOS fallback search
+                            if not ident or ident in seen_ids or sz > 20 * 1024 * 1024 * 1024:
+                                continue
+                            seen_ids.add(ident)
+                            extra_items.append(ident)
+                            if len(extra_items) >= max_ia_items:
+                                break
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    _log(f'Search "{q}" skipped: {exc}')
+
+            for ident in extra_items:
                 if not missing_canon:
                     break
-                ident = item_meta['identifier']
-                searched_ids.append(ident)
-                base_frac = 0.20 + (item_idx / total_items) * 0.78
-                stage_msg = f'Inspecting {ident} ({len(missing_canon)} BIOS remaining)...'
-                _upd(stage=stage_msg, searched_items=list(searched_ids))
-                _emit_prog(stage_msg, f'Source {item_idx + 1}/{total_items}', base_frac, log_msg=stage_msg)
-                try:
-                    try:
-                        ia_item = ia_sess.get_item(ident, request_kwargs={'timeout': (15, 25)})
-                    except TypeError:
-                        ia_item = ia_sess.get_item(ident)
-                    raw_files = ia_item.files if isinstance(getattr(ia_item, 'files', None), list) else []
-                except Exception as exc:
-                    _log(f'Could not inspect {ident}: {exc}')
-                    continue
+                _process_ia_identifier(ident)
 
-                zip_candidates = []
-                # Pass 1: Loose BIOS files directly inside the Internet Archive item
-                for fobj in raw_files:
-                    _check_cancel()
-                    if not missing_canon:
-                        break
-                    fname = str(fobj.get('name') or '')
-                    if not fname or fobj.get('source') == 'metadata':
-                        continue
-                    base_lo = os.path.basename(fname.replace('\\', '/')).lower()
-                    spec = lookup.get(base_lo)
-                    if spec and spec['filename'].lower() in missing_canon:
-                        sz = safe_int(fobj.get('size'), 0)
-                        if sz > 32 * 1024 * 1024:
-                            continue
-                        url = build_ia_download_url(ident, fname)
-                        local_tmp = os.path.join(temp_dir, spec['filename'])
-                        dl_stage = f'Downloading {spec["filename"]} from {ident}...'
-                        _upd(stage=dl_stage)
-                        _emit_prog(dl_stage, f'{len(installed_list)} installed', base_frac)
-                        try:
-                            if _download_single_bios_url(ia_sess, url, local_tmp, cancel_event=cancel_event):
-                                x360.install_salvia_bios_file(target, local_tmp, spec)
-                                missing_canon.pop(spec['filename'].lower(), None)
-                                installed_list.append(spec['filename'])
-                                _log(f'Installed {spec["filename"]} ({spec["console_name"]}) from {ident}')
-                                _upd(installed=list(installed_list), still_missing=sorted([s['filename'] for s in missing_canon.values()]))
-                        except InterruptedError:
-                            raise
-                        except Exception as exc:
-                            _log(f'Failed downloading {spec["filename"]} from {ident}: {exc}')
-                    elif base_lo.endswith('.zip'):
-                        sz = safe_int(fobj.get('size'), 0)
-                        if 1024 <= sz <= 512 * 1024 * 1024:
-                            zip_candidates.append(fname)
-
-                # Pass 2: Remotely browse .zip packs inside the IA item and pull ONLY missing BIOS files
-                for zname in zip_candidates[:4]:
-                    _check_cancel()
-                    if not missing_canon:
-                        break
-                    scan_stage = f'Scanning remote ZIP {os.path.basename(zname)} in {ident}...'
-                    _upd(stage=scan_stage)
-                    _emit_prog(scan_stage, f'{len(missing_canon)} BIOS remaining', base_frac)
-                    try:
-                        zinfo = fetch_ia_archive_entries(ident, zname, ia_session=ia_sess)
-                    except Exception:
-                        continue
-                    if not zinfo.get('supported'):
-                        continue
-                    for entry in (zinfo.get('entries') or []):
-                        _check_cancel()
-                        if not missing_canon:
-                            break
-                        inner = str(entry.get('name') or '')
-                        if not inner or inner.endswith('/'):
-                            continue
-                        base_lo = os.path.basename(inner.replace('\\', '/')).lower()
-                        spec = lookup.get(base_lo)
-                        if not spec or spec['filename'].lower() not in missing_canon:
-                            continue
-                        url = build_ia_download_url(ident, f'{zname}/{inner}')
-                        local_tmp = os.path.join(temp_dir, spec['filename'])
-                        ext_stage = f'Extracting {spec["filename"]} from {os.path.basename(zname)}...'
-                        _upd(stage=ext_stage)
-                        _emit_prog(ext_stage, f'{len(installed_list)} installed', base_frac)
-                        try:
-                            if _download_single_bios_url(ia_sess, url, local_tmp, cancel_event=cancel_event):
-                                x360.install_salvia_bios_file(target, local_tmp, spec)
-                                missing_canon.pop(spec['filename'].lower(), None)
-                                installed_list.append(spec['filename'])
-                                _log(f'Installed {spec["filename"]} ({spec["console_name"]}) from {ident}/{os.path.basename(zname)}')
-                                _upd(installed=list(installed_list), still_missing=sorted([s['filename'] for s in missing_canon.values()]))
-                        except InterruptedError:
-                            raise
-                        except Exception as exc:
-                            _log(f'Skipped {spec["filename"]} in {zname}: {exc}')
-
-            after = x360.check_salvia_bios_status(target)
-            _upd(
-                running=False,
-                stage=f'Finished — installed {len(installed_list)} BIOS file(s) ({after["present_count"]}/{after["total_count"]} ready)',
-                installed=sorted(installed_list),
-                still_missing=sorted([s['filename'] for s in missing_canon.values()]),
-                status=after,
-            )
-            _emit_prog(f'Installed {len(installed_list)} BIOS file(s)', '', 1.0)
-        finally:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+        after = x360.check_salvia_bios_status(target)
+        _upd(
+            running=False,
+            stage=f'Finished — installed {len(installed_list)} BIOS file(s) ({after["present_count"]}/{after["total_count"]} ready)',
+            installed=sorted(installed_list),
+            still_missing=sorted([s['filename'] for s in missing_canon.values()]),
+            status=after,
+        )
+        _emit_prog(f'Installed {len(installed_list)} BIOS file(s) ({after["present_count"]}/{after["total_count"]} ready)', '', 1.0)
     except InterruptedError:
         _upd(running=False, stage='Cancelled', error='', status=x360.check_salvia_bios_status(target))
         raise
     except Exception as exc:
         logger.exception('Salvia BIOS Updater error')
         _upd(running=False, stage='Failed', error=str(exc), status=x360.check_salvia_bios_status(target))
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @app.route('/api/salvia/bios-status', methods=['GET'])
