@@ -12,6 +12,9 @@
 extern "C" {
     DWORD WINAPI XexLoadImage(LPCSTR szXexName, DWORD dwModuleTypeFlags, DWORD dwMinimumVersion, PHANDLE pHandle);
 }
+#elif defined(__XSDK__)
+#include "xsdk/kernel.h"
+typedef uint32_t (*PFN_XexLoadImage)(const char* xex_name, uint32_t module_type_flags, uint32_t min_version, HANDLE* out_handle);
 #endif
 
 namespace c360 {
@@ -253,6 +256,26 @@ bool LoadXbox360TrainerModule(
     HANDLE h_mod = NULL;
     // Flag 8 = XEX_MODULE_FLAG_DLL / resident trainer image load
     DWORD res = XexLoadImage(NormalizeXboxSlashes(trainer_xex_path).c_str(), 8, 0, &h_mod);
+    if (res != 0) {
+        char buf[96];
+        C360_SNPRINTF(buf, sizeof(buf), "XexLoadImage failed (0x%08X) for %s",
+                      static_cast<unsigned int>(res), BaseName(trainer_xex_path).c_str());
+        out_message = buf;
+        return false;
+    }
+    out_message = "Loaded Xbox 360 trainer: " + BaseName(trainer_xex_path);
+    return true;
+#elif defined(__XSDK__)
+    HANDLE krnl = 0;
+    void* proc = NULL;
+    if (XexGetModuleHandle("xboxkrnl.exe", &krnl) != 0 || !krnl ||
+        !NT_SUCCESS(XexGetProcedureAddress(krnl, 0x199, &proc)) || !proc) {
+        out_message = "XexLoadImage kernel export unavailable.";
+        return false;
+    }
+    HANDLE h_mod = 0;
+    PFN_XexLoadImage fn = reinterpret_cast<PFN_XexLoadImage>(proc);
+    uint32_t res = fn(NormalizeXboxSlashes(trainer_xex_path).c_str(), 8, 0, &h_mod);
     if (res != 0) {
         char buf[96];
         C360_SNPRINTF(buf, sizeof(buf), "XexLoadImage failed (0x%08X) for %s",

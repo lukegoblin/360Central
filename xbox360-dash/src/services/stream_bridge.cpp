@@ -26,6 +26,9 @@ typedef SOCKET c360_st_sock_t;
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifdef __XSDK__
+#include "xsdk/thread.h"
+#endif
 #define C360_ST_INVALID (-1)
 #define C360_ST_CLOSE(s) close(s)
 #endif
@@ -257,12 +260,19 @@ bool StreamBridgeClient::EnsureVideoSocket() {
     std::memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
     dst.sin_port = htons(static_cast<unsigned short>(cfg_.video_port > 0 ? cfg_.video_port : kStreamDefaultVideoTcpPort));
+#ifdef __XSDK__
+    if (inet_pton(AF_INET, cfg_.target_ip.c_str(), &dst.sin_addr) != 1) {
+        C360_ST_CLOSE(s);
+        return false;
+    }
+#else
     unsigned long ip = inet_addr(cfg_.target_ip.c_str());
     if (ip == INADDR_NONE) {
         C360_ST_CLOSE(s);
         return false;
     }
     dst.sin_addr.s_addr = ip;
+#endif
 
     if (connect(s, reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst)) != 0) {
         C360_ST_CLOSE(s);
@@ -305,7 +315,13 @@ bool StreamBridgeClient::SendAudioPcmFrame(
     std::memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
     dst.sin_port = htons(static_cast<unsigned short>(cfg_.audio_port > 0 ? cfg_.audio_port : kStreamDefaultAudioUdpPort));
+#ifdef __XSDK__
+    if (inet_pton(AF_INET, cfg_.target_ip.c_str(), &dst.sin_addr) != 1) {
+        return false;
+    }
+#else
     dst.sin_addr.s_addr = inet_addr(cfg_.target_ip.c_str());
+#endif
 
     int sent = sendto(
         audio_sock_,
@@ -349,6 +365,8 @@ bool StreamBridgeClient::SendTestToneBurst(int duration_ms) {
         // Pace at ~4ms per 5.33ms chunk so the chime plays smoothly over Bluetooth without bursting
 #if defined(_XBOX) || defined(_WIN32)
         Sleep(4);
+#elif defined(__XSDK__)
+        xsdk_thread_sleep(4);
 #else
         usleep(4000);
 #endif

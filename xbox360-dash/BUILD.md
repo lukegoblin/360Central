@@ -1,67 +1,71 @@
 # 360Central Xbox 360 Dashboard — Build & Developer Guide (`xbox360-dash/`)
 
-This directory contains the native C++ Xbox 360 dashboard (`360Central.xex`) built with the official Microsoft Xbox 360 SDK (**XDK**) and **Visual Studio 2010**.
+This directory contains the native C++ Xbox 360 dashboard (`360Central.xex`).
 
-> **Legal / Repository Hygiene Notice:** No proprietary Microsoft XDK headers, libraries, or binaries are stored in this repository. Only original C++ source code, project files, and open-source build scripts are committed. You must supply your own local XDK installation via `%XEDK%`.
+It builds **100% clean-room** using the open-source MIT-licensed **[`xenosworks/xsdk`](https://github.com/xenosworks/xsdk)** (recommended — also built automatically by GitHub Actions on every release!) and maintains full backward compatibility with Visual Studio 2010 + Microsoft XDK (`%XEDK%`).
 
----
-
-## Prerequisites (Windows — Local XDK Build)
-
-1. **Visual Studio 2010** (with Visual C++ 2010 & `.NET Framework 4.0` MSBuild at `C:\Windows\Microsoft.NET\Framework\v4.0.30319\MSBuild.exe`).
-2. **Microsoft Xbox 360 SDK (XDK)** installed with the `XEDK` environment variable set (typically `C:\Program Files (x86)\Microsoft Xbox 360 SDK`).
-   - Required tools under `%XEDK%`:
-     - `%XEDK%\bin\win32\imagexex.exe`
-     - `%XEDK%\include\xbox\xtl.h`
-     - Xbox 360 MSBuild platform extensions registered with VS2010.
-3. **Python 3.10+** (used by `scripts/package_dash.py` to validate the XEX2 header and assemble `360Central-Xbox360.zip`).
+> **Legal / Repository Hygiene Notice:** No proprietary Microsoft XDK headers, libraries, or binaries are stored in this repository. Only original C++ source code, GLSL shaders, CMake/project files, and public-domain `stb_image.h` are committed.
 
 ---
 
-## Option 1: One-Click Build from 360Central Desktop App (Windows)
+## For End Users (Zero SDK Needed)
 
-1. Open **360Central** on Windows and navigate to **Drive Builder → Advanced**.
-2. Open **360Central Xbox 360 Dashboard (XDK Build & Deploy)**.
-3. Confirm the toolchain badge reads **XDK Ready** (shows detected `%XEDK%` & `MSBuild.exe`).
-4. Click **Build `360Central.xex`** to compile and package `cache/packages/360Central-Xbox360-local.zip`.
-5. Click **Deploy to Drive** to install `Apps/360Central/` onto your USB/HDD (or active FTP target) without touching existing games or ROMs.
+Every GitHub Release of **360Central** includes a prebuilt **`360Central-Xbox360.zip`** compiled cleanly in GitHub Actions via `xenosworks/xsdk`.
+
+- Open **360Central** on Windows or macOS → **Drive Builder** → keep **360Central Dashboard** checked → click **Build Drive**.
+- 360Central automatically downloads `360Central-Xbox360.zip`, installs `Apps/360Central/360Central.xex`, and configures `launch.ini` so your Xbox 360 boots directly into **360Central**.
 
 ---
 
-## Option 2: Command-Line Build (PowerShell)
+## Recommended: Clean-Room Build with `xenosworks/xsdk` (Linux or Windows WSL2)
 
-```powershell
-# Release build (default) + package into dist\360Central-Xbox360.zip
-.\xbox360-dash\scripts\build_xex.ps1
+### 1. Install `xsdk` Once (Linux or Windows WSL2 Debian/Ubuntu)
 
-# Debug build
-.\xbox360-dash\scripts\build_xex.ps1 -Configuration Debug
+```bash
+sudo apt update
+sudo apt install -y build-essential bison flex texinfo libgmp-dev libmpfr-dev libmpc-dev \
+    curl xz-utils patch python3 cmake ninja-build git
 
-# Custom XEDK path override
-.\xbox360-dash\scripts\build_xex.ps1 -XedkDir "C:\Program Files (x86)\Microsoft Xbox 360 SDK"
+git clone https://github.com/xenosworks/xsdk.git ~/xsdk
+cd ~/xsdk && PREFIX=$HOME/xsdk-gcc WORK=/tmp/xsdk-work JOBS=$(nproc) tools/toolchain/build.sh
+rm -rf /tmp/xsdk-work
+
+git clone --depth 1 --branch xenon https://github.com/xenosworks/glslang-xenon.git ~/glslang-xenon
+cd ~/glslang-xenon && python3 update_glslang_sources.py
+cmake -S ~/glslang-xenon -B ~/glslang-xenon/build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=ON -DSPIRV_SKIP_EXECUTABLES=ON -DGLSLANG_TESTS=OFF
+cmake --build ~/glslang-xenon/build --parallel
+cp ~/glslang-xenon/build/StandAlone/glslang ~/xsdk-gcc/bin/glslang
+
+cd ~/xsdk && PATH="$HOME/xsdk-gcc/bin:$PATH" make -j$(nproc)
 ```
 
+### 2. Compile & Package `360Central.xex`
+
+```bash
+chmod +x xbox360-dash/scripts/build_xsdk.sh
+./xbox360-dash/scripts/build_xsdk.sh
+```
+
+Outputs:
+- `xbox360-dash/build-xsdk/360Central.xex` (valid retail-kernel `XEX2`, Title ID `360C0001`)
+- `dist/360Central-Xbox360.zip` + `.sha256`
+- `cache/packages/360Central-Xbox360-local.zip` (picked up automatically by the desktop Drive Builder)
+
+On Windows with WSL2 + `xsdk` installed at `~/xsdk` and `~/xsdk-gcc`, the desktop app automatically detects **`xsdk (WSL2) Ready`** and lets you click **Build `360Central.xex`** directly in the UI.
+
 ---
 
-## Option 3: Visual Studio 2010 IDE
+## Alternative: Local Windows Build with Visual Studio 2010 + XDK
 
-1. Open `xbox360-dash\360CentralDash.sln` in Visual Studio 2010 (includes both `360CentralDash` and the optional resident `360CentralPlugin` Guide/Bluetooth-audio plugin).
-2. Select **`Release | Xbox 360`** (or **`Debug | Xbox 360`**).
-3. Build Solution (`F7`). Outputs are written to `xbox360-dash\Xbox 360\Release\360Central.xex` and `xbox360-plugin\Xbox 360\Release\360CentralPlugin.xex`.
-4. Package for deployment:
-   ```powershell
-   python xbox360-dash\scripts\package_dash.py `
-     --xex "xbox360-dash\Xbox 360\Release\360Central.xex" `
-     --plugin-xex "xbox360-plugin\Xbox 360\Release\360CentralPlugin.xex"
-   ```
+If you already have Visual Studio 2010 and `%XEDK%` installed on Windows:
 
----
+```powershell
+# Release build + package into dist\360Central-Xbox360.zip
+.\xbox360-dash\scripts\build_xex.ps1
+```
 
-## macOS Notes
-
-Microsoft's Xbox 360 XDK compiler (`cl.exe` / `link.exe` / `imagexex.exe` / MSBuild) is Windows-only:
-- **Recommended for macOS users:** Install the prebuilt `360Central-Xbox360.zip` release directly inside **360Central** on macOS (zero SDK needed).
-- **For macOS developers building from source:** Build `360Central.xex` inside a Windows VM (Parallels / VMware Fusion / UTM) or on a Windows PC on your LAN, then select the resulting `.zip`/`.xex` in Drive Builder's local override picker.
+Or open `xbox360-dash\360CentralDash.sln` in Visual Studio 2010 and build **`Release | Xbox 360`**.
 
 ---
 
@@ -69,6 +73,7 @@ Microsoft's Xbox 360 XDK compiler (`cl.exe` / `link.exe` / `imagexex.exe` / MSBu
 
 - **LB / RB:** Switch category filters (All, Xbox 360, XBLA, OG Xbox, Salvia Retro, Favorites, Recent).
 - **A Button:** Launch game (direct-boots Salvia ROMs via `salvia_handoff.json`; multi-disc picker for multi-disc titles).
-- **Y Button:** Open Game Details (Title Updates, DLC, Trainers/Cheats, Multi-Disc, LiNK System Link).
-- **Start:** Open Quick Menu (Library Rescan, Cover Scraper, File Manager, Built-in FTP & SMC Fan Control, DashLaunch & Live Blocking Editor, Themes, PC Companion / Discover, Audio Bluetooth Bridge & Video Stream).
-- **Back:** Toggle Grid / List view or return from overlays.
+- **X Button:** Open Game Details (Title Updates, DLC, Trainers/Cheats, Multi-Disc, LiNK System Link).
+- **Y Button:** Search / On-Screen Keyboard.
+- **Back:** Open Quick Menu (Library Rescan, Cover Scraper, File Manager, Built-in FTP & SMC Fan Control, DashLaunch & Live Blocking Editor, Themes, PC Companion / Discover, Audio Bluetooth Bridge & Video Stream).
+- **Start + Back (held):** Return cleanly to system dashboard.

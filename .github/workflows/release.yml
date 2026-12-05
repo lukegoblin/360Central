@@ -68,8 +68,10 @@ jobs:
           if-no-files-found: error
 
   package-xbox360-assets:
-    name: Package Xbox 360 Assets & Salvia Bridge
+    name: Build Xbox 360 Dashboard (xsdk) & Package Assets
     runs-on: ubuntu-latest
+    env:
+      XSDK_REF: 9e6de98f6b5d737bce0fecd2864edae94bdd2637
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -81,6 +83,47 @@ jobs:
 
       - name: Verify Repository XDK Hygiene & Contracts
         run: python3 scripts/verify_repo_hygiene.py
+
+      - name: Install xsdk build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex texinfo libgmp-dev libmpfr-dev libmpc-dev \
+            curl xz-utils patch python3 cmake ninja-build git
+
+      - name: Restore cached xsdk toolchain & runtime
+        id: xsdk-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/xsdk-gcc
+            ~/xsdk
+          key: xsdk-ubuntu24-${{ env.XSDK_REF }}-v1
+
+      - name: Build xenosworks/xsdk toolchain, glslang-xenon & libxsdk.a (on cache miss)
+        if: steps.xsdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf "$HOME/xsdk" "$HOME/xsdk-gcc" /tmp/xsdk-work /tmp/glslang-xenon
+          git clone https://github.com/xenosworks/xsdk.git "$HOME/xsdk"
+          git -C "$HOME/xsdk" checkout "$XSDK_REF"
+          cd "$HOME/xsdk"
+          PREFIX="$HOME/xsdk-gcc" WORK=/tmp/xsdk-work JOBS="$(nproc)" tools/toolchain/build.sh
+          rm -rf /tmp/xsdk-work
+
+          git clone --depth 1 --branch xenon https://github.com/xenosworks/glslang-xenon.git /tmp/glslang-xenon
+          cd /tmp/glslang-xenon
+          python3 update_glslang_sources.py
+          cmake -S /tmp/glslang-xenon -B /tmp/glslang-xenon/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=ON \
+            -DSPIRV_SKIP_EXECUTABLES=ON -DGLSLANG_TESTS=OFF
+          cmake --build /tmp/glslang-xenon/build --parallel
+          cp /tmp/glslang-xenon/build/StandAlone/glslang "$HOME/xsdk-gcc/bin/glslang"
+          chmod +x "$HOME/xsdk-gcc/bin/glslang"
+          rm -rf /tmp/glslang-xenon
+
+          cd "$HOME/xsdk"
+          PATH="$HOME/xsdk-gcc/bin:$PATH" make -j"$(nproc)" TOOLCHAIN="$HOME/xsdk-gcc/bin/powerpc-xsdk-elf-"
 
       - name: Package Salvia Direct-Boot Source Bridge Archive
         run: |
@@ -95,7 +138,7 @@ jobs:
               zf.write('shared/consoles.json', arcname='shared/consoles.json')
           "
 
-      - name: Package 360Central-Xbox360.zip (if compiled 360Central.xex URL supplied)
+      - name: Compile & Package 360Central-Xbox360.zip (xsdk clean-room build)
         env:
           XEX_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.xbox360_xex_url || '' }}
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
@@ -108,7 +151,13 @@ jobs:
               --cache-copy "" \
               --version "$RELEASE_TAG"
           else
-            echo "No prebuilt 360Central.xex URL provided; desktop Drive Builder supports local XDK one-click build."
+            chmod +x xbox360-dash/scripts/build_xsdk.sh
+            PATH="$HOME/xsdk-gcc/bin:$PATH" ./xbox360-dash/scripts/build_xsdk.sh \
+              --xsdk-root "$HOME/xsdk" \
+              --xsdk-toolchain "$HOME/xsdk-gcc" \
+              --version "$RELEASE_TAG" \
+              --out dist/360Central-Xbox360.zip \
+              --cache-copy ""
           fi
 
       - name: Upload Xbox 360 release assets
@@ -119,7 +168,7 @@ jobs:
             dist/360Central-SalviaBridge-Source.zip
             dist/360Central-Xbox360.zip
             dist/360Central-Xbox360.zip.sha256
-          if-no-files-found: warn
+          if-no-files-found: error
 
   release:
     name: Publish GitHub Release
@@ -158,9 +207,9 @@ jobs:
             cat <<EOF
           Unified release of **${RELEASE_TITLE}** for Windows, macOS, and Xbox 360:
 
-          - **Windows (\`360Central.exe\`)**: Standalone native dark Windows desktop app with embedded WebView2, FAT32 Drive Builder, LAN PC Companion Server, and one-click local XDK build/deploy.
+          - **Windows (\`360Central.exe\`)**: Standalone native dark Windows desktop app with embedded WebView2, FAT32 Drive Builder, LAN PC Companion Server, and automatic \`360Central.xex\` installation.
           - **macOS (\`360Central.dmg\`)**: Native Cocoa + \`WKWebView\` \`.app\` bundle with LAN PC Companion Server and Drive Builder (drag **360Central** to **Applications**; right-click → **Open** on first launch if Gatekeeper prompts).
-          - **Xbox 360 Dashboard & Salvia Bridge**: \`360Central-Xbox360.zip\` (when packaged with compiled \`360Central.xex\`) and \`360Central-SalviaBridge-Source.zip\` (\`direct_boot.patch\` + \`shared/consoles.json\`), plus \`SHA256SUMS.txt\`.
+          - **Xbox 360 Dashboard (\`360Central-Xbox360.zip\`)**: Clean-room native \`360Central.xex\` compiled automatically with open-source [\`xenosworks/xsdk\`](https://github.com/xenosworks/xsdk) (zero proprietary SDK code), ready for BadUpdate / RGH / JTAG consoles, plus \`360Central-SalviaBridge-Source.zip\` and \`SHA256SUMS.txt\`.
           EOF
           } > release_notes.md
 

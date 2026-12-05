@@ -114,6 +114,23 @@ static bool HttpGetText(
     std::memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<unsigned short>(port));
+#ifdef __XSDK__
+    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+        struct addrinfo hints;
+        std::memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo* res = NULL;
+        if (getaddrinfo(host.c_str(), NULL, &hints, &res) != 0 || !res) {
+            C360_SL_CLOSESOCK(sock);
+            out_error = "Could not resolve " + host;
+            return false;
+        }
+        const struct sockaddr_in* resolved = reinterpret_cast<const struct sockaddr_in*>(res->ai_addr);
+        addr.sin_addr = resolved->sin_addr;
+        freeaddrinfo(res);
+    }
+#else
     unsigned long ip = inet_addr(host.c_str());
     if (ip != INADDR_NONE) {
         addr.sin_addr.s_addr = ip;
@@ -144,6 +161,7 @@ static bool HttpGetText(
         std::memcpy(&addr.sin_addr, he->h_addr_list[0], sizeof(addr.sin_addr));
 #endif
     }
+#endif
 
     if (connect(sock, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
         C360_SL_CLOSESOCK(sock);
@@ -228,7 +246,14 @@ bool DiscoverXlinkKaiEngine(
     std::memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
     dst.sin_port = htons(static_cast<unsigned short>(udp_port > 0 ? udp_port : kXlinkKaiDefaultUdpPort));
+#ifdef __XSDK__
+    const char* bcast_str = broadcast_ip.empty() ? "255.255.255.255" : broadcast_ip.c_str();
+    if (inet_pton(AF_INET, bcast_str, &dst.sin_addr) != 1) {
+        dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    }
+#else
     dst.sin_addr.s_addr = inet_addr(broadcast_ip.empty() ? "255.255.255.255" : broadcast_ip.c_str());
+#endif
 
     // Standard XLink Kai LAN discovery packet
     static const char* kProbe = "KAI_CLIENT_DISCOVER;";
@@ -271,7 +296,16 @@ bool DiscoverXlinkKaiEngine(
     }
 
     in_out_status.xlink_engine_found = true;
+#ifdef __XSDK__
+    char ip_buf[32];
+    if (inet_ntop(AF_INET, &from.sin_addr, ip_buf, sizeof(ip_buf))) {
+        in_out_status.xlink_host_ip = ip_buf;
+    } else {
+        in_out_status.xlink_host_ip = "0.0.0.0";
+    }
+#else
     in_out_status.xlink_host_ip = inet_ntoa(from.sin_addr);
+#endif
     in_out_status.xlink_port = ntohs(from.sin_port);
 
     // Extract engine name from JSON or KAI_CLIENT_ENGINE;<name>;<version>

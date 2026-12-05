@@ -145,6 +145,23 @@ static c360_dl_sock_t ConnectTcpHost(const std::string& host, int port, int time
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<unsigned short>(port));
 
+#ifdef __XSDK__
+    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+        struct addrinfo hints;
+        std::memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo* res = NULL;
+        if (getaddrinfo(host.c_str(), NULL, &hints, &res) != 0 || !res) {
+            C360_DL_CLOSESOCK(sock);
+            out_err = "Could not resolve host " + host;
+            return C360_DL_INVALID_SOCK;
+        }
+        const struct sockaddr_in* resolved = reinterpret_cast<const struct sockaddr_in*>(res->ai_addr);
+        addr.sin_addr = resolved->sin_addr;
+        freeaddrinfo(res);
+    }
+#else
     unsigned long ip = inet_addr(host.c_str());
     if (ip != INADDR_NONE) {
         addr.sin_addr.s_addr = ip;
@@ -177,6 +194,7 @@ static c360_dl_sock_t ConnectTcpHost(const std::string& host, int port, int time
         std::memcpy(&addr.sin_addr, he->h_addr_list[0], sizeof(addr.sin_addr));
 #endif
     }
+#endif
 
     if (connect(sock, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
         C360_DL_CLOSESOCK(sock);

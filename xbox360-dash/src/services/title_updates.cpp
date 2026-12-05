@@ -73,6 +73,25 @@ static bool ParseHttpUrl(
 }
 
 static bool ResolveIpv4Address(const std::string& host, u32& out_addr_be) {
+#ifdef __XSDK__
+    struct in_addr direct_in;
+    if (inet_pton(AF_INET, host.c_str(), &direct_in) == 1) {
+        out_addr_be = static_cast<u32>(direct_in.s_addr);
+        return true;
+    }
+    struct addrinfo hints;
+    std::memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(host.c_str(), NULL, &hints, &res) != 0 || !res) {
+        return false;
+    }
+    const struct sockaddr_in* resolved = reinterpret_cast<const struct sockaddr_in*>(res->ai_addr);
+    out_addr_be = static_cast<u32>(resolved->sin_addr.s_addr);
+    freeaddrinfo(res);
+    return true;
+#else
     unsigned long direct = inet_addr(host.c_str());
     if (direct != INADDR_NONE) {
         out_addr_be = static_cast<u32>(direct);
@@ -102,6 +121,7 @@ static bool ResolveIpv4Address(const std::string& host, u32& out_addr_be) {
     std::memcpy(&ip, he->h_addr_list[0], 4);
     out_addr_be = ip;
     return true;
+#endif
 #endif
 }
 

@@ -5322,6 +5322,7 @@ def build_playable_drive(
     sync_covers=False,
     progress_cb=None,
     cancel_event=None,
+    repo_root='',
 ):
     """Full BadBuilder + Salvia + Aurora playable drive builder."""
     local_overrides = local_overrides or {}
@@ -5671,7 +5672,8 @@ def build_playable_drive(
         )
         if dash_override and not os.path.isfile(dash_override):
             _add_warning(f'360Central Dashboard override file not found: {dash_override}')
-        repo_dir = os.path.dirname(os.path.abspath(__file__))
+        repo_dir = repo_root or os.path.dirname(os.path.abspath(__file__))
+        src_root = _resolve_dashboard_source_root(repo_dir) or repo_dir
         dash_candidates = [
             dash_override,
             os.path.join(cache_root, '360Central-Xbox360-local.zip'),
@@ -5682,6 +5684,12 @@ def build_playable_drive(
         if not chosen_dash_pkg:
             # Check if a compiled 360Central-Xbox360.zip asset is published in GitHub Releases
             try:
+                _emit(
+                    'Downloading 360Central Dashboard...',
+                    'Checking latest 360Central release on GitHub',
+                    sub_frac=0.15,
+                    log_line='Checking lukegoblin/360Central releases for 360Central-Xbox360.zip...',
+                )
                 d_url, d_name, d_tag = _fetch_latest_github_asset(
                     ['lukegoblin/360Central'], asset_hint='360central-xbox360', require_hint=True
                 )
@@ -5689,6 +5697,12 @@ def build_playable_drive(
                 if not os.path.isfile(cached_dash) or os.path.getsize(cached_dash) == 0:
                     part_dash = cached_dash + '.part'
                     try:
+                        _emit(
+                            'Downloading 360Central Dashboard...',
+                            f'{d_name} ({d_tag or "latest"})',
+                            sub_frac=0.35,
+                            log_line=f'Downloading {d_name} ({d_tag or "latest"})...',
+                        )
                         with requests.get(d_url, stream=True, timeout=(15, 60), headers={'User-Agent': '360Central/1.0'}) as resp:
                             resp.raise_for_status()
                             with open(part_dash, 'wb') as out_f:
@@ -5706,17 +5720,71 @@ def build_playable_drive(
                         raise
                 if os.path.isfile(cached_dash):
                     chosen_dash_pkg = cached_dash
+                    _add_step(f'Downloaded 360Central Dashboard release ({d_tag or d_name})')
             except InterruptedError:
                 raise
             except Exception:
                 pass
 
-        if chosen_dash_pkg:
+        existing_dash_xex = target.resolve(dash_rel_dir, '360Central.xex')
+        if not chosen_dash_pkg and os.path.isfile(existing_dash_xex):
+            try:
+                with open(existing_dash_xex, 'rb') as xf:
+                    if xf.read(4) == b'XEX2':
+                        central_installed = True
+                        _add_step(f'Found existing 360Central Dashboard on drive ({dash_rel_dir}/360Central.xex)')
+            except OSError:
+                pass
+
+        # Auto-compile 360Central.xex directly during Drive Build when xsdk or XDK is installed
+        if not central_installed and not chosen_dash_pkg:
+            tc = detect_xdk_toolchain(src_root, pkg_cache_dir=cache_root)
+            if tc.get('can_build_locally'):
+                tc_label = (
+                    f"xsdk ({tc.get('xsdk_root', '')})"
+                    if tc.get('toolchain_kind') in ('xsdk', 'xsdk-wsl')
+                    else f"XDK ({tc.get('xedk_dir', '')})"
+                )
+                _emit(
+                    'Compiling 360Central.xex for Xbox 360...',
+                    f"Using {tc_label}",
+                    sub_frac=0.25,
+                    log_line=f"Compiling 360Central.xex via local {tc_label}...",
+                )
+                try:
+                    c_res = compile_dashboard_package(
+                        repo_root=src_root,
+                        cache_root=cache_root,
+                        configuration='Release',
+                        consoles_json_path=consoles_json_path or os.path.join(src_root, 'shared', 'consoles.json'),
+                        log_cb=lambda line: _emit(
+                            'Compiling 360Central.xex for Xbox 360...',
+                            line[:140],
+                            sub_frac=0.55,
+                            log_line=line,
+                        ),
+                        cancel_event=cancel_event,
+                    )
+                    if c_res.get('package_path') and os.path.isfile(c_res['package_path']):
+                        chosen_dash_pkg = c_res['package_path']
+                        _add_step(
+                            f"Compiled 360Central.xex ({c_res.get('xex_size', 0):,} bytes"
+                            + (', + 360CentralPlugin.xex' if c_res.get('plugin_bundled') else '')
+                            + ')'
+                        )
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    _add_warning(f'360Central.xex auto-compile failed: {exc}')
+
+        if central_installed:
+            pass
+        elif chosen_dash_pkg:
             try:
                 dres = deploy_dashboard_package(
                     chosen_dash_pkg,
                     target,
-                    consoles_json_path=consoles_json_path or os.path.join(repo_dir, 'shared', 'consoles.json'),
+                    consoles_json_path=consoles_json_path or os.path.join(src_root, 'shared', 'consoles.json'),
                     set_default_boot=False,
                     backup_launch_ini=False,
                 )
@@ -5728,10 +5796,10 @@ def build_playable_drive(
                 _add_warning(f'360Central Dashboard package install failed ({exc}).')
         else:
             os.makedirs(target.resolve(dash_rel_dir), exist_ok=True)
-            cjson = consoles_json_path or os.path.join(repo_dir, 'shared', 'consoles.json')
+            cjson = consoles_json_path or os.path.join(src_root, 'shared', 'consoles.json')
             if os.path.isfile(cjson):
                 shutil.copy2(cjson, target.resolve(dash_rel_dir, 'consoles.json'))
-            themes_src = os.path.join(repo_dir, 'xbox360-dash', 'themes')
+            themes_src = os.path.join(src_root, 'xbox360-dash', 'themes')
             if os.path.isdir(themes_src):
                 themes_dst = target.resolve(dash_rel_dir, 'themes')
                 os.makedirs(themes_dst, exist_ok=True)
@@ -5739,20 +5807,22 @@ def build_playable_drive(
                     if tf.endswith('.json'):
                         shutil.copy2(os.path.join(themes_src, tf), os.path.join(themes_dst, tf))
             _add_step(
-                f'Prepared {dash_rel_dir}/ config & themes (ready for compiled 360Central.xex when built via VS2010 + XDK)'
+                f'Prepared {dash_rel_dir}/ config & themes'
+            )
+            tc_missing = detect_xdk_toolchain(src_root, pkg_cache_dir=cache_root)
+            _add_warning(
+                f"360Central.xex could not be compiled on this PC yet ({tc_missing.get('note', 'VS2010 + Xbox 360 SDK not detected')}). "
+                f"Install Visual Studio 2010 + Xbox 360 SDK (XDK) so Drive Builder compiles 360Central.xex automatically onto {dash_rel_dir}/, "
+                f"or select a prebuilt 360Central.xex / .zip override."
             )
 
     aurora_rel_dir = target.config.get('aurora_path', 'Apps/Aurora').strip('/')
     aurora_rel_win = aurora_rel_dir.replace('/', '\\')
     aurora_xex_rel = f'{aurora_rel_win}\\Aurora.xex'
     aurora_installed = False
-    need_aurora_fallback = (default_boot == '360central' and not central_installed)
-    if include_aurora or need_aurora_fallback:
+    if include_aurora:
         _check_cancel()
-        if include_aurora:
-            _begin_phase('Installing Aurora Dashboard...')
-        else:
-            _emit('Installing Aurora Dashboard as active boot dashboard...', 'Ensuring drive boots directly into a dashboard', sub_frac=0.2, log_line='Installing Aurora Dashboard as ready-to-boot dashboard...')
+        _begin_phase('Installing Aurora Dashboard...')
         ad = _install_pkg('aurora', aurora_rel_dir, 'aurora')
         if ad:
             xexs = _find_xex_files(ad)
@@ -5929,17 +5999,14 @@ def build_playable_drive(
             _add_warning(f'$SystemUpdate file not found: {sys_upd}')
 
     effective_boot = default_boot if default_boot in ('360central', 'aurora', 'salvia', 'xexmenu') else '360central'
-    if effective_boot == '360central' and not central_installed:
-        if aurora_installed:
-            effective_boot = 'aurora'
-        elif salvia_installed:
-            effective_boot = 'salvia'
+    if effective_boot == '360central' and not central_installed and aurora_installed:
+        effective_boot = 'aurora'
     default_xex = {
         '360central': central_xex_rel,
         'aurora': aurora_xex_rel,
         'salvia': salvia_xex_rel,
         'xexmenu': xexmenu_xex_rel,
-    }.get(effective_boot, aurora_xex_rel if aurora_installed else central_xex_rel)
+    }.get(effective_boot, central_xex_rel)
     target.config['default_dashboard'] = effective_boot
     target.save_txbm()
 
@@ -6101,18 +6168,99 @@ def clean_system_updates_local(target):
 
 # ============ 360Central Native Xbox 360 Dashboard (XDK Toolchain & Deploy) ============
 
+def _resolve_dashboard_source_root(repo_root=''):
+    """Locate the directory containing xbox360-dash/360CentralDash.vcxproj and build_xex.ps1
+    (works both from a source checkout and from a frozen 360Central.exe bundle)."""
+    candidates = []
+    if repo_root:
+        candidates.append(os.path.abspath(repo_root))
+    meipass = getattr(sys, '_MEIPASS', '')
+    if meipass:
+        candidates.append(os.path.abspath(meipass))
+    candidates.append(os.path.dirname(os.path.abspath(__file__)))
+    if getattr(sys, 'frozen', False):
+        candidates.append(os.path.dirname(os.path.abspath(sys.executable)))
+    seen = set()
+    for cand in candidates:
+        norm = os.path.normcase(os.path.abspath(cand))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        dash_dir = os.path.join(cand, 'xbox360-dash')
+        if (
+            os.path.isfile(os.path.join(dash_dir, '360CentralDash.vcxproj'))
+            and os.path.isfile(os.path.join(dash_dir, 'scripts', 'build_xex.ps1'))
+        ):
+            return os.path.abspath(cand)
+    return ''
+
+
+def _detect_xsdk_environment(plat):
+    """Detect open-source xenosworks/xsdk installation (native Linux or Windows WSL2)."""
+    xsdk_root = ''
+    xsdk_toolchain = ''
+    mode = ''
+
+    if plat == 'Linux':
+        r_cand = os.path.expanduser(os.environ.get('XSDK_ROOT', '~/xsdk').strip() or '~/xsdk')
+        t_cand = os.path.expanduser(os.environ.get('XSDK_TOOLCHAIN', '~/xsdk-gcc').strip() or '~/xsdk-gcc')
+        if (
+            os.path.isfile(os.path.join(r_cand, 'cmake', 'xsdk.cmake'))
+            and os.path.isfile(os.path.join(r_cand, 'build', 'libxsdk.a'))
+            and os.path.isfile(os.path.join(t_cand, 'bin', 'powerpc-xsdk-elf-g++'))
+        ):
+            xsdk_root = os.path.abspath(r_cand)
+            xsdk_toolchain = os.path.abspath(t_cand)
+            mode = 'xsdk'
+    elif plat == 'Windows':
+        wsl_bin = shutil.which('wsl.exe') or shutil.which('wsl')
+        if wsl_bin:
+            probe_cmd = (
+                'R="${XSDK_ROOT:-$HOME/xsdk}"; '
+                'T="${XSDK_TOOLCHAIN:-$HOME/xsdk-gcc}"; '
+                'if [ -f "$R/cmake/xsdk.cmake" ] && [ -f "$R/build/libxsdk.a" ] && [ -x "$T/bin/powerpc-xsdk-elf-g++" ]; '
+                'then printf "%s|%s" "$R" "$T"; fi'
+            )
+            try:
+                proc = subprocess.run(
+                    [wsl_bin, '--exec', 'bash', '-lc', probe_cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                    **_win_no_window_kwargs(),
+                )
+                out = (proc.stdout or '').strip()
+                if proc.returncode == 0 and '|' in out:
+                    r_val, t_val = out.split('|', 1)
+                    if r_val and t_val:
+                        xsdk_root = r_val.strip()
+                        xsdk_toolchain = t_val.strip()
+                        mode = 'xsdk-wsl'
+            except Exception:
+                pass
+
+    return mode, xsdk_root, xsdk_toolchain
+
+
 def detect_xdk_toolchain(repo_root, pkg_cache_dir=''):
-    """Inspect host OS for Microsoft Xbox 360 SDK (XDK) + VS2010 MSBuild v4.0
+    """Inspect host OS for open-source xenosworks/xsdk (Linux or Windows WSL2),
+    Microsoft Xbox 360 SDK (XDK) + VS2010 MSBuild v4.0,
     and any locally built 360Central-Xbox360.zip dashboard package.
 
     Never bundles or redistributes proprietary Microsoft SDK files.
     """
     plat = platform.system()
     repo_abs = os.path.abspath(repo_root) if repo_root else ''
-    dash_dir = os.path.join(repo_abs, 'xbox360-dash') if repo_abs else ''
-    vcxproj_path = os.path.join(dash_dir, '360CentralDash.vcxproj')
-    build_script = os.path.join(dash_dir, 'scripts', 'build_xex.ps1')
-    has_source = os.path.isfile(vcxproj_path) and os.path.isfile(build_script)
+    src_root = _resolve_dashboard_source_root(repo_abs)
+    dash_dir = os.path.join(src_root, 'xbox360-dash') if src_root else ''
+    vcxproj_path = os.path.join(dash_dir, '360CentralDash.vcxproj') if dash_dir else ''
+    build_script = os.path.join(dash_dir, 'scripts', 'build_xex.ps1') if dash_dir else ''
+    xsdk_build_script = os.path.join(dash_dir, 'scripts', 'build_xsdk.sh') if dash_dir else ''
+    cmake_lists = os.path.join(dash_dir, 'CMakeLists.txt') if dash_dir else ''
+    has_source = bool(src_root and os.path.isfile(vcxproj_path) and os.path.isfile(build_script))
+    has_xsdk_source = bool(src_root and os.path.isfile(cmake_lists) and os.path.isfile(xsdk_build_script))
+
+    xsdk_mode, xsdk_root, xsdk_toolchain = _detect_xsdk_environment(plat)
 
     xedk_dir = ''
     has_imagexex = False
@@ -6137,8 +6285,8 @@ def detect_xdk_toolchain(repo_root, pkg_cache_dir=''):
             has_imagexex = os.path.isfile(os.path.join(xedk_dir, 'bin', 'win32', 'imagexex.exe'))
             if not has_imagexex:
                 missing.append('imagexex.exe inside %XEDK%\\bin\\win32')
-        else:
-            missing.append('Microsoft Xbox 360 SDK (set %XEDK% or install to Program Files (x86))')
+        elif not xsdk_mode:
+            missing.append('xsdk (WSL2 ~/xsdk + ~/xsdk-gcc) or Microsoft XDK (%XEDK%)')
 
         for cand in (
             r'C:\Windows\Microsoft.NET\Framework\v4.0.30319\MSBuild.exe',
@@ -6147,18 +6295,23 @@ def detect_xdk_toolchain(repo_root, pkg_cache_dir=''):
             if os.path.isfile(cand):
                 msbuild_path = cand
                 break
-        if not msbuild_path:
+        if not msbuild_path and not xsdk_mode:
             missing.append('.NET 4.0 / VS2010 MSBuild.exe')
 
         xbox_props = r'C:\Program Files (x86)\MSBuild\Microsoft.Cpp\v4.0\Platforms\Xbox 360\Microsoft.Cpp.Xbox 360.default.props'
         has_xbox_props = os.path.isfile(xbox_props)
-        if not has_xbox_props:
+        if not has_xbox_props and not xsdk_mode and xedk_dir:
             missing.append('VS2010 Xbox 360 MSBuild platform props (install XDK VS2010 integration)')
 
         if not has_source:
-            missing.append('xbox360-dash/ source tree (clone repo to compile locally)')
+            missing.append('xbox360-dash/ source tree')
+    elif plat == 'Linux':
+        if not xsdk_mode:
+            missing.append('xenosworks/xsdk at ~/xsdk and ~/xsdk-gcc (see xbox360-dash/BUILD.md)')
+        if not has_xsdk_source:
+            missing.append('xbox360-dash/CMakeLists.txt')
     else:
-        missing.append('Windows host required for local XDK compilation (macOS/Linux can deploy prebuilt packages)')
+        missing.append('Prebuilt 360Central-Xbox360.zip auto-downloads from GitHub Releases on macOS (local compile uses Linux/WSL2 xsdk or Windows XDK)')
 
     # Look for existing local dashboard package
     pkg_candidates = []
@@ -6179,38 +6332,293 @@ def detect_xdk_toolchain(repo_root, pkg_cache_dir=''):
                 local_pkg_size = st.st_size
                 local_pkg_mtime = st.st_mtime
 
-    can_build = bool(plat == 'Windows' and xedk_dir and msbuild_path and has_source)
+    can_build_xsdk = bool(xsdk_mode and has_xsdk_source)
+    can_build_xdk = bool(plat == 'Windows' and xedk_dir and msbuild_path and has_source)
+    can_build = can_build_xsdk or can_build_xdk
+    toolchain_kind = xsdk_mode if can_build_xsdk else ('xdk' if can_build_xdk else 'none')
 
-    if can_build:
+    if toolchain_kind == 'xsdk':
+        note = f'Ready to compile clean-room 360Central.xex using open-source xsdk ({xsdk_root}).'
+    elif toolchain_kind == 'xsdk-wsl':
+        note = f'Ready to compile clean-room 360Central.xex using open-source xsdk via WSL2 ({xsdk_root}).'
+    elif toolchain_kind == 'xdk':
         note = f'Ready to compile 360Central.xex using XDK at {xedk_dir}.'
         if not has_xbox_props:
             note += ' (Warning: VS2010 Xbox 360 MSBuild props were not found in default Program Files path.)'
-    elif plat != 'Windows':
-        note = (
-            'Local XDK compilation requires Windows + Visual Studio 2010 + Xbox 360 SDK. '
-            'On macOS/Linux, select a prebuilt 360Central-Xbox360.zip or 360Central.xex to deploy to your drive.'
-        )
     else:
         note = (
-            'XDK toolchain incomplete for local compilation (' + '; '.join(missing) + '). '
-            'See xbox360-dash/BUILD.md, or select a prebuilt 360Central-Xbox360.zip / .xex to deploy.'
+            'No local compiler needed — Drive Builder automatically downloads the prebuilt open-source xsdk '
+            '360Central-Xbox360.zip from GitHub Releases. To build locally from source, install xenosworks/xsdk '
+            '(Linux/WSL2) or VS2010 + XDK (see xbox360-dash/BUILD.md).'
         )
 
     return {
         'platform': plat,
+        'toolchain_kind': toolchain_kind,
         'can_build_locally': can_build,
+        'xsdk_root': xsdk_root,
+        'xsdk_toolchain': xsdk_toolchain,
         'xedk_dir': xedk_dir,
         'has_imagexex': has_imagexex,
         'msbuild_path': msbuild_path,
         'has_xbox_props': has_xbox_props,
-        'has_source': has_source,
-        'build_script': build_script if has_source else '',
+        'has_source': has_source or has_xsdk_source,
+        'source_root': src_root,
+        'build_script': xsdk_build_script if can_build_xsdk else (build_script if has_source else ''),
         'local_package_path': local_pkg,
         'local_package_size': local_pkg_size,
         'local_package_mtime': local_pkg_mtime,
         'missing_requirements': missing,
         'note': note,
     }
+
+
+def _package_compiled_dashboard_zip(
+    xex_path,
+    out_zip,
+    source_root,
+    plugin_xex_path='',
+    consoles_json_path='',
+    dist_copy='',
+):
+    """Validate compiled 360Central.xex (XEX2) and assemble Apps/360Central/ ZIP in pure Python."""
+    if not xex_path or not os.path.isfile(xex_path):
+        raise FileNotFoundError(f'Compiled 360Central.xex not found: {xex_path}')
+    xex_size = os.path.getsize(xex_path)
+    with open(xex_path, 'rb') as xf:
+        hdr = xf.read(min(xex_size, 65536))
+    if hdr[:4] != b'XEX2':
+        raise ValueError(f'Compiled executable has invalid XEX2 header: {xex_path}')
+    xex_meta = parse_xex2_bytes(hdr) or {}
+
+    plugin_bundled = False
+    if plugin_xex_path and os.path.isfile(plugin_xex_path):
+        with open(plugin_xex_path, 'rb') as pf:
+            if pf.read(4) == b'XEX2':
+                plugin_bundled = True
+
+    cjson = consoles_json_path or os.path.join(source_root, 'shared', 'consoles.json')
+    if not os.path.isfile(cjson):
+        meipass = getattr(sys, '_MEIPASS', '')
+        if meipass and os.path.isfile(os.path.join(meipass, 'shared', 'consoles.json')):
+            cjson = os.path.join(meipass, 'shared', 'consoles.json')
+
+    dash_cfg = {
+        'schema_version': 1,
+        'dashboard_name': '360Central',
+        'dashboard_version': '0.0.4',
+        'title_id': xex_meta.get('title_id') or '360C0001',
+        'built_at_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'theme': '360central-dark',
+        'default_view': 'all',
+        'layout_mode': 'grid',
+        'auto_scrape_covers': True,
+        'custom_scan_paths': [],
+        'custom_categories': [],
+        'salvia_handoff_path': 'Apps/Salvia/salvia_handoff.json',
+        'companion': {'enabled': True, 'host': '', 'port': 36001, 'pair_token': ''},
+        'storage_scan_roots': ['Usb0:', 'Usb1:', 'Hdd1:'],
+    }
+    stream_cfg = {
+        'schema_version': 1,
+        'audio_enabled': False,
+        'video_enabled': False,
+        'guide_home_branding': True,
+        'target_ip': '',
+        'audio_port': 36002,
+        'video_port': 36003,
+        'video_fps': 15,
+        'video_width': 640,
+        'video_height': 360,
+    }
+
+    out_abs = os.path.abspath(out_zip)
+    os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+    tmp_zip = out_abs + '.part'
+    themes_dir = os.path.join(source_root, 'xbox360-dash', 'themes')
+    with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(xex_path, arcname='Apps/360Central/360Central.xex')
+        if plugin_bundled:
+            zf.write(plugin_xex_path, arcname='Apps/360Central/360CentralPlugin.xex')
+        if cjson and os.path.isfile(cjson):
+            zf.write(cjson, arcname='Apps/360Central/consoles.json')
+        zf.writestr('Apps/360Central/dashboard.json', (json.dumps(dash_cfg, indent=2) + '\n').encode('utf-8'))
+        zf.writestr('Apps/360Central/stream_config.json', (json.dumps(stream_cfg, indent=2) + '\n').encode('utf-8'))
+        if os.path.isdir(themes_dir):
+            for fn in sorted(os.listdir(themes_dir)):
+                if fn.lower().endswith('.json'):
+                    full_t = os.path.join(themes_dir, fn)
+                    if os.path.isfile(full_t):
+                        zf.write(full_t, arcname=f'Apps/360Central/themes/{fn}')
+    os.replace(tmp_zip, out_abs)
+
+    if dist_copy:
+        try:
+            dist_abs = os.path.abspath(dist_copy)
+            os.makedirs(os.path.dirname(dist_abs), exist_ok=True)
+            if os.path.normcase(dist_abs) != os.path.normcase(out_abs):
+                shutil.copy2(out_abs, dist_abs)
+        except OSError:
+            pass
+
+    return {
+        'package_path': out_abs,
+        'xex_size': xex_size,
+        'title_id': xex_meta.get('title_id') or '360C0001',
+        'plugin_bundled': plugin_bundled,
+    }
+
+
+def _win_path_to_wsl(path_str):
+    abs_p = os.path.abspath(path_str)
+    drive, rest = os.path.splitdrive(abs_p)
+    if drive and len(drive) >= 1:
+        return f"/mnt/{drive[0].lower()}{rest.replace(chr(92), '/')}"
+    return abs_p.replace('\\', '/')
+
+
+def compile_dashboard_package(
+    repo_root,
+    cache_root,
+    configuration='Release',
+    xedk_dir='',
+    consoles_json_path='',
+    log_cb=None,
+    cancel_event=None,
+):
+    """Compile 360Central.xex via open-source xsdk (Linux or Windows WSL2) or local VS2010 + XDK
+    and package Apps/360Central/ into cache_root/360Central-Xbox360-local.zip.
+    Works from both source checkouts and frozen desktop bundles without needing system Python.
+    """
+    tc = detect_xdk_toolchain(repo_root, pkg_cache_dir=cache_root)
+    if not tc['has_source']:
+        raise RuntimeError('xbox360-dash/ source project was not found.')
+    if not tc['can_build_locally'] and not xedk_dir:
+        raise RuntimeError(tc['note'])
+
+    use_xsdk = (tc.get('toolchain_kind') in ('xsdk', 'xsdk-wsl')) and not xedk_dir
+
+    src_root = tc['source_root']
+    work_root = src_root
+    meipass = getattr(sys, '_MEIPASS', '')
+    in_frozen_meipass = bool(meipass and is_within_dir(src_root, meipass, allow_equal=True))
+    if in_frozen_meipass:
+        work_root = os.path.join(cache_root, '_dash_build_src')
+        for sub in ('xbox360-dash', 'xbox360-plugin', 'shared'):
+            src_sub = os.path.join(src_root, sub)
+            dst_sub = os.path.join(work_root, sub)
+            if os.path.isdir(src_sub):
+                shutil.copytree(src_sub, dst_sub, dirs_exist_ok=True)
+
+    if use_xsdk:
+        xsdk_root = tc.get('xsdk_root', '')
+        xsdk_tc = tc.get('xsdk_toolchain', '')
+        if tc.get('toolchain_kind') == 'xsdk-wsl':
+            wsl_bin = shutil.which('wsl.exe') or shutil.which('wsl') or 'wsl.exe'
+            wsl_script = _win_path_to_wsl(os.path.join(work_root, 'xbox360-dash', 'scripts', 'build_xsdk.sh'))
+            wsl_build_dir = _win_path_to_wsl(os.path.join(work_root, 'xbox360-dash', 'build-xsdk'))
+            bash_line = (
+                f'PATH="{xsdk_tc}/bin:$PATH" bash "{wsl_script}" '
+                f'--xsdk-root "{xsdk_root}" --xsdk-toolchain "{xsdk_tc}" '
+                f'--build-dir "{wsl_build_dir}" --skip-package'
+            )
+            cmd = [wsl_bin, '--exec', 'bash', '-lc', bash_line]
+        else:
+            xsdk_script = os.path.join(work_root, 'xbox360-dash', 'scripts', 'build_xsdk.sh')
+            cmd = [
+                'bash', xsdk_script,
+                '--xsdk-root', xsdk_root,
+                '--xsdk-toolchain', xsdk_tc,
+                '--build-dir', os.path.join(work_root, 'xbox360-dash', 'build-xsdk'),
+                '--skip-package',
+            ]
+    else:
+        if tc['platform'] != 'Windows':
+            raise RuntimeError('Local XDK compilation requires Windows with VS2010 + XDK (or Linux/WSL2 xsdk).')
+        build_script = os.path.join(work_root, 'xbox360-dash', 'scripts', 'build_xex.ps1')
+        cmd = [
+            'powershell',
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', build_script,
+            '-Configuration', configuration,
+            '-SkipPackage',
+        ]
+        if xedk_dir:
+            cmd.extend(['-XedkDir', xedk_dir])
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=work_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        **_win_no_window_kwargs(),
+    )
+    tail_lines = []
+    try:
+        if proc.stdout:
+            for raw_line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    proc.terminate()
+                    raise InterruptedError('Dashboard compilation cancelled by user.')
+                line = raw_line.rstrip('\r\n')
+                if not line:
+                    continue
+                tail_lines.append(line)
+                if len(tail_lines) > 60:
+                    tail_lines = tail_lines[-60:]
+                if log_cb:
+                    try:
+                        log_cb(line)
+                    except Exception:
+                        pass
+        exit_code = proc.wait()
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    if exit_code != 0:
+        err_tail = ' | '.join(tail_lines[-4:]) if tail_lines else f'exit code {exit_code}'
+        label = 'xsdk' if use_xsdk else 'XDK'
+        raise RuntimeError(f'{label} build failed (exit {exit_code}): {err_tail}')
+
+    if use_xsdk:
+        dash_out_dir = os.path.join(work_root, 'xbox360-dash', 'build-xsdk')
+        built_xex = os.path.join(dash_out_dir, '360Central.xex')
+        if not os.path.isfile(built_xex):
+            raise FileNotFoundError(f'xsdk build succeeded but compiled 360Central.xex was not found in {dash_out_dir}')
+        built_plug = ''
+    else:
+        dash_out_dir = os.path.join(work_root, 'xbox360-dash', 'Xbox 360', configuration)
+        built_xex = next(
+            (p for p in (
+                os.path.join(dash_out_dir, '360Central.xex'),
+                os.path.join(dash_out_dir, '360CentralDash.xex'),
+            ) if os.path.isfile(p)),
+            '',
+        )
+        if not built_xex:
+            raise FileNotFoundError(f'Build succeeded but compiled 360Central.xex was not found in {dash_out_dir}')
+
+        plug_cand = os.path.join(work_root, 'xbox360-plugin', 'Xbox 360', configuration, '360CentralPlugin.xex')
+        built_plug = plug_cand if os.path.isfile(plug_cand) else ''
+
+    cache_zip = os.path.join(cache_root, '360Central-Xbox360-local.zip')
+    dist_copy = '' if in_frozen_meipass else os.path.join(work_root, 'dist', '360Central-Xbox360.zip')
+    return _package_compiled_dashboard_zip(
+        xex_path=built_xex,
+        out_zip=cache_zip,
+        source_root=work_root,
+        plugin_xex_path=built_plug,
+        consoles_json_path=consoles_json_path,
+        dist_copy=dist_copy,
+    )
 
 
 def _harden_launch_ini_antiban_text(text):
@@ -6886,11 +7294,33 @@ def replace_aurora_with_360central(
     prefix = _target_dashlaunch_prefix(target)
     new_default = f'{prefix}\\{dash_win}\\360Central.xex'
 
-    # 1. Resolve dashboard package (explicit override -> local built cache -> already-installed 360Central.xex)
+    # 1. Resolve dashboard package (explicit override -> local built cache -> GitHub Release -> already-installed)
     pkg_path = str(package_or_xex_path or '').strip().strip('"').strip("'")
     if not pkg_path:
         tc = detect_xdk_toolchain(repo_root, pkg_cache_dir=pkg_cache_dir)
         pkg_path = tc.get('local_package_path', '')
+    if not pkg_path:
+        try:
+            d_url, d_name, d_tag = _fetch_latest_github_asset(
+                ['lukegoblin/360Central'], asset_hint='360central-xbox360', require_hint=True
+            )
+            dl_dir = pkg_cache_dir or os.path.join(tempfile.gettempdir(), '360central_pkg_cache')
+            os.makedirs(dl_dir, exist_ok=True)
+            cached_dash = os.path.join(dl_dir, sanitize_folder_name(f'360central_{d_tag}_{d_name}'))
+            if not os.path.isfile(cached_dash) or os.path.getsize(cached_dash) == 0:
+                part_dash = cached_dash + '.part'
+                with requests.get(d_url, stream=True, timeout=(15, 60), headers={'User-Agent': '360Central/1.0'}) as resp:
+                    resp.raise_for_status()
+                    with open(part_dash, 'wb') as out_f:
+                        for chunk in resp.iter_content(chunk_size=65536):
+                            if chunk:
+                                out_f.write(chunk)
+                os.replace(part_dash, cached_dash)
+            if os.path.isfile(cached_dash):
+                pkg_path = cached_dash
+                steps.append(f'Downloaded 360Central Dashboard release ({d_tag or d_name})')
+        except Exception:
+            pass
 
     already_installed = False
     if is_local:

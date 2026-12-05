@@ -294,7 +294,13 @@ bool CompanionClient::DiscoverHostsOnLan(
     std::memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
     dst.sin_port = htons(static_cast<u16>(udp_port));
+#ifdef __XSDK__
+    if (inet_pton(AF_INET, broadcast_ip.c_str(), &dst.sin_addr) != 1) {
+        dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    }
+#else
     dst.sin_addr.s_addr = inet_addr(broadcast_ip.c_str());
+#endif
 
     const size_t magic_len = std::strlen(kCompanionDiscoverV1);
     sendto(sock, kCompanionDiscoverV1, static_cast<int>(magic_len), 0,
@@ -384,11 +390,20 @@ bool CompanionClient::SendJsonRequest(
         return false;
     }
 
+#ifdef __XSDK__
+    struct in_addr comp_in;
+    if (inet_pton(AF_INET, host_ip_.c_str(), &comp_in) != 1) {
+        out_error = "Invalid Companion IPv4 address: " + host_ip_;
+        return false;
+    }
+    unsigned long ip_be = static_cast<unsigned long>(comp_in.s_addr);
+#else
     unsigned long ip_be = inet_addr(host_ip_.c_str());
     if (ip_be == INADDR_NONE) {
         out_error = "Invalid Companion IPv4 address: " + host_ip_;
         return false;
     }
+#endif
 
     c360_csock_t sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == C360_CSOCK_INVALID) {

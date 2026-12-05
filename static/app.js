@@ -2965,26 +2965,27 @@ class Central360 {
             this.dashToolchain = tc;
 
             if (tc.can_build_locally) {
-                badge.textContent = 'XDK Ready';
+                badge.textContent = tc.toolchain_kind === 'xsdk'
+                    ? 'xsdk Ready'
+                    : (tc.toolchain_kind === 'xsdk-wsl' ? 'xsdk (WSL2) Ready' : 'XDK Ready');
                 badge.className = 'dash-toolchain-badge ready';
                 if (buildBtn) buildBtn.disabled = false;
             } else {
-                badge.textContent = tc.platform === 'Windows' ? 'XDK Not Found' : `${tc.platform} (Deploy Only)`;
-                badge.className = 'dash-toolchain-badge missing';
+                badge.textContent = 'Prebuilt Auto-Download';
+                badge.className = 'dash-toolchain-badge ready';
                 if (buildBtn) buildBtn.disabled = true;
             }
 
             const chips = [
                 `<span class="badge badge-guest">OS: ${this.escapeHtml(tc.platform || 'Unknown')}</span>`,
-                tc.xedk_dir
-                    ? `<span class="status-pill status-completed">XEDK Detected</span>`
-                    : `<span class="status-pill status-cancelled">XEDK Missing</span>`,
-                tc.msbuild_path
-                    ? `<span class="status-pill status-completed">MSBuild v4.0</span>`
-                    : `<span class="status-pill status-cancelled">MSBuild v4.0 Missing</span>`,
+                tc.xsdk_root
+                    ? `<span class="status-pill status-completed">xsdk (${tc.toolchain_kind === 'xsdk-wsl' ? 'WSL2' : 'Linux'})</span>`
+                    : (tc.xedk_dir
+                        ? `<span class="status-pill status-completed">XEDK Detected</span>`
+                        : `<span class="badge badge-guest">Auto-Download Release</span>`),
                 tc.local_package_path
                     ? `<span class="status-pill status-completed">Local Package Ready (${this.formatSize(tc.local_package_size || 0)})</span>`
-                    : `<span class="badge badge-guest">No Local Build Yet</span>`,
+                    : `<span class="badge badge-guest">Uses GitHub Release Package</span>`,
             ];
 
             box.innerHTML = `

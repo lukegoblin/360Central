@@ -37,6 +37,28 @@ static void MountSymbolicLink(const char* drive_link, const char* device_path) {
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <direct.h>
+#elif defined(__XSDK__)
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#include "xsdk/kernel.h"
+
+static void MountSymbolicLink(const char* drive_link, const char* device_path) {
+    char link_buf[64];
+    C360_SNPRINTF(link_buf, sizeof(link_buf), "\\??\\%s", drive_link);
+    ANSI_STRING s_link = {
+        static_cast<uint16_t>(std::strlen(link_buf)),
+        static_cast<uint16_t>(std::strlen(link_buf) + 1),
+        link_buf
+    };
+    ANSI_STRING s_dev = {
+        static_cast<uint16_t>(std::strlen(device_path)),
+        static_cast<uint16_t>(std::strlen(device_path) + 1),
+        device_path
+    };
+    ObCreateSymbolicLink(&s_link, &s_dev);
+}
 #else
 #include <dirent.h>
 #include <sys/stat.h>
@@ -266,6 +288,23 @@ bool DirExists(const std::string& path) {
     std::string norm = NormalizeSlashes(path);
     DWORD attr = GetFileAttributesA(norm.c_str());
     return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+#elif defined(__XSDK__)
+    std::string norm = NormalizeSlashes(path);
+    struct stat st;
+    if (stat(norm.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        return true;
+    }
+    // Fallback for Xbox 360 volume roots (e.g. "Hdd1:/", "Usb0:/")
+    if (!norm.empty() && (norm[norm.size() - 1] == ':' ||
+        (norm.size() >= 2 && norm[norm.size() - 2] == ':' && norm[norm.size() - 1] == '/'))) {
+        std::string probe = norm[norm.size() - 1] == ':' ? (norm + "/") : norm;
+        DIR* dp = opendir(probe.c_str());
+        if (dp) {
+            closedir(dp);
+            return true;
+        }
+    }
+    return false;
 #else
     struct stat st;
     return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
@@ -288,7 +327,7 @@ bool EnsureDir(const std::string& path) {
 #endif
         if (is_sep && accum.size() > min_prefix) {
             std::string sub = accum.substr(0, accum.size() - 1);
-            if (!DirExists(sub)) {
+            if (!sub.empty() && sub[sub.size() - 1] != ':' && !DirExists(sub)) {
 #if defined(_XBOX) || defined(_WIN32)
                 CreateDirectoryA(sub.c_str(), NULL);
 #else
@@ -533,6 +572,14 @@ static void QueryDriveSpace(const std::string& root_path, u64& out_free, u64& ou
         out_free = avail.QuadPart;
         out_total = total.QuadPart;
     }
+#elif defined(__XSDK__)
+    struct statvfs vfs;
+    std::memset(&vfs, 0, sizeof(vfs));
+    if (statvfs(root_path.c_str(), &vfs) == 0) {
+        u64 blk = vfs.f_frsize ? static_cast<u64>(vfs.f_frsize) : static_cast<u64>(vfs.f_bsize);
+        out_free = static_cast<u64>(vfs.f_bavail) * blk;
+        out_total = static_cast<u64>(vfs.f_blocks) * blk;
+    }
 #else
     (void)root_path;
 #endif
@@ -541,7 +588,7 @@ static void QueryDriveSpace(const std::string& root_path, u64& out_free, u64& ou
 void MountStandardDrives(std::vector<MountedDriveInfo>& out_drives, const std::string& win32_override_root) {
     out_drives.clear();
 
-#ifdef _XBOX
+#if defined(_XBOX) || defined(__XSDK__)
     (void)win32_override_root;
     struct DriveMapping {
         const char* mount;
@@ -557,19 +604,38 @@ void MountStandardDrives(std::vector<MountedDriveInfo>& out_drives, const std::s
     };
 
     const size_t count = sizeof(kMappings) / sizeof(kMappings[0]);
+    bool any_available = false;
     for (size_t i = 0; i < count; ++i) {
         MountSymbolicLink(kMappings[i].mount, kMappings[i].device);
         MountedDriveInfo info;
         info.mount_name = kMappings[i].mount;
         info.device_path = kMappings[i].device;
+#ifdef __XSDK__
+        std::string probe_root = info.mount_name + "/";
+#else
         std::string probe_root = info.mount_name + "\\";
+#endif
         info.available = DirExists(probe_root);
         info.has_txbm = info.available && FileExists(probe_root + ".txbm");
         if (info.available) {
+            any_available = true;
             QueryDriveSpace(probe_root, info.free_bytes, info.total_bytes);
         }
         out_drives.push_back(info);
     }
+#ifdef __XSDK__
+    if (!any_available) {
+        MountedDriveInfo game_drv;
+        game_drv.mount_name = "game:";
+        game_drv.device_path = "game:";
+        game_drv.available = DirExists("game:/");
+        game_drv.has_txbm = game_drv.available && FileExists("game:/.txbm");
+        if (game_drv.available) {
+            QueryDriveSpace("game:/", game_drv.free_bytes, game_drv.total_bytes);
+        }
+        out_drives.push_back(game_drv);
+    }
+#endif
 #else
     MountedDriveInfo local_preview;
     std::string root = win32_override_root.empty() ? std::string(".") : NormalizeSlashes(win32_override_root);

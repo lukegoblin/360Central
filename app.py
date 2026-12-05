@@ -3599,7 +3599,7 @@ def api_drive_build():
         exploit=str(data.get('exploit', 'abadavatar')),
         bootstrap=str(data.get('bootstrap', 'xeunshackle_max')),
         include_360central=bool(data.get('include_360central', True)),
-        include_aurora=bool(data.get('include_aurora', True)),
+        include_aurora=bool(data.get('include_aurora', False)),
         include_salvia=include_salvia,
         salvia_mode=str(data.get('salvia_mode', 'direct_boot')),
         include_xexmenu=bool(data.get('include_xexmenu', True)),
@@ -3610,6 +3610,7 @@ def api_drive_build():
         consoles_json_path=_resolve_shared_consoles_json_path(),
         assets_cache_dir=ASSETS_CACHE_DIR,
         sync_covers=bool(data.get('sync_covers', True)),
+        repo_root=BASE_DIR,
     )
 
     def _update_job(stage=None, detail=None, percent=None, log_line=None, cancellable=None):
@@ -4397,56 +4398,36 @@ def api_dashboard_build():
             dash_build_jobs.pop(oldest, None)
         dash_build_jobs[job_id] = job
 
-    build_script = tc['build_script']
-
     def _run_build():
-        cmd = [
-            'powershell',
-            '-NoProfile',
-            '-ExecutionPolicy', 'Bypass',
-            '-File', build_script,
-            '-Configuration', configuration,
-        ]
-        if xedk_override:
-            cmd.extend(['-XedkDir', xedk_override])
+        def _on_line(line):
+            with dash_build_lock:
+                job['logs'].append(line)
+                if len(job['logs']) > 400:
+                    job['logs'] = job['logs'][-400:]
 
         try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=BASE_DIR,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding='utf-8',
-                errors='replace',
-                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000),
+            res = x360.compile_dashboard_package(
+                repo_root=BASE_DIR,
+                cache_root=PKG_CACHE_DIR,
+                configuration=configuration,
+                xedk_dir=xedk_override,
+                consoles_json_path=_resolve_shared_consoles_json_path(),
+                log_cb=_on_line,
             )
-            if proc.stdout:
-                for raw_line in proc.stdout:
-                    line = raw_line.rstrip('\r\n')
-                    if not line:
-                        continue
-                    with dash_build_lock:
-                        job['logs'].append(line)
-                        if len(job['logs']) > 400:
-                            job['logs'] = job['logs'][-400:]
-            exit_code = proc.wait()
-            after_tc = x360.detect_xdk_toolchain(BASE_DIR, pkg_cache_dir=PKG_CACHE_DIR)
             with dash_build_lock:
-                job['exit_code'] = exit_code
+                job['exit_code'] = 0
                 job['completed_at'] = datetime.now().isoformat()
-                if exit_code == 0:
-                    job['status'] = 'completed'
-                    job['package_path'] = after_tc.get('local_package_path', '')
-                    job['logs'].append('Build & packaging succeeded.')
-                else:
-                    job['status'] = 'error'
-                    job['error'] = f'XDK build exited with code {exit_code}. See build log for details.'
+                job['status'] = 'completed'
+                job['package_path'] = res.get('package_path', '')
+                job['logs'].append(
+                    f"Build & packaging succeeded ({res.get('xex_size', 0):,} bytes -> {res.get('package_path', '')})."
+                )
         except Exception as exc:
             logger.exception('XDK dashboard build failed')
             with dash_build_lock:
-                job['status'] = 'error'
+                job['exit_code'] = 1
                 job['completed_at'] = datetime.now().isoformat()
+                job['status'] = 'error'
                 job['error'] = str(exc)
                 job['logs'].append(f'ERROR: {exc}')
 

@@ -526,8 +526,8 @@
                     </div>
 
                     <div class="checks-grid">
-                        <label class="check-label"><input type="checkbox" id="drvIncAurora" checked> Aurora Dashboard (<code>Apps/Aurora</code>)</label>
-                        <label class="check-label"><input type="checkbox" id="drvInc360Central" checked> 360Central Dashboard (<code>Apps/360Central</code>)</label>
+                        <label class="check-label"><input type="checkbox" id="drvInc360Central" checked> 360Central Dashboard (<code>Apps/360Central</code> — auto-downloads/builds <code>360Central.xex</code>)</label>
+                        <label class="check-label"><input type="checkbox" id="drvIncAurora"> Aurora Dashboard (<code>Apps/Aurora</code> — optional fallback)</label>
                         <label class="check-label"><input type="checkbox" id="drvIncSalvia" checked> Salvia 360 Retro Emulators (<code>Apps/Salvia/roms</code>)</label>
                         <label class="check-label"><input type="checkbox" id="drvIncludeBios" checked> Salvia 360 BIOS Updater (auto-downloads missing BIOS files)</label>
                         <label class="check-label"><input type="checkbox" id="drvIncXexMenu" checked> XeXMenu 1.2</label>
@@ -669,10 +669,10 @@
                 <div class="panel-header-row">
                     <div>
                         <div class="dash-panel-title-row">
-                            <h2>360Central Xbox 360 Dashboard (XDK Build &amp; Deploy)</h2>
+                            <h2>360Central Xbox 360 Dashboard (xsdk / XDK Build &amp; Deploy)</h2>
                             <span id="dashToolchainBadge" class="dash-toolchain-badge">Checking toolchain...</span>
                         </div>
-                        <p class="subtitle">Compile <code>xbox360-dash/360Central.xex</code> with your local Microsoft Xbox 360 SDK (VS2010 / XDK) or deploy a prebuilt package into <code>Apps/360Central/</code> without touching existing games, ROMs, or Aurora.</p>
+                        <p class="subtitle">Drive Builder automatically installs the prebuilt open-source <code>xsdk</code> release of <code>360Central.xex</code> (zero SDK required). Developers can also compile locally with open-source <a href="https://github.com/xenosworks/xsdk" target="_blank" rel="noopener">xsdk</a> (Linux/WSL2) or VS2010 + XDK.</p>
                     </div>
                     <button type="button" class="btn btn-sm btn-outline" id="dashCheckToolchainBtn">Check Toolchain</button>
                 </div>
@@ -703,7 +703,7 @@
                 </div>
 
                 <label class="check-label" style="margin-bottom: 12px;">
-                    <input type="checkbox" id="dashSetDefaultBoot">
+                    <input type="checkbox" id="dashSetDefaultBoot" checked>
                     <span>Also set <code>Apps\360Central\360Central.xex</code> as default boot in <code>launch.ini</code> (backs up existing <code>launch.ini</code> to <code>launch.ini.aurora.bak</code> first)</span>
                 </label>
 

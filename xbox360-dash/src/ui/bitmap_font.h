@@ -8,6 +8,8 @@
 #ifdef _XBOX
 #include <xtl.h>
 #include <d3d9.h>
+#elif defined(__XSDK__)
+#include "xsdk/texture.h"
 #endif
 
 namespace c360 {
@@ -23,6 +25,10 @@ public:
     bool Init(IDirect3DDevice9* device);
     void Shutdown();
     IDirect3DTexture9* AtlasTexture() const { return atlas_; }
+#elif defined(__XSDK__)
+    bool Init();
+    void Shutdown();
+    const XsdkTexture* AtlasTexture() const { return atlas_ready_ ? &atlas_ : NULL; }
 #endif
 
     // Glyph UV rectangle inside the 16x6 character atlas (128x48 active in 128x64 texture)
@@ -39,6 +45,9 @@ public:
 private:
 #ifdef _XBOX
     IDirect3DTexture9* atlas_;
+#elif defined(__XSDK__)
+    XsdkTexture atlas_;
+    bool atlas_ready_;
 #endif
 };
 

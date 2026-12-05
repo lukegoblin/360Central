@@ -11,9 +11,17 @@
 #include <xtl.h>
 #include <d3d9.h>
 #include <d3dx9.h>
+#elif defined(__XSDK__)
+#include "xsdk/texture.h"
 #endif
 
 namespace c360 {
+
+#ifdef _XBOX
+typedef IDirect3DTexture9* TextureHandle;
+#elif defined(__XSDK__)
+typedef const XsdkTexture* TextureHandle;
+#endif
 
 // Virtualized LRU cover-art texture cache with strict memory budget (default 24 MB)
 // and per-frame decode throttling so scrolling 5,000+ games never drops below 60fps or OOMs.
@@ -24,7 +32,10 @@ public:
 
 #ifdef _XBOX
     void Init(IDirect3DDevice9* device, size_t max_budget_bytes = 24 * 1024 * 1024);
-    IDirect3DTexture9* GetOrLoadCover(const LibraryItem& item);
+    TextureHandle GetOrLoadCover(const LibraryItem& item);
+#elif defined(__XSDK__)
+    void Init(size_t max_budget_bytes = 24 * 1024 * 1024);
+    TextureHandle GetOrLoadCover(const LibraryItem& item);
 #else
     void Init(size_t max_budget_bytes = 24 * 1024 * 1024);
     bool SimulateLoadCover(const LibraryItem& item);
@@ -43,13 +54,15 @@ private:
     struct Entry {
 #ifdef _XBOX
         IDirect3DTexture9* texture;
+#elif defined(__XSDK__)
+        XsdkTexture* texture;
 #endif
         size_t bytes;
         u64 last_used_frame;
         bool load_failed;
 
         Entry()
-#ifdef _XBOX
+#if defined(_XBOX) || defined(__XSDK__)
             : texture(NULL),
 #else
             :

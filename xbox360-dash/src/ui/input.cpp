@@ -2,6 +2,9 @@
 
 #ifdef _XBOX
 #include <xtl.h>
+#elif defined(__XSDK__)
+#include <cstring>
+#include "xsdk/kernel.h"
 #endif
 
 namespace c360 {
@@ -24,7 +27,7 @@ InputFrame::InputFrame()
       exit_chord(false) {}
 
 ControllerInput::ControllerInput()
-#ifdef _XBOX
+#if defined(_XBOX) || defined(__XSDK__)
     : prev_buttons_(0),
       prev_lt_(false),
       prev_rt_(false),
@@ -50,7 +53,7 @@ bool ControllerInput::TickRepeat(bool held, int& counter) {
 InputFrame ControllerInput::Poll() {
     InputFrame f;
 
-#ifdef _XBOX
+#if defined(_XBOX) || defined(__XSDK__)
     u32 combined_buttons = 0;
     bool cur_lt = false;
     bool cur_rt = false;
@@ -62,6 +65,7 @@ InputFrame ControllerInput::Poll() {
     const int kStickDeadzone = 14000;
     const u8  kTriggerThresh = 96;
 
+#ifdef _XBOX
     for (DWORD port = 0; port < 4; ++port) {
         XINPUT_STATE st;
         ZeroMemory(&st, sizeof(st));
@@ -75,36 +79,75 @@ InputFrame ControllerInput::Poll() {
             if (st.Gamepad.sThumbLX >  kStickDeadzone) stick_right = true;
         }
     }
+    const u32 kBtnDpadUp    = XINPUT_GAMEPAD_DPAD_UP;
+    const u32 kBtnDpadDown  = XINPUT_GAMEPAD_DPAD_DOWN;
+    const u32 kBtnDpadLeft  = XINPUT_GAMEPAD_DPAD_LEFT;
+    const u32 kBtnDpadRight = XINPUT_GAMEPAD_DPAD_RIGHT;
+    const u32 kBtnA         = XINPUT_GAMEPAD_A;
+    const u32 kBtnB         = XINPUT_GAMEPAD_B;
+    const u32 kBtnX         = XINPUT_GAMEPAD_X;
+    const u32 kBtnY         = XINPUT_GAMEPAD_Y;
+    const u32 kBtnLB        = XINPUT_GAMEPAD_LEFT_SHOULDER;
+    const u32 kBtnRB        = XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    const u32 kBtnStart     = XINPUT_GAMEPAD_START;
+    const u32 kBtnBack      = XINPUT_GAMEPAD_BACK;
+#else
+    for (uint32_t port = 0; port < 4; ++port) {
+        INPUT_STATE st;
+        std::memset(&st, 0, sizeof(st));
+        if (XamInputGetState(port, 0, &st) == ERROR_SUCCESS) {
+            combined_buttons |= st.gamepad.buttons;
+            if (st.gamepad.left_trigger >= kTriggerThresh) cur_lt = true;
+            if (st.gamepad.right_trigger >= kTriggerThresh) cur_rt = true;
+            if (st.gamepad.thumb_ly >  kStickDeadzone) stick_up = true;
+            if (st.gamepad.thumb_ly < -kStickDeadzone) stick_down = true;
+            if (st.gamepad.thumb_lx < -kStickDeadzone) stick_left = true;
+            if (st.gamepad.thumb_lx >  kStickDeadzone) stick_right = true;
+        }
+    }
+    const u32 kBtnDpadUp    = INPUT_GAMEPAD_DPAD_UP;
+    const u32 kBtnDpadDown  = INPUT_GAMEPAD_DPAD_DOWN;
+    const u32 kBtnDpadLeft  = INPUT_GAMEPAD_DPAD_LEFT;
+    const u32 kBtnDpadRight = INPUT_GAMEPAD_DPAD_RIGHT;
+    const u32 kBtnA         = INPUT_GAMEPAD_A;
+    const u32 kBtnB         = INPUT_GAMEPAD_B;
+    const u32 kBtnX         = INPUT_GAMEPAD_X;
+    const u32 kBtnY         = INPUT_GAMEPAD_Y;
+    const u32 kBtnLB        = INPUT_GAMEPAD_LEFT_SHOULDER;
+    const u32 kBtnRB        = INPUT_GAMEPAD_RIGHT_SHOULDER;
+    const u32 kBtnStart     = INPUT_GAMEPAD_START;
+    const u32 kBtnBack      = INPUT_GAMEPAD_BACK;
+#endif
 
     u32 pressed = combined_buttons & ~prev_buttons_;
     prev_buttons_ = combined_buttons;
 
-    bool raw_up    = ((combined_buttons & XINPUT_GAMEPAD_DPAD_UP) != 0)    || stick_up;
-    bool raw_down  = ((combined_buttons & XINPUT_GAMEPAD_DPAD_DOWN) != 0)  || stick_down;
-    bool raw_left  = ((combined_buttons & XINPUT_GAMEPAD_DPAD_LEFT) != 0)  || stick_left;
-    bool raw_right = ((combined_buttons & XINPUT_GAMEPAD_DPAD_RIGHT) != 0) || stick_right;
+    bool raw_up    = ((combined_buttons & kBtnDpadUp) != 0)    || stick_up;
+    bool raw_down  = ((combined_buttons & kBtnDpadDown) != 0)  || stick_down;
+    bool raw_left  = ((combined_buttons & kBtnDpadLeft) != 0)  || stick_left;
+    bool raw_right = ((combined_buttons & kBtnDpadRight) != 0) || stick_right;
 
     f.nav_up    = TickRepeat(raw_up, hold_up_);
     f.nav_down  = TickRepeat(raw_down, hold_down_);
     f.nav_left  = TickRepeat(raw_left, hold_left_);
     f.nav_right = TickRepeat(raw_right, hold_right_);
 
-    f.btn_a     = (pressed & XINPUT_GAMEPAD_A) != 0;
-    f.btn_b     = (pressed & XINPUT_GAMEPAD_B) != 0;
-    f.btn_x     = (pressed & XINPUT_GAMEPAD_X) != 0;
-    f.btn_y     = (pressed & XINPUT_GAMEPAD_Y) != 0;
-    f.btn_lb    = (pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
-    f.btn_rb    = (pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
-    f.btn_start = (pressed & XINPUT_GAMEPAD_START) != 0;
-    f.btn_back  = (pressed & XINPUT_GAMEPAD_BACK) != 0;
+    f.btn_a     = (pressed & kBtnA) != 0;
+    f.btn_b     = (pressed & kBtnB) != 0;
+    f.btn_x     = (pressed & kBtnX) != 0;
+    f.btn_y     = (pressed & kBtnY) != 0;
+    f.btn_lb    = (pressed & kBtnLB) != 0;
+    f.btn_rb    = (pressed & kBtnRB) != 0;
+    f.btn_start = (pressed & kBtnStart) != 0;
+    f.btn_back  = (pressed & kBtnBack) != 0;
 
     f.btn_lt = cur_lt && !prev_lt_;
     f.btn_rt = cur_rt && !prev_rt_;
     prev_lt_ = cur_lt;
     prev_rt_ = cur_rt;
 
-    f.exit_chord = ((combined_buttons & XINPUT_GAMEPAD_START) != 0) &&
-                   ((combined_buttons & XINPUT_GAMEPAD_BACK) != 0);
+    f.exit_chord = ((combined_buttons & kBtnStart) != 0) &&
+                   ((combined_buttons & kBtnBack) != 0);
 #endif
 
     return f;

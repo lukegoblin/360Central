@@ -10,6 +10,28 @@
 extern "C" {
     VOID WINAPI HalSendSMCMessage(PVOID input, PVOID output);
 }
+#elif defined(__XSDK__)
+#include <arpa/inet.h>
+#include "xsdk/kernel.h"
+#include "xsdk/net.h"
+
+typedef void (*PFN_HalSendSMCMessage)(void* input, void* output);
+
+static PFN_HalSendSMCMessage ResolveSmcSend() {
+    static bool s_checked = false;
+    static PFN_HalSendSMCMessage s_fn = NULL;
+    if (!s_checked) {
+        s_checked = true;
+        HANDLE krnl = 0;
+        if (XexGetModuleHandle("xboxkrnl.exe", &krnl) == 0 && krnl != 0) {
+            void* proc = NULL;
+            if (NT_SUCCESS(XexGetProcedureAddress(krnl, 41, &proc)) && proc != NULL) {
+                s_fn = reinterpret_cast<PFN_HalSendSMCMessage>(proc);
+            }
+        }
+    }
+    return s_fn;
+}
 #endif
 
 namespace c360 {
@@ -104,14 +126,23 @@ int SmcHardwareMonitor::ComputeTargetCurveFanPercent(
 }
 
 bool SmcHardwareMonitor::ReadSmcTemperatures(HardwareTelemetry& out_t) {
-#ifdef _XBOX
+#if defined(_XBOX) || defined(__XSDK__)
     u8 tx[16];
     u8 rx[16];
     std::memset(tx, 0, sizeof(tx));
     std::memset(rx, 0, sizeof(rx));
     tx[0] = 0x07; // SMC Query Temperatures
 
+#ifdef _XBOX
     HalSendSMCMessage(tx, rx);
+#else
+    PFN_HalSendSMCMessage smc_send = ResolveSmcSend();
+    if (!smc_send) {
+        out_t.sensors_valid = false;
+        return false;
+    }
+    smc_send(tx, rx);
+#endif
 
     // 8.8 fixed-point little-endian readings: low byte = fraction/256, high byte = integer C
     out_t.cpu_temp_c   = static_cast<float>(static_cast<u16>(rx[2]) | (static_cast<u16>(rx[3]) << 8)) / 256.0f;
@@ -160,6 +191,30 @@ void SmcHardwareMonitor::ReadMemoryAndNetwork(HardwareTelemetry& out_t) {
     } else {
         out_t.ip_address = "No Link";
     }
+#elif defined(__XSDK__)
+    MM_QUERY_STATISTICS_RESULT stats;
+    std::memset(&stats, 0, sizeof(stats));
+    stats.size = sizeof(stats);
+    if (NT_SUCCESS(MmQueryStatistics(&stats))) {
+        out_t.ram_total_mb = static_cast<u32>((static_cast<u64>(stats.total_physical_pages) * 4096ULL) / (1024ULL * 1024ULL));
+        out_t.ram_free_mb  = static_cast<u32>((static_cast<u64>(stats.title.available_pages) * 4096ULL) / (1024ULL * 1024ULL));
+    } else {
+        out_t.ram_total_mb = 512;
+        out_t.ram_free_mb  = 256;
+    }
+
+    struct in_addr addr;
+    std::memset(&addr, 0, sizeof(addr));
+    if (xsdk_net_address(&addr) == 0 && addr.s_addr != 0) {
+        char ip_buf[32];
+        if (inet_ntop(AF_INET, &addr, ip_buf, sizeof(ip_buf))) {
+            out_t.ip_address = ip_buf;
+        } else {
+            out_t.ip_address = "No Link";
+        }
+    } else {
+        out_t.ip_address = "No Link";
+    }
 #else
     out_t.ram_total_mb = 512;
     out_t.ram_free_mb  = 392;
@@ -171,19 +226,32 @@ bool SmcHardwareMonitor::ApplyFanSpeedPercent(int percent, bool manual_mode) {
     int safe_pct = ClampSafeFanPercent(percent);
     applied_fan_percent_ = safe_pct;
 
-#ifdef _XBOX
+#if defined(_XBOX) || defined(__XSDK__)
     u8 tx[16];
     std::memset(tx, 0, sizeof(tx));
     // Primary CPU/chassis fan (0x89)
     tx[0] = 0x89;
-    tx[1] = manual_mode ? static_cast<u8>(safe_pct | 0x80) : static_cast<u8>(safe_pct | 0x80);
+    tx[1] = static_cast<u8>(safe_pct | 0x80);
+#ifdef _XBOX
     HalSendSMCMessage(tx, NULL);
+#else
+    PFN_HalSendSMCMessage smc_send = ResolveSmcSend();
+    if (!smc_send) {
+        (void)manual_mode;
+        return false;
+    }
+    smc_send(tx, NULL);
+#endif
 
     // Secondary GPU fan (0x94) for dual-fan Xenon/Zephyr/Falcon/Jasper motherboards
     std::memset(tx, 0, sizeof(tx));
     tx[0] = 0x94;
     tx[1] = static_cast<u8>(safe_pct | 0x80);
+#ifdef _XBOX
     HalSendSMCMessage(tx, NULL);
+#else
+    smc_send(tx, NULL);
+#endif
     (void)manual_mode;
 #else
     (void)manual_mode;

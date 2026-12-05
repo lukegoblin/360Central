@@ -7,6 +7,8 @@
 
 #ifdef _XBOX
 #include <xtl.h>
+#elif defined(__XSDK__)
+#include "xsdk/xam.h"
 #endif
 
 namespace c360 {
@@ -432,6 +434,17 @@ bool ConsumeSalviaReturnState(
             if (ParseSalviaReturnJson(ld_str, out_state)) {
                 return true;
             }
+        }
+    }
+#elif defined(__XSDK__)
+    // 2. Fallback path: xsdk launch data payload passed by patched Salvia on exit
+    char ld_buf[XSDK_LAUNCH_DATA_MAX_BYTES + 1];
+    std::memset(ld_buf, 0, sizeof(ld_buf));
+    size_t got = xsdk_launch_data(ld_buf, XSDK_LAUNCH_DATA_MAX_BYTES);
+    if (got > 0) {
+        std::string ld_str(ld_buf, got);
+        if (ParseSalviaReturnJson(ld_str, out_state)) {
+            return true;
         }
     }
 #endif

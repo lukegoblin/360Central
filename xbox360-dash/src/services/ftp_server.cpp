@@ -295,7 +295,13 @@ bool FtpServer::Start(const FtpServerConfig& cfg) {
     if (config_.bind_ip.empty() || config_.bind_ip == "0.0.0.0") {
         addr.sin_addr.s_addr = htonl(INADDR_ANY);
     } else {
+#ifdef __XSDK__
+        if (inet_pton(AF_INET, config_.bind_ip.c_str(), &addr.sin_addr) != 1) {
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        }
+#else
         addr.sin_addr.s_addr = inet_addr(config_.bind_ip.c_str());
+#endif
     }
 
     if (bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {

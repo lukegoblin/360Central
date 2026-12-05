@@ -30,6 +30,35 @@ static bool InvokeXamLaunchTitleEx(const char* launch_path, const char* mount_pa
     fn(launch_path, mount_path, NULL, 0);
     return true;
 }
+#elif defined(__XSDK__)
+#include "xsdk/gpu.h"
+#include "xsdk/kernel.h"
+#include "xsdk/log.h"
+#include "xsdk/present.h"
+#include "xsdk/xam.h"
+
+typedef void (*PFN_XamLoaderLaunchTitleEx)(
+    const char* launch_path,
+    const char* mount_path,
+    const char* cmd_line,
+    uint32_t    flags
+);
+
+static bool InvokeXamLaunchTitleEx(const char* launch_path, const char* mount_path) {
+    HANDLE h_xam = 0;
+    if (XexGetModuleHandle("xam.xex", &h_xam) != 0 || !h_xam) {
+        return false;
+    }
+    void* proc = NULL;
+    if (!NT_SUCCESS(XexGetProcedureAddress(h_xam, 421, &proc)) || !proc) {
+        return false;
+    }
+    xsdk_present_close();
+    xsdk_gpu_close();
+    PFN_XamLoaderLaunchTitleEx fn = reinterpret_cast<PFN_XamLoaderLaunchTitleEx>(proc);
+    fn(launch_path, mount_path, NULL, 0);
+    return true;
+}
 #endif
 
 namespace c360 {
@@ -140,6 +169,13 @@ LaunchResult LaunchLibraryItem(
         if (!dry_run) {
             XLaunchNewImage(salvia_xex.c_str(), 0);
         }
+#elif defined(__XSDK__)
+        if (!dry_run) {
+            std::string ld = SerializeSalviaHandoffJson(payload);
+            const void* ld_ptr = (ld.size() <= XSDK_LAUNCH_DATA_MAX_BYTES) ? ld.data() : NULL;
+            size_t ld_len = (ld.size() <= XSDK_LAUNCH_DATA_MAX_BYTES) ? ld.size() : 0;
+            xsdk_launch(salvia_xex.c_str(), ld_ptr, ld_len);
+        }
 #endif
         return res;
     }
@@ -175,6 +211,11 @@ LaunchResult LaunchLibraryItem(
             // Fallback if XAM call returns unexpectedly
             XLaunchNewImage(target.c_str(), 0);
         }
+#elif defined(__XSDK__)
+        if (!dry_run) {
+            InvokeXamLaunchTitleEx(kernel_path.c_str(), mount_dir.c_str());
+            xsdk_launch(target.c_str(), NULL, 0);
+        }
 #endif
         return res;
     }
@@ -189,6 +230,13 @@ LaunchResult LaunchLibraryItem(
             }
             XLaunchNewImage(target.c_str(), 0);
         }
+#elif defined(__XSDK__)
+        if (!dry_run) {
+            if (!DirExists("HddX:/Compatibility")) {
+                xsdk_log_write("[360Central] Notice: HddX:/Compatibility not detected; OG Xbox title may require hacked compatibility files.");
+            }
+            xsdk_launch(target.c_str(), NULL, 0);
+        }
 #endif
         return res;
     }
@@ -199,6 +247,10 @@ LaunchResult LaunchLibraryItem(
 #ifdef _XBOX
     if (!dry_run) {
         XLaunchNewImage(target.c_str(), 0);
+    }
+#elif defined(__XSDK__)
+    if (!dry_run) {
+        xsdk_launch(target.c_str(), NULL, 0);
     }
 #endif
     return res;

@@ -188,6 +188,8 @@ $pyiArgs = @(
     "--add-data", "$RootDir\templates;templates",
     "--add-data", "$RootDir\static;static",
     "--add-data", "$RootDir\shared;shared",
+    "--add-data", "$RootDir\xbox360-dash;xbox360-dash",
+    "--add-data", "$RootDir\xbox360-plugin;xbox360-plugin",
     "--add-data", "$IconPath;windows",
     "--hidden-import", "app",
     "--hidden-import", "xbox360_manager",

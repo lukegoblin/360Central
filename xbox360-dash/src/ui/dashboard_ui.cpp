@@ -5,6 +5,12 @@
 #include <cstdio>
 #include <cstring>
 
+#ifdef __XSDK__
+#include "360Central_shaders.h"
+#include "xsdk/log.h"
+#include "xsdk/present.h"
+#endif
+
 namespace c360 {
 
 // Active Theme Palette (ARGB) — updated live by DashboardUI::ApplyTheme() with zero reboot
@@ -24,14 +30,14 @@ static u32 kColScrim        = 0xCC06090F;
 static const char* kTabKeys[8] = {
     "all", "xbox360", "xbla", "xbox_og", "retro", "homebrew", "favorites", "recent"
 };
-#ifdef _XBOX
+#if defined(_XBOX) || defined(__XSDK__)
 static const char* kTabLabels[8] = {
     "All", "Xbox 360", "XBLA", "Xbox OG", "Retro", "Homebrew", "Favorites", "Recent"
 };
 #endif
 
 static const int kDiscoverConsoleCount = 11;
-#ifdef _XBOX
+#if defined(_XBOX) || defined(__XSDK__)
 static const char* kDiscoverConsoleLabels[11] = {
     "All Systems", "N64", "SNES", "NES", "GBA", "PS1", "Xbox 360", "Xbox OG", "Genesis", "Sega CD", "Arcade"
 };
@@ -104,11 +110,31 @@ DashboardUI::DashboardUI()
       ps_color_(NULL),
       ps_textured_(NULL),
       white_tex_(NULL)
+#elif defined(__XSDK__)
+    , gfx_ready_(false),
+      disp_w_(1280),
+      disp_h_(720),
+      white_tex_ready_(false),
+      vb_slot_(0),
+      vb_cursor_(0),
+      batch_tex_(NULL),
+      batch_point_(false)
 #endif
-{}
+{
+#ifdef __XSDK__
+    std::memset(&vs_, 0, sizeof(vs_));
+    std::memset(&ps_tex_, 0, sizeof(ps_tex_));
+    std::memset(&white_tex_, 0, sizeof(white_tex_));
+    std::memset(&blend_state_, 0, sizeof(blend_state_));
+    std::memset(&sampler_linear_, 0, sizeof(sampler_linear_));
+    std::memset(&sampler_point_, 0, sizeof(sampler_point_));
+    vb_[0] = NULL;
+    vb_[1] = NULL;
+#endif
+}
 
 DashboardUI::~DashboardUI() {
-#ifdef _XBOX
+#if defined(_XBOX) || defined(__XSDK__)
     ShutdownGraphics();
 #endif
 }
@@ -1333,7 +1359,9 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
     return act;
 }
 
-// ============ XBOX 360 D3D9 HLSL RENDERER ============
+// ============ XBOX 360 GPU 2D RENDERER (D3D9 XDK & xsdk) ============
+
+#if defined(_XBOX) || defined(__XSDK__)
 
 #ifdef _XBOX
 
@@ -1477,14 +1505,14 @@ void DashboardUI::DrawRectOutline(float x, float y, float w, float h, float t, u
     DrawRect(x + w - t, y + t, t, h - 2.0f * t, color);
 }
 
-void DashboardUI::DrawTexturedQuad(float x, float y, float w, float h, IDirect3DTexture9* tex, u32 tint) {
+void DashboardUI::DrawTexturedQuad(float x, float y, float w, float h, TextureHandle tex, u32 tint) {
     DrawSkewedQuad(x, y, x + w, y, x, y + h, x + w, y + h, tex, tint);
 }
 
 void DashboardUI::DrawSkewedQuad(
     float x0, float y0, float x1, float y1,
     float x2, float y2, float x3, float y3,
-    IDirect3DTexture9* tex, u32 tint
+    TextureHandle tex, u32 tint
 ) {
     QuadVertex v[4] = {
         { x0, y0, 0.0f, tint, 0.0f, 0.0f },
@@ -1498,7 +1526,7 @@ void DashboardUI::DrawSkewedQuad(
 }
 
 void DashboardUI::DrawText(float x, float y, const std::string& text, float scale, u32 color) {
-    IDirect3DTexture9* atlas = font_.AtlasTexture();
+    TextureHandle atlas = font_.AtlasTexture();
     if (!atlas || text.empty()) return;
 
     device_->SetTexture(0, atlas);
@@ -1524,6 +1552,278 @@ void DashboardUI::DrawText(float x, float y, const std::string& text, float scal
     device_->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
     device_->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
 }
+
+#else // __XSDK__
+
+bool DashboardUI::InitGraphics(uint32_t display_width, uint32_t display_height) {
+    ShutdownGraphics();
+    disp_w_ = display_width ? display_width : 1280u;
+    disp_h_ = display_height ? display_height : 720u;
+
+    static const XsdkVertexElement kLayout[] = {
+        { XSDK_USAGE_POSITION, 0, XSDK_VERTEX_FLOAT2, 0, 0,  { 0, 0, 0, 0 }, false },
+        { XSDK_USAGE_COLOR,    0, XSDK_VERTEX_FLOAT4, 0, 8,  { 0, 0, 0, 0 }, false },
+        { XSDK_USAGE_TEXCOORD, 0, XSDK_VERTEX_FLOAT2, 0, 24, { 0, 0, 0, 0 }, false },
+    };
+    const uint32_t stride = sizeof(XsdkUiVertex);
+
+    NTSTATUS st = xsdk_shader_load(&vs_, ui_quad_vert.container, ui_quad_vert.container_bytes);
+    if (NT_SUCCESS(st)) {
+        st = xsdk_shader_load(&ps_tex_, ui_tex_frag.container, ui_tex_frag.container_bytes);
+    }
+    if (NT_SUCCESS(st)) {
+        st = xsdk_shader_set_vertex_layout(&vs_, kLayout, 3, &stride);
+    }
+    if (!NT_SUCCESS(st)) {
+        xsdk_log_write("360Central: shader load failed: 0x%08X", static_cast<unsigned>(st));
+        ShutdownGraphics();
+        return false;
+    }
+
+    if (!NT_SUCCESS(xsdk_texture_create(&white_tex_, XSDK_FORMAT_A8R8G8B8, 1, 1, 1, false))) {
+        xsdk_log_write("360Central: white texture alloc failed");
+        ShutdownGraphics();
+        return false;
+    }
+    uint32_t white_px = 0xFFFFFFFFu;
+    xsdk_texture_upload(&white_tex_, 0, &white_px, 4);
+    xsdk_gpu_invalidate(white_tex_.address, white_tex_.size_bytes);
+    white_tex_ready_ = true;
+
+    const uint32_t vb_bytes = kXsdkMaxVertsPerFrame * sizeof(XsdkUiVertex);
+    vb_[0] = xsdk_gpu_alloc(vb_bytes);
+    vb_[1] = xsdk_gpu_alloc(vb_bytes);
+    if (!vb_[0] || !vb_[1]) {
+        xsdk_log_write("360Central: vertex buffer alloc failed");
+        ShutdownGraphics();
+        return false;
+    }
+
+    XsdkBlend blend;
+    std::memset(&blend, 0, sizeof(blend));
+    blend.color_source = XSDK_BLEND_SRC_ALPHA;
+    blend.color_dest   = XSDK_BLEND_ONE_MINUS_SRC_ALPHA;
+    blend.color_op     = XSDK_BLEND_OP_ADD;
+    blend.alpha_source = XSDK_BLEND_ONE;
+    blend.alpha_dest   = XSDK_BLEND_ONE_MINUS_SRC_ALPHA;
+    blend.alpha_op     = XSDK_BLEND_OP_ADD;
+    blend.write_mask   = XSDK_WRITE_ALL;
+    xsdk_gpu_blend_state(&blend_state_, &blend);
+
+    XsdkSampler sl;
+    std::memset(&sl, 0, sizeof(sl));
+    sl.mag_filter = XSDK_FILTER_LINEAR;
+    sl.min_filter = XSDK_FILTER_LINEAR;
+    sl.mip_filter = XSDK_FILTER_POINT;
+    sl.address_u  = XSDK_ADDRESS_CLAMP;
+    sl.address_v  = XSDK_ADDRESS_CLAMP;
+    sl.address_w  = XSDK_ADDRESS_CLAMP;
+    xsdk_texture_sampler_state(&sampler_linear_, &sl);
+
+    XsdkSampler sp = sl;
+    sp.mag_filter = XSDK_FILTER_POINT;
+    sp.min_filter = XSDK_FILTER_POINT;
+    xsdk_texture_sampler_state(&sampler_point_, &sp);
+
+    if (!font_.Init()) {
+        xsdk_log_write("360Central: bitmap font init failed");
+        ShutdownGraphics();
+        return false;
+    }
+    tex_cache_.Init(24 * 1024 * 1024);
+    cpu_batch_.reserve(1024);
+    vb_slot_ = 0;
+    vb_cursor_ = 0;
+    batch_tex_ = &white_tex_;
+    batch_point_ = true;
+    gfx_ready_ = true;
+    return true;
+}
+
+void DashboardUI::ShutdownGraphics() {
+    if (gfx_ready_) {
+        xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+    }
+    tex_cache_.Clear();
+    font_.Shutdown();
+    for (int i = 0; i < 2; ++i) {
+        if (vb_[i]) {
+            xsdk_gpu_free(vb_[i]);
+            vb_[i] = NULL;
+        }
+    }
+    if (white_tex_ready_) {
+        xsdk_texture_free(&white_tex_);
+        std::memset(&white_tex_, 0, sizeof(white_tex_));
+        white_tex_ready_ = false;
+    }
+    if (ps_tex_.microcode) {
+        xsdk_shader_free(&ps_tex_);
+        std::memset(&ps_tex_, 0, sizeof(ps_tex_));
+    }
+    if (vs_.microcode) {
+        xsdk_shader_free(&vs_);
+        std::memset(&vs_, 0, sizeof(vs_));
+    }
+    cpu_batch_.clear();
+    gfx_ready_ = false;
+}
+
+void DashboardUI::SetBatchState(const XsdkTexture* tex, bool point_filter) {
+    const XsdkTexture* eff = tex ? tex : &white_tex_;
+    if (eff != batch_tex_ || point_filter != batch_point_) {
+        FlushBatch();
+        batch_tex_ = eff;
+        batch_point_ = point_filter;
+    }
+}
+
+void DashboardUI::FlushBatch() {
+    if (cpu_batch_.empty() || !gfx_ready_) return;
+    uint32_t vcount = static_cast<uint32_t>(cpu_batch_.size());
+    if (vb_cursor_ + vcount > kXsdkMaxVertsPerFrame) {
+        if (vb_cursor_ >= kXsdkMaxVertsPerFrame) {
+            cpu_batch_.clear();
+            return;
+        }
+        vcount = ((kXsdkMaxVertsPerFrame - vb_cursor_) / 3u) * 3u;
+        if (vcount == 0) {
+            cpu_batch_.clear();
+            return;
+        }
+    }
+
+    const uint32_t dwords_per_vert = sizeof(XsdkUiVertex) / 4u;
+    volatile uint32_t* dst = vb_[vb_slot_] + (vb_cursor_ * dwords_per_vert);
+    for (uint32_t i = 0; i < vcount; ++i) {
+        uint32_t words[8];
+        std::memcpy(words, &cpu_batch_[i], sizeof(words));
+        volatile uint32_t* out = dst + (i * dwords_per_vert);
+        for (uint32_t k = 0; k < 8u; ++k) {
+            out[k] = words[k];
+        }
+    }
+
+    const uint32_t byte_off = vb_cursor_ * sizeof(XsdkUiVertex);
+    const uint32_t byte_len = vcount * sizeof(XsdkUiVertex);
+    const uint32_t gpu_addr = xsdk_gpu_address(vb_[vb_slot_]) + byte_off;
+
+    xsdk_gpu_invalidate(gpu_addr, byte_len);
+    xsdk_gpu_set_texture(0, batch_tex_ ? batch_tex_ : &white_tex_,
+                         batch_point_ ? &sampler_point_ : &sampler_linear_);
+    xsdk_gpu_set_vertices(0, gpu_addr, byte_len);
+    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, vcount);
+
+    vb_cursor_ += vcount;
+    cpu_batch_.clear();
+}
+
+static inline void MakeXsdkVert(
+    float px, float py, u32 argb, float u, float v,
+    float& ox, float& oy, float& r, float& g, float& b, float& a, float& ou, float& ov
+) {
+    ox = (px / 640.0f) - 1.0f;
+    oy = 1.0f - (py / 360.0f);
+    a  = static_cast<float>((argb >> 24) & 0xFFu) * (1.0f / 255.0f);
+    r  = static_cast<float>((argb >> 16) & 0xFFu) * (1.0f / 255.0f);
+    g  = static_cast<float>((argb >> 8)  & 0xFFu) * (1.0f / 255.0f);
+    b  = static_cast<float>( argb        & 0xFFu) * (1.0f / 255.0f);
+    ou = u;
+    ov = v;
+}
+
+void DashboardUI::PushQuadVerts(
+    float x0, float y0, u32 c0, float u0, float v0,
+    float x1, float y1, u32 c1, float u1, float v1,
+    float x2, float y2, u32 c2, float u2, float v2,
+    float x3, float y3, u32 c3, float u3, float v3
+) {
+    XsdkUiVertex q0, q1, q2, q3;
+    MakeXsdkVert(x0, y0, c0, u0, v0, q0.x, q0.y, q0.r, q0.g, q0.b, q0.a, q0.u, q0.v);
+    MakeXsdkVert(x1, y1, c1, u1, v1, q1.x, q1.y, q1.r, q1.g, q1.b, q1.a, q1.u, q1.v);
+    MakeXsdkVert(x2, y2, c2, u2, v2, q2.x, q2.y, q2.r, q2.g, q2.b, q2.a, q2.u, q2.v);
+    MakeXsdkVert(x3, y3, c3, u3, v3, q3.x, q3.y, q3.r, q3.g, q3.b, q3.a, q3.u, q3.v);
+
+    cpu_batch_.push_back(q0);
+    cpu_batch_.push_back(q1);
+    cpu_batch_.push_back(q2);
+    cpu_batch_.push_back(q1);
+    cpu_batch_.push_back(q3);
+    cpu_batch_.push_back(q2);
+}
+
+void DashboardUI::Begin2D() {
+    xsdk_gpu_set_target(disp_w_, disp_h_);
+    xsdk_gpu_set_blend(&blend_state_);
+    xsdk_gpu_set_shaders(&vs_, &ps_tex_);
+    xsdk_built_shader_set_literals(&ui_quad_vert);
+    xsdk_built_shader_set_literals(&ui_tex_frag);
+    batch_tex_ = &white_tex_;
+    batch_point_ = true;
+    // Clear frame 0 and guarantee consistent theme background fill
+    DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColBgPrimary);
+}
+
+void DashboardUI::DrawRect(float x, float y, float w, float h, u32 color) {
+    DrawRectGradientV(x, y, w, h, color, color);
+}
+
+void DashboardUI::DrawRectGradientV(float x, float y, float w, float h, u32 top_col, u32 bot_col) {
+    SetBatchState(&white_tex_, true);
+    PushQuadVerts(
+        x,     y,     top_col, 0.0f, 0.0f,
+        x + w, y,     top_col, 1.0f, 0.0f,
+        x,     y + h, bot_col, 0.0f, 1.0f,
+        x + w, y + h, bot_col, 1.0f, 1.0f
+    );
+}
+
+void DashboardUI::DrawRectOutline(float x, float y, float w, float h, float t, u32 color) {
+    DrawRect(x, y, w, t, color);
+    DrawRect(x, y + h - t, w, t, color);
+    DrawRect(x, y + t, t, h - 2.0f * t, color);
+    DrawRect(x + w - t, y + t, t, h - 2.0f * t, color);
+}
+
+void DashboardUI::DrawTexturedQuad(float x, float y, float w, float h, TextureHandle tex, u32 tint) {
+    DrawSkewedQuad(x, y, x + w, y, x, y + h, x + w, y + h, tex, tint);
+}
+
+void DashboardUI::DrawSkewedQuad(
+    float x0, float y0, float x1, float y1,
+    float x2, float y2, float x3, float y3,
+    TextureHandle tex, u32 tint
+) {
+    SetBatchState(tex ? tex : &white_tex_, tex == NULL);
+    PushQuadVerts(
+        x0, y0, tint, 0.0f, 0.0f,
+        x1, y1, tint, 1.0f, 0.0f,
+        x2, y2, tint, 0.0f, 1.0f,
+        x3, y3, tint, 1.0f, 1.0f
+    );
+}
+
+void DashboardUI::DrawText(float x, float y, const std::string& text, float scale, u32 color) {
+    TextureHandle atlas = font_.AtlasTexture();
+    if (!atlas || text.empty()) return;
+
+    SetBatchState(atlas, true);
+    float adv = 8.0f * scale;
+    float cx = x;
+    for (size_t i = 0; i < text.size(); ++i) {
+        float u0, v0, u1, v1;
+        BitmapFont::GetGlyphUV(text[i], u0, v0, u1, v1);
+        PushQuadVerts(
+            cx,       y,       color, u0, v0,
+            cx + adv, y,       color, u1, v0,
+            cx,       y + adv, color, u0, v1,
+            cx + adv, y + adv, color, u1, v1
+        );
+        cx += adv;
+    }
+}
+
+#endif // _XBOX vs __XSDK__
 
 void DashboardUI::DrawTextCentered(float cx, float y, const std::string& text, float scale, u32 color) {
     float w = BitmapFont::MeasureWidth(text, scale);
@@ -1562,8 +1862,8 @@ void DashboardUI::RenderHeader(
     DrawText(76.0f, 19.0f, "360Central", 2.5f, kColTextPrimary);
 
     char count_buf[64];
-    _snprintf_s(
-        count_buf, sizeof(count_buf), _TRUNCATE,
+    C360_SNPRINTF(
+        count_buf, sizeof(count_buf),
         "%u titles  |  %s",
         static_cast<unsigned int>(filtered_indices_.size()),
         layout_ == LAYOUT_COVERFLOW ? "Coverflow" : (layout_ == LAYOUT_BLADES ? "Blades" : "Grid")
@@ -1717,7 +2017,7 @@ void DashboardUI::RenderGrid(const LibraryDb& db) {
             const float art_w = kCardW - 12.0f;
             const float art_h = 186.0f;
 
-            IDirect3DTexture9* cover = tex_cache_.GetOrLoadCover(it);
+            TextureHandle cover = tex_cache_.GetOrLoadCover(it);
             if (cover) {
                 DrawTexturedQuad(art_x, art_y, art_w, art_h, cover, 0xFFFFFFFF);
             } else {
@@ -1793,11 +2093,11 @@ void DashboardUI::RenderCoverflow(const LibraryDb& db) {
             float y3 = top_y + card_h - (rel > 0.0f ? -tilt : tilt) * 0.35f;
 
             u32 shade = (dist == 0) ? 0xFFFFFFFF : (dist == 1 ? 0xFFCCCCCC : 0xFF888888);
-            IDirect3DTexture9* cover = tex_cache_.GetOrLoadCover(it);
+            TextureHandle cover = tex_cache_.GetOrLoadCover(it);
             if (cover) {
                 DrawSkewedQuad(x0, y0, x1, y1, x0, y2, x1, y3, cover, shade);
             } else {
-                DrawSkewedQuad(x0, y0, x1, y1, x0, y2, x1, y3, white_tex_,
+                DrawSkewedQuad(x0, y0, x1, y1, x0, y2, x1, y3, NULL,
                                dist == 0 ? kColBgElevated : kColBgSecondary);
                 DrawTextCentered(cx, center_y - 16.0f,
                                  BitmapFont::Truncate(it.title, card_w - 20.0f, 1.4f),
@@ -1874,7 +2174,7 @@ void DashboardUI::RenderBlades(const LibraryDb& db) {
     const LibraryItem* cur = FocusedItem(db);
     if (cur) {
         const float px = stage_x + 566.0f, py = stage_y + 24.0f;
-        IDirect3DTexture9* cover = tex_cache_.GetOrLoadCover(*cur);
+        TextureHandle cover = tex_cache_.GetOrLoadCover(*cur);
         if (cover) {
             DrawTexturedQuad(px + 48.0f, py, 260.0f, 345.0f, cover, 0xFFFFFFFF);
         } else {
@@ -1907,7 +2207,7 @@ void DashboardUI::RenderDetailSheet(const LibraryDb& db) {
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
     // Left cover art preview
-    IDirect3DTexture9* cover = tex_cache_.GetOrLoadCover(*it);
+    TextureHandle cover = tex_cache_.GetOrLoadCover(*it);
     if (cover) {
         DrawTexturedQuad(mx + 28.0f, my + 28.0f, 240.0f, 320.0f, cover, 0xFFFFFFFF);
     } else {
@@ -1930,44 +2230,44 @@ void DashboardUI::RenderDetailSheet(const LibraryDb& db) {
     char line[256];
     float ly = my + 122.0f;
     if (it->title_id != 0) {
-        _snprintf_s(line, sizeof(line), _TRUNCATE, "Title ID : %08X   Media ID : %08X", it->title_id, it->media_id);
+        C360_SNPRINTF(line, sizeof(line), "Title ID : %08X   Media ID : %08X", it->title_id, it->media_id);
         DrawText(rx, ly, line, 1.5f, kColTextPrimary);
         ly += 28.0f;
     }
     if (it->launch_kind == LAUNCH_SALVIA_ROM) {
         std::string core_name = ResolveSalviaCoreForConsole(it->console_key, consoles_);
         if (core_name.empty()) core_name = "Salvia Default";
-        _snprintf_s(line, sizeof(line), _TRUNCATE, "Core     : %s   Auto-Resume: %s",
-                    core_name.c_str(), salvia_auto_resume_ ? "On" : "Off");
+        C360_SNPRINTF(line, sizeof(line), "Core     : %s   Auto-Resume: %s",
+                      core_name.c_str(), salvia_auto_resume_ ? "On" : "Off");
         DrawText(rx, ly, line, 1.45f, kColTextPrimary);
         ly += 28.0f;
     }
     if (it->disc_count > 1) {
-        _snprintf_s(line, sizeof(line), _TRUNCATE, "Size     : %s   Active Disc: %u / %u  [LB/RB Swap]",
-                    FormatSizeHuman(it->size_bytes).c_str(),
-                    static_cast<unsigned int>(it->active_disc_index + 1),
-                    static_cast<unsigned int>(it->disc_count));
+        C360_SNPRINTF(line, sizeof(line), "Size     : %s   Active Disc: %u / %u  [LB/RB Swap]",
+                      FormatSizeHuman(it->size_bytes).c_str(),
+                      static_cast<unsigned int>(it->active_disc_index + 1),
+                      static_cast<unsigned int>(it->disc_count));
     } else {
-        _snprintf_s(line, sizeof(line), _TRUNCATE, "Size     : %s   Disc %u/%u",
-                    FormatSizeHuman(it->size_bytes).c_str(),
-                    static_cast<unsigned int>(it->disc_number),
-                    static_cast<unsigned int>(it->disc_count));
+        C360_SNPRINTF(line, sizeof(line), "Size     : %s   Disc %u/%u",
+                      FormatSizeHuman(it->size_bytes).c_str(),
+                      static_cast<unsigned int>(it->disc_number),
+                      static_cast<unsigned int>(it->disc_count));
     }
     DrawText(rx, ly, line, 1.5f, it->disc_count > 1 ? kColAccent : kColTextMuted);
     ly += 28.0f;
 
     if (it->dlc_count > 0 || it->tu_count > 0) {
-        _snprintf_s(line, sizeof(line), _TRUNCATE, "Add-ons  : %u DLC   |   %u Title Update(s)",
-                    static_cast<unsigned int>(it->dlc_count),
-                    static_cast<unsigned int>(it->tu_count));
+        C360_SNPRINTF(line, sizeof(line), "Add-ons  : %u DLC   |   %u Title Update(s)",
+                      static_cast<unsigned int>(it->dlc_count),
+                      static_cast<unsigned int>(it->tu_count));
         DrawText(rx, ly, line, 1.5f, kColXboxGreen);
         ly += 28.0f;
     }
 
-    _snprintf_s(line, sizeof(line), _TRUNCATE, "Played   : %u time(s)   Favorite: %s   Cat: %s [Y]",
-                static_cast<unsigned int>(it->play_count),
-                it->favorite ? "Yes" : "No",
-                it->custom_category.empty() ? "None" : it->custom_category.c_str());
+    C360_SNPRINTF(line, sizeof(line), "Played   : %u time(s)   Favorite: %s   Cat: %s [Y]",
+                  static_cast<unsigned int>(it->play_count),
+                  it->favorite ? "Yes" : "No",
+                  it->custom_category.empty() ? "None" : it->custom_category.c_str());
     DrawText(rx, ly, line, 1.45f, kColTextMuted);
     ly += 30.0f;
 
@@ -2887,12 +3187,24 @@ void DashboardUI::Render(
     const ScanProgress& scan_progress,
     const std::string& toast_message
 ) {
+#ifdef _XBOX
     if (!device_ || !vs_) return;
     tex_cache_.BeginFrame();
 
     device_->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, kColBgPrimary, 1.0f, 0);
     device_->BeginScene();
     Begin2D();
+#else
+    if (!gfx_ready_) return;
+    uint32_t fb_addr = 0;
+    if (!NT_SUCCESS(xsdk_present_begin(&fb_addr, 5000))) return;
+
+    tex_cache_.BeginFrame();
+    vb_slot_ ^= 1u;
+    vb_cursor_ = 0;
+    cpu_batch_.clear();
+    Begin2D();
+#endif
 
     RenderHeader(db, drives, scan_progress);
     RenderFilterBar();
@@ -2939,8 +3251,14 @@ void DashboardUI::Render(
 
     RenderFooter(toast_message);
 
+#ifdef _XBOX
     device_->EndScene();
     device_->Present(NULL, NULL, NULL, NULL);
+#else
+    FlushBatch();
+    xsdk_gpu_resolve(fb_addr, disp_w_, disp_h_, kColBgPrimary);
+    xsdk_present_end();
+#endif
 }
 #endif
 

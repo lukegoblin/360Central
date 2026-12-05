@@ -13,6 +13,10 @@
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#elif defined(__XSDK__)
+#include <pthread.h>
+#include <unistd.h>
+#include "xsdk/thread.h"
 #else
 #include <pthread.h>
 #include <unistd.h>
@@ -351,6 +355,8 @@ struct AsyncAssetScraper::Impl {
 static void SleepMsLocal(int ms) {
 #if defined(_XBOX) || defined(_WIN32)
     Sleep(static_cast<DWORD>(ms));
+#elif defined(__XSDK__)
+    xsdk_thread_sleep(static_cast<uint32_t>(ms > 0 ? ms : 1));
 #else
     usleep(static_cast<useconds_t>(ms * 1000));
 #endif

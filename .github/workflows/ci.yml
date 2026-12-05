@@ -59,3 +59,73 @@ jobs:
           mkdir -p /tmp/c360_ci_drive/Apps/360Central
           cp shared/consoles.json /tmp/c360_ci_drive/Apps/360Central/consoles.json
           /tmp/c360_ci_harness --root /tmp/c360_ci_drive --consoles shared/consoles.json
+
+  build-xbox360-xsdk:
+    name: Build Xbox 360 Dashboard (360Central.xex via xsdk)
+    runs-on: ubuntu-latest
+    env:
+      XSDK_REF: 9e6de98f6b5d737bce0fecd2864edae94bdd2637
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install xsdk build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex texinfo libgmp-dev libmpfr-dev libmpc-dev \
+            curl xz-utils patch python3 cmake ninja-build git
+
+      - name: Restore cached xsdk toolchain & runtime
+        id: xsdk-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/xsdk-gcc
+            ~/xsdk
+          key: xsdk-ubuntu24-${{ env.XSDK_REF }}-v1
+
+      - name: Build xenosworks/xsdk toolchain, glslang-xenon & libxsdk.a (on cache miss)
+        if: steps.xsdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf "$HOME/xsdk" "$HOME/xsdk-gcc" /tmp/xsdk-work /tmp/glslang-xenon
+          git clone https://github.com/xenosworks/xsdk.git "$HOME/xsdk"
+          git -C "$HOME/xsdk" checkout "$XSDK_REF"
+          cd "$HOME/xsdk"
+          PREFIX="$HOME/xsdk-gcc" WORK=/tmp/xsdk-work JOBS="$(nproc)" tools/toolchain/build.sh
+          rm -rf /tmp/xsdk-work
+
+          git clone --depth 1 --branch xenon https://github.com/xenosworks/glslang-xenon.git /tmp/glslang-xenon
+          cd /tmp/glslang-xenon
+          python3 update_glslang_sources.py
+          cmake -S /tmp/glslang-xenon -B /tmp/glslang-xenon/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=ON \
+            -DSPIRV_SKIP_EXECUTABLES=ON -DGLSLANG_TESTS=OFF
+          cmake --build /tmp/glslang-xenon/build --parallel
+          cp /tmp/glslang-xenon/build/StandAlone/glslang "$HOME/xsdk-gcc/bin/glslang"
+          chmod +x "$HOME/xsdk-gcc/bin/glslang"
+          rm -rf /tmp/glslang-xenon
+
+          cd "$HOME/xsdk"
+          PATH="$HOME/xsdk-gcc/bin:$PATH" make -j"$(nproc)" TOOLCHAIN="$HOME/xsdk-gcc/bin/powerpc-xsdk-elf-"
+
+      - name: Compile & Package 360Central.xex (xsdk)
+        run: |
+          chmod +x xbox360-dash/scripts/build_xsdk.sh
+          PATH="$HOME/xsdk-gcc/bin:$PATH" ./xbox360-dash/scripts/build_xsdk.sh \
+            --xsdk-root "$HOME/xsdk" \
+            --xsdk-toolchain "$HOME/xsdk-gcc" \
+            --version "0.0.4" \
+            --out dist/360Central-Xbox360.zip \
+            --cache-copy ""
+
+      - name: Verify XEX2 binary & ZIP contents
+        run: |
+          ls -lh xbox360-dash/build-xsdk/360Central.xex dist/360Central-Xbox360.zip
+          python3 -c "import zipfile; z=zipfile.ZipFile('dist/360Central-Xbox360.zip'); print('\n'.join(z.namelist())); assert 'Apps/360Central/360Central.xex' in z.namelist()"

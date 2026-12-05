@@ -38,7 +38,7 @@ public:
     InputFrame Poll();
 
 private:
-#ifdef _XBOX
+#if defined(_XBOX) || defined(__XSDK__)
     u32 prev_buttons_;
     bool prev_lt_;
     bool prev_rt_;

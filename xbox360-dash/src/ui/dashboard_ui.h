@@ -26,6 +26,10 @@
 #include <xtl.h>
 #include <d3d9.h>
 #include <d3dx9.h>
+#elif defined(__XSDK__)
+#include "xsdk/gpu.h"
+#include "xsdk/shader.h"
+#include "xsdk/texture.h"
 #endif
 
 namespace c360 {
@@ -120,6 +124,15 @@ public:
 
 #ifdef _XBOX
     bool InitGraphics(IDirect3DDevice9* device);
+    void ShutdownGraphics();
+    void Render(
+        const LibraryDb& db,
+        const std::vector<MountedDriveInfo>& drives,
+        const ScanProgress& scan_progress,
+        const std::string& toast_message
+    );
+#elif defined(__XSDK__)
+    bool InitGraphics(uint32_t display_width, uint32_t display_height);
     void ShutdownGraphics();
     void Render(
         const LibraryDb& db,
@@ -383,6 +396,7 @@ private:
     void CycleSortMode(const LibraryDb& db);
     void ClampSelection();
 
+#if defined(_XBOX) || defined(__XSDK__)
 #ifdef _XBOX
     struct QuadVertex {
         float x, y, z;
@@ -396,16 +410,51 @@ private:
     IDirect3DPixelShader9* ps_color_;
     IDirect3DPixelShader9* ps_textured_;
     IDirect3DTexture9* white_tex_;
+#else
+    struct XsdkUiVertex {
+        float x, y;
+        float r, g, b, a;
+        float u, v;
+    };
+
+    static const uint32_t kXsdkMaxVertsPerFrame = 24576;
+
+    bool gfx_ready_;
+    uint32_t disp_w_;
+    uint32_t disp_h_;
+    XsdkShader vs_;
+    XsdkShader ps_tex_;
+    XsdkTexture white_tex_;
+    bool white_tex_ready_;
+    XsdkBlendState blend_state_;
+    XsdkSamplerState sampler_linear_;
+    XsdkSamplerState sampler_point_;
+    volatile uint32_t* vb_[2];
+    uint32_t vb_slot_;
+    uint32_t vb_cursor_;
+    std::vector<XsdkUiVertex> cpu_batch_;
+    const XsdkTexture* batch_tex_;
+    bool batch_point_;
+
+    void SetBatchState(const XsdkTexture* tex, bool point_filter);
+    void PushQuadVerts(
+        float x0, float y0, u32 c0, float u0, float v0,
+        float x1, float y1, u32 c1, float u1, float v1,
+        float x2, float y2, u32 c2, float u2, float v2,
+        float x3, float y3, u32 c3, float u3, float v3
+    );
+    void FlushBatch();
+#endif
 
     void Begin2D();
     void DrawRect(float x, float y, float w, float h, u32 color);
     void DrawRectGradientV(float x, float y, float w, float h, u32 top_col, u32 bot_col);
     void DrawRectOutline(float x, float y, float w, float h, float thickness, u32 color);
-    void DrawTexturedQuad(float x, float y, float w, float h, IDirect3DTexture9* tex, u32 tint = 0xFFFFFFFF);
+    void DrawTexturedQuad(float x, float y, float w, float h, TextureHandle tex, u32 tint = 0xFFFFFFFF);
     void DrawSkewedQuad(
         float x0, float y0, float x1, float y1,
         float x2, float y2, float x3, float y3,
-        IDirect3DTexture9* tex, u32 tint
+        TextureHandle tex, u32 tint
     );
     void DrawText(float x, float y, const std::string& text, float scale, u32 color);
     void DrawTextCentered(float cx, float y, const std::string& text, float scale, u32 color);

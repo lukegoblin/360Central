@@ -36,6 +36,16 @@
 #ifdef _XBOX
 #include <xtl.h>
 #include <d3d9.h>
+#elif defined(__XSDK__)
+#include "xsdk/gpu.h"
+#include "xsdk/kernel.h"
+#include "xsdk/log.h"
+#include "xsdk/net.h"
+#include "xsdk/present.h"
+#include "xsdk/xam.h"
+
+// Raise XAM socket/buffer limits so FTP & cover/ROM downloads run at full LAN speed.
+extern "C" const XsdkNetworkLimits xsdk_network_limits = { 64, 16, 63, 63 };
 #else
 #include <iostream>
 #if !defined(_WIN32)
@@ -68,10 +78,11 @@ static std::string ResolveDashboardDir(
 
 } // namespace
 
-#ifdef _XBOX
+#if defined(_XBOX) || defined(__XSDK__)
 
 namespace {
 
+#ifdef _XBOX
 static IDirect3D9*       g_d3d    = NULL;
 static IDirect3DDevice9* g_device = NULL;
 
@@ -101,18 +112,44 @@ static bool InitD3D9() {
     );
     return SUCCEEDED(hr) && g_device != NULL;
 }
+#else
+static uint32_t g_disp_w = 1280;
+static uint32_t g_disp_h = 720;
+
+static void CopyAsciiToUtf16(const char* src, uint16_t* dst, size_t max_chars) {
+    if (!dst || max_chars == 0) return;
+    size_t i = 0;
+    if (src) {
+        for (; src[i] != '\0' && i + 1 < max_chars; ++i) {
+            dst[i] = static_cast<uint16_t>(static_cast<unsigned char>(src[i]));
+        }
+    }
+    dst[i] = 0;
+}
+#endif
 
 static bool PromptXboxKeyboard(
-    const WCHAR* title_w,
-    const WCHAR* desc_w,
+    const char* title_ascii,
+    const char* desc_ascii,
     const std::string& initial_text,
     std::string& out_text
 ) {
+#ifdef _XBOX
+    WCHAR title_w[128];
+    WCHAR desc_w[128];
     WCHAR init_w[128];
     WCHAR result_w[128];
+    ZeroMemory(title_w, sizeof(title_w));
+    ZeroMemory(desc_w, sizeof(desc_w));
     ZeroMemory(init_w, sizeof(init_w));
     ZeroMemory(result_w, sizeof(result_w));
 
+    for (size_t i = 0; title_ascii && title_ascii[i] && i < 126; ++i) {
+        title_w[i] = static_cast<WCHAR>(static_cast<unsigned char>(title_ascii[i]));
+    }
+    for (size_t i = 0; desc_ascii && desc_ascii[i] && i < 126; ++i) {
+        desc_w[i] = static_cast<WCHAR>(static_cast<unsigned char>(desc_ascii[i]));
+    }
     for (size_t i = 0; i < initial_text.size() && i < 126; ++i) {
         init_w[i] = static_cast<WCHAR>(static_cast<unsigned char>(initial_text[i]));
     }
@@ -144,12 +181,55 @@ static bool PromptXboxKeyboard(
         }
     }
     return true;
+#else
+    uint16_t title_u16[128];
+    uint16_t desc_u16[128];
+    uint16_t init_u16[128];
+    uint16_t result_u16[128];
+    std::memset(title_u16, 0, sizeof(title_u16));
+    std::memset(desc_u16, 0, sizeof(desc_u16));
+    std::memset(init_u16, 0, sizeof(init_u16));
+    std::memset(result_u16, 0, sizeof(result_u16));
+
+    CopyAsciiToUtf16(title_ascii, title_u16, 128);
+    CopyAsciiToUtf16(desc_ascii, desc_u16, 128);
+    CopyAsciiToUtf16(initial_text.c_str(), init_u16, 128);
+
+    XAM_OVERLAPPED ov;
+    std::memset(&ov, 0, sizeof(ov));
+    uint32_t ret = xsdk_xam_keyboard(0, title_u16, desc_u16, init_u16, result_u16, 127, &ov);
+    if (ret != ERROR_IO_PENDING && ret != ERROR_SUCCESS) return false;
+
+    if (ret == ERROR_IO_PENDING) {
+        for (;;) {
+            // XAM dialogs only render while the title keeps presenting frames.
+            uint32_t fb_addr = 0;
+            if (NT_SUCCESS(xsdk_present_begin(&fb_addr, 5000))) {
+                xsdk_gpu_set_target(g_disp_w, g_disp_h);
+                xsdk_gpu_resolve(fb_addr, g_disp_w, g_disp_h, 0xFF0D1117u);
+                xsdk_present_end();
+            }
+            uint32_t status = xsdk_xam_wait(&ov, 0, NULL);
+            if (status == ERROR_IO_INCOMPLETE) continue;
+            if (status != ERROR_SUCCESS || ov.extended_error != 0) return false;
+            break;
+        }
+    }
+
+    out_text.clear();
+    for (int i = 0; i < 127 && result_u16[i] != 0; ++i) {
+        if (result_u16[i] >= 32 && result_u16[i] <= 126) {
+            out_text.push_back(static_cast<char>(result_u16[i]));
+        }
+    }
+    return true;
+#endif
 }
 
 static bool PromptXboxSearchKeyboard(const std::string& current_query, std::string& out_query) {
     return PromptXboxKeyboard(
-        L"360Central Library Search",
-        L"Filter by title, console, or Title ID (leave blank to clear):",
+        "360Central Library Search",
+        "Filter by title, console, or Title ID (leave blank to clear):",
         current_query,
         out_query
     );
@@ -201,7 +281,14 @@ static bool EnsureFirstBootConsoleBackup(
 
 } // namespace
 
+#ifdef _XBOX
 void __cdecl main() {
+#else
+int main(int argc, char** argv) {
+    (void)argc;
+    (void)argv;
+    xsdk_log_write("360Central: starting native xsdk dashboard");
+#endif
     std::vector<c360::MountedDriveInfo> drives;
     c360::TxbmConfig txbm_cfg;
     c360::DashboardSettings settings;
@@ -344,6 +431,7 @@ void __cdecl main() {
     bool stream_plugin_present = !c360::FindResidentPluginPath(dash_dir).empty();
     bool stream_plugin2_reg = (c360::ToLowerAscii(launch_ini.GetPlugin(2)).find("360centralplugin.xex") != std::string::npos);
 
+#ifdef _XBOX
     if (!InitD3D9()) {
         OutputDebugStringA("[360Central] D3D9 init failed — returning to system dashboard.\n");
         ftp_server.Stop();
@@ -360,6 +448,32 @@ void __cdecl main() {
         XLaunchNewImage("", 0);
         return;
     }
+#else
+    NTSTATUS gpu_st = xsdk_gpu_open();
+    if (!NT_SUCCESS(gpu_st)) {
+        xsdk_log_write("360Central: xsdk_gpu_open failed: 0x%08X", static_cast<unsigned>(gpu_st));
+        ftp_server.Stop();
+        return 1;
+    }
+    NTSTATUS pres_st = xsdk_present_open(XSDK_DISPLAY_720P, 2, 1, &g_disp_w, &g_disp_h);
+    if (!NT_SUCCESS(pres_st)) {
+        xsdk_log_write("360Central: xsdk_present_open failed: 0x%08X", static_cast<unsigned>(pres_st));
+        ftp_server.Stop();
+        xsdk_gpu_close();
+        return 1;
+    }
+
+    c360::DashboardUI ui;
+    if (!ui.InitGraphics(g_disp_w, g_disp_h)) {
+        xsdk_log_write("360Central: UI graphics init failed");
+        ftp_server.Stop();
+        xsdk_present_close();
+        xsdk_gpu_close();
+        return 1;
+    }
+    // Register XAM notification listener for Xbox Guide overlay detection
+    (void)xsdk_system_ui_open();
+#endif
 
     ui.BindServices(drives, &file_manager, &launch_ini, &theme_manager);
     ui.ApplySettings(settings);
@@ -471,8 +585,8 @@ void __cdecl main() {
                     asset_scraper.EnqueueMissingCovers(library.Items(), 48);
                 }
                 char msg[96];
-                _snprintf_s(msg, sizeof(msg), _TRUNCATE, "Library synced: %u titles ready",
-                            static_cast<unsigned int>(library.Items().size()));
+                C360_SNPRINTF(msg, sizeof(msg), "Library synced: %u titles ready",
+                              static_cast<unsigned int>(library.Items().size()));
                 toast_msg = msg;
                 toast_timer = 150;
             }
@@ -498,7 +612,12 @@ void __cdecl main() {
             if (toast_timer == 0) toast_msg.clear();
         }
 
+#ifdef __XSDK__
+        bool guide_open = xsdk_system_ui_open();
+        c360::InputFrame frame_in = guide_open ? c360::InputFrame() : input.Poll();
+#else
         c360::InputFrame frame_in = input.Poll();
+#endif
 
         c360::DashboardAction act = ui.Update(frame_in, library);
         if (!act.message.empty()) {
@@ -569,7 +688,11 @@ void __cdecl main() {
         } else if (act.type == c360::ACTION_LAUNCH_RAW_XEX) {
             if (!act.item_id.empty() && c360::FileExists(act.item_id)) {
                 ftp_server.Stop();
+#ifdef _XBOX
                 XLaunchNewImage(act.item_id.c_str(), 0);
+#else
+                xsdk_launch(act.item_id.c_str(), NULL, 0);
+#endif
             } else {
                 toast_msg = "Executable not found: " + act.item_id;
                 toast_timer = 180;
@@ -606,7 +729,7 @@ void __cdecl main() {
             toast_timer = 180;
         } else if (act.type == c360::ACTION_ADD_SCAN_PATH_OSK) {
             std::string new_path;
-            if (PromptXboxKeyboard(L"Add Custom Scan Path", L"Enter folder path (e.g. Usb0:\\MyGames):", "Usb0:\\", new_path) && !new_path.empty()) {
+            if (PromptXboxKeyboard("Add Custom Scan Path", "Enter folder path (e.g. Usb0:\\MyGames):", "Usb0:\\", new_path) && !new_path.empty()) {
                 settings.custom_scan_paths.push_back(new_path);
                 c360::SaveDashboardSettings(dash_dir, settings);
                 scanner.Start(drives, txbm_cfg, consoles, &settings.custom_scan_paths);
@@ -617,7 +740,7 @@ void __cdecl main() {
             const c360::LibraryItem* cur_it = library.FindById(act.item_id);
             if (cur_it) {
                 std::string cat;
-                if (PromptXboxKeyboard(L"Assign Custom Category", L"Category name (e.g. Co-op, Backlog; blank to clear):", cur_it->custom_category, cat)) {
+                if (PromptXboxKeyboard("Assign Custom Category", "Category name (e.g. Co-op, Backlog; blank to clear):", cur_it->custom_category, cat)) {
                     library.SetCustomCategory(cur_it->id, cat);
                     if (!cat.empty()) {
                         bool exists = false;
@@ -701,7 +824,7 @@ void __cdecl main() {
             }
         } else if (act.type == c360::ACTION_FM_RENAME_OSK) {
             std::string new_name;
-            if (PromptXboxKeyboard(L"Rename File / Folder", L"Enter new name:", act.item_id, new_name) && !new_name.empty()) {
+            if (PromptXboxKeyboard("Rename File / Folder", "Enter new name:", act.item_id, new_name) && !new_name.empty()) {
                 std::string fm_msg;
                 file_manager.RenameSelected(new_name, drives, fm_msg);
                 toast_msg = fm_msg;
@@ -709,7 +832,7 @@ void __cdecl main() {
             }
         } else if (act.type == c360::ACTION_FM_MKDIR_OSK) {
             std::string folder_name;
-            if (PromptXboxKeyboard(L"Create New Folder", L"Enter folder name:", "NewFolder", folder_name) && !folder_name.empty()) {
+            if (PromptXboxKeyboard("Create New Folder", "Enter folder name:", "NewFolder", folder_name) && !folder_name.empty()) {
                 std::string fm_msg;
                 file_manager.MakeDirectory(folder_name, drives, fm_msg);
                 toast_msg = fm_msg;
@@ -732,7 +855,7 @@ void __cdecl main() {
         } else if (act.type == c360::ACTION_COMPANION_MANUAL_IP_OSK) {
             std::string ip_in;
             std::string init_ip = !settings.companion_host.empty() ? settings.companion_host : std::string("192.168.1.");
-            if (PromptXboxKeyboard(L"PC Companion IP Address", L"Enter Windows/macOS PC LAN IP (port 36001):", init_ip, ip_in) && !ip_in.empty()) {
+            if (PromptXboxKeyboard("PC Companion IP Address", "Enter Windows/macOS PC LAN IP (port 36001):", init_ip, ip_in) && !ip_in.empty()) {
                 settings.companion_host = c360::TrimAscii(ip_in);
                 if (settings.companion_port <= 0) settings.companion_port = c360::kCompanionDefaultHttpPort;
                 c360::SaveDashboardSettings(dash_dir, settings);
@@ -754,7 +877,7 @@ void __cdecl main() {
                 toast_timer = 180;
             } else {
                 std::string pin_str;
-                if (PromptXboxKeyboard(L"Pair 360Central PC Companion", L"Enter the 6-digit PIN shown on your Windows/macOS PC:", "", pin_str) && !pin_str.empty()) {
+                if (PromptXboxKeyboard("Pair 360Central PC Companion", "Enter the 6-digit PIN shown on your Windows/macOS PC:", "", pin_str) && !pin_str.empty()) {
                     std::string perr;
                     std::string ftp_dev = !txbm_cfg.source_drive.empty() ? txbm_cfg.source_drive : std::string("Hdd1");
                     if (!ftp_dev.empty() && ftp_dev[ftp_dev.size() - 1] == ':') ftp_dev.erase(ftp_dev.size() - 1);
@@ -817,7 +940,7 @@ void __cdecl main() {
             std::string q = ui.DiscoverQuery();
             bool proceed = (act.aux_index == 1 && !q.empty());
             if (!proceed) {
-                proceed = PromptXboxKeyboard(L"Discover Internet Archive", L"Search games, ROM packs, or ISOs:", q, q) && !q.empty();
+                proceed = PromptXboxKeyboard("Discover Internet Archive", "Search games, ROM packs, or ISOs:", q, q) && !q.empty();
             }
             if (proceed) {
                 if (!companion.IsConfigured()) {
@@ -1030,7 +1153,7 @@ void __cdecl main() {
         } else if (act.type == c360::ACTION_STREAM_SET_IP_OSK) {
             std::string ip_in;
             std::string init_ip = !stream_cfg.target_ip.empty() ? stream_cfg.target_ip : std::string("192.168.1.");
-            if (PromptXboxKeyboard(L"Stream Receiver PC/Mac IP", L"Enter Windows/macOS PC LAN IP for Audio/Video stream:", init_ip, ip_in) && !ip_in.empty()) {
+            if (PromptXboxKeyboard("Stream Receiver PC/Mac IP", "Enter Windows/macOS PC LAN IP for Audio/Video stream:", init_ip, ip_in) && !ip_in.empty()) {
                 stream_cfg.target_ip = c360::TrimAscii(ip_in);
                 c360::SaveStreamConfig(dash_dir, stream_cfg);
                 stream_client.Configure(stream_cfg);
@@ -1118,7 +1241,7 @@ void __cdecl main() {
             std::string prompt = act.item_id;
             bool ok_prompt = (act.type == c360::ACTION_AI_RUN_PRESET && !prompt.empty());
             if (!ok_prompt && act.type == c360::ACTION_AI_PROMPT_OSK) {
-                ok_prompt = PromptXboxKeyboard(L"360Central AI Chat", L"Ask 360Central AI (e.g. Get me 15 GBA RPGs):", "", prompt) && !prompt.empty();
+                ok_prompt = PromptXboxKeyboard("360Central AI Chat", "Ask 360Central AI (e.g. Get me 15 GBA RPGs):", "", prompt) && !prompt.empty();
             }
             if (ok_prompt && companion.IsConfigured()) {
                 std::string rid, aerr;
@@ -1172,6 +1295,7 @@ void __cdecl main() {
 
         ui.Render(library, drives, scanner.GetProgress(), toast_msg);
 
+#ifdef _XBOX
         // Optional dashboard live video streaming throttled cleanly to configured FPS
         if (stream_cfg.video_enabled && !stream_cfg.target_ip.empty()) {
             unsigned int frame_div = static_cast<unsigned int>(stream_cfg.video_fps > 0 ? (60 / stream_cfg.video_fps) : 4);
@@ -1180,6 +1304,7 @@ void __cdecl main() {
                 stream_client.CaptureAndSendD3D9FrontBuffer(g_device);
             }
         }
+#endif
     }
 
     stream_client.CloseSockets();
@@ -1188,9 +1313,15 @@ void __cdecl main() {
     ftp_server.Stop();
     scanner.WaitForCompletion();
     ui.ShutdownGraphics();
+#ifdef _XBOX
     if (g_device) g_device->Release();
     if (g_d3d)    g_d3d->Release();
     XLaunchNewImage("", 0);
+#else
+    xsdk_present_close();
+    xsdk_gpu_close();
+    return 0;
+#endif
 }
 
 #else

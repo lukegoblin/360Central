@@ -2,6 +2,10 @@
 
 #include <cstring>
 
+#ifdef __XSDK__
+#include "xsdk/gpu.h"
+#endif
+
 namespace c360 {
 
 // Compact public-domain 8x8 pixel bitmap font for printable ASCII 0x20 (' ') through 0x7E ('~')
@@ -106,11 +110,17 @@ static const u8 kFont8x8[95][8] = {
 BitmapFont::BitmapFont()
 #ifdef _XBOX
     : atlas_(NULL)
+#elif defined(__XSDK__)
+    : atlas_ready_(false)
 #endif
-{}
+{
+#ifdef __XSDK__
+    std::memset(&atlas_, 0, sizeof(atlas_));
+#endif
+}
 
 BitmapFont::~BitmapFont() {
-#ifdef _XBOX
+#if defined(_XBOX) || defined(__XSDK__)
     Shutdown();
 #endif
 }
@@ -189,6 +199,43 @@ void BitmapFont::Shutdown() {
     if (atlas_) {
         atlas_->Release();
         atlas_ = NULL;
+    }
+}
+#elif defined(__XSDK__)
+bool BitmapFont::Init() {
+    Shutdown();
+    if (!NT_SUCCESS(xsdk_texture_create(&atlas_, XSDK_FORMAT_A8R8G8B8, 128, 64, 1, false))) {
+        return false;
+    }
+
+    u32 pixels[128 * 64];
+    std::memset(pixels, 0, sizeof(pixels));
+    for (int idx = 0; idx < 95; ++idx) {
+        int col = idx % 16;
+        int row = idx / 16;
+        const u8* glyph = kFont8x8[idx];
+        for (int py = 0; py < 8; ++py) {
+            u32* line = pixels + (row * 8 + py) * 128 + (col * 8);
+            u8 bits = glyph[py];
+            for (int px = 0; px < 8; ++px) {
+                bool on = (bits & (0x80 >> px)) != 0;
+                line[px] = on ? 0xFFFFFFFFu : 0x00FFFFFFu;
+            }
+        }
+    }
+
+    xsdk_texture_upload(&atlas_, 0, pixels, 128 * 4);
+    xsdk_gpu_invalidate(atlas_.address, atlas_.size_bytes);
+    atlas_ready_ = true;
+    return true;
+}
+
+void BitmapFont::Shutdown() {
+    if (atlas_ready_) {
+        xsdk_gpu_wait(xsdk_gpu_fence(), 500);
+        xsdk_texture_free(&atlas_);
+        std::memset(&atlas_, 0, sizeof(atlas_));
+        atlas_ready_ = false;
     }
 }
 #endif
