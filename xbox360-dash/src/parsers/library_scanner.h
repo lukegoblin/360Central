@@ -19,19 +19,23 @@ struct ScanProgress {
     ScanProgress();
 };
 
+typedef void (*ScanProgressCallback)(void* ctx, const ScanProgress& progress);
+
 // Synchronous unified library scan across all mounted drives:
-//  - Xbox 360 GOD & XBLA (Content/0000000000000000 + Games Xbox360) + DLC/TU counts
-//  - Loose Xbox 360 default.xex folders
-//  - Original Xbox default.xbe folders (Games Xbox)
+//  - Xbox 360 GOD & XBLA (Content/0000000000000000 + Games Xbox360 + Games/Xbox360/XBLA) + DLC/TU counts
+//  - Loose Xbox 360 default.xex & nested iso2god folders
+//  - Original Xbox default.xbe folders (Games Xbox + Xbox1)
 //  - Homebrew .xex folders (Homebrew)
-//  - All 40 Salvia 360 retro ROM folders (Apps/Salvia/roms/<console>)
+//  - All 40 Salvia 360 retro ROM folders (Apps/Salvia/roms/<console> + ROMS/<console>)
 void ScanAllMountedDrives(
     const std::vector<MountedDriveInfo>& drives,
     const TxbmConfig& txbm,
     const std::vector<ConsoleDefinition>& consoles,
     std::vector<LibraryItem>& out_items,
     ScanProgress* progress_out = NULL,
-    const std::vector<std::string>* custom_scan_paths = NULL
+    const std::vector<std::string>* custom_scan_paths = NULL,
+    ScanProgressCallback on_progress = NULL,
+    void* progress_ctx = NULL
 );
 
 // Non-blocking background library scanner so 60fps UI boots instantly from library.db

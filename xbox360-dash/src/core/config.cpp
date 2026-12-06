@@ -94,15 +94,16 @@ DashboardSettings::DashboardSettings()
       salvia_handoff_path("Apps/Salvia/salvia_handoff.json"),
       salvia_auto_resume(false),
       auto_scrape_covers(true),
+      welcome_seen(false),
       ftp_enabled(true),
       ftp_port(21),
       ftp_user("xboxftp"),
       ftp_pass("xboxftp"),
       fan_manual_override(false),
       fan_manual_percent(55),
-      fan_target_cpu_c(65),
-      fan_target_gpu_c(65),
-      fan_target_edram_c(65),
+      fan_target_cpu_c(75),
+      fan_target_gpu_c(75),
+      fan_target_edram_c(75),
       companion_enabled(true),
       companion_host(""),
       companion_port(36001),
@@ -734,6 +735,7 @@ bool LoadDashboardSettings(const std::string& dash_dir, DashboardSettings& out_s
     ExtractJsonStringField(text, "salvia_handoff_path", out_settings.salvia_handoff_path);
     ExtractJsonBoolField(text, "salvia_auto_resume", out_settings.salvia_auto_resume);
     ExtractJsonBoolField(text, "auto_scrape_covers", out_settings.auto_scrape_covers);
+    ExtractJsonBoolField(text, "welcome_seen", out_settings.welcome_seen);
     ExtractJsonStringArrayPreserveCase(text, "custom_scan_paths", out_settings.custom_scan_paths);
     ExtractJsonStringArrayPreserveCase(text, "custom_categories", out_settings.custom_categories);
     ExtractJsonBoolField(text, "ftp_enabled", out_settings.ftp_enabled);
@@ -769,6 +771,7 @@ bool SaveDashboardSettings(const std::string& dash_dir, const DashboardSettings&
     ofs << "  \"salvia_handoff_path\": \"" << EscapeJsonString(s.salvia_handoff_path) << "\",\n";
     ofs << "  \"salvia_auto_resume\": " << (s.salvia_auto_resume ? "true" : "false") << ",\n";
     ofs << "  \"auto_scrape_covers\": " << (s.auto_scrape_covers ? "true" : "false") << ",\n";
+    ofs << "  \"welcome_seen\": " << (s.welcome_seen ? "true" : "false") << ",\n";
     ofs << "  \"custom_scan_paths\": [";
     for (size_t i = 0; i < s.custom_scan_paths.size(); ++i) {
         if (i > 0) ofs << ", ";

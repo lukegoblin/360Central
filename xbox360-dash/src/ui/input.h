@@ -37,6 +37,9 @@ public:
     // Polls controllers 0..3 via XInput on Xbox 360 (no-op returning idle InputFrame on headless Win32)
     InputFrame Poll();
 
+    // Syncs button state without emitting edge triggers (prevents phantom presses after Guide/Keyboard closes)
+    void PollSilent();
+
 private:
 #if defined(_XBOX) || defined(__XSDK__)
     u32 prev_buttons_;
@@ -46,6 +49,7 @@ private:
     int hold_down_;
     int hold_left_;
     int hold_right_;
+    int hold_exit_chord_;
 #endif
 
     static bool TickRepeat(bool held, int& counter);

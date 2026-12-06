@@ -99,6 +99,7 @@ struct DashboardSettings {
     std::string salvia_handoff_path;
     bool salvia_auto_resume;
     bool auto_scrape_covers;
+    bool welcome_seen;
     std::vector<std::string> custom_scan_paths;
     std::vector<std::string> custom_categories;
     bool ftp_enabled;

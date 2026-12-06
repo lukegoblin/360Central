@@ -82,6 +82,8 @@ static std::string ResolveDashboardDir(
 
 namespace {
 
+static c360::ControllerInput* g_active_input = NULL;
+
 #ifdef _XBOX
 static IDirect3D9*       g_d3d    = NULL;
 static IDirect3DDevice9* g_device = NULL;
@@ -172,7 +174,10 @@ static bool PromptXboxKeyboard(
         Sleep(16);
     }
 
-    if (XGetOverlappedResult(&ov, NULL, TRUE) != ERROR_SUCCESS) return false;
+    if (XGetOverlappedResult(&ov, NULL, TRUE) != ERROR_SUCCESS) {
+        if (g_active_input) g_active_input->PollSilent();
+        return false;
+    }
 
     out_text.clear();
     for (int i = 0; i < 127 && result_w[i] != 0; ++i) {
@@ -180,6 +185,7 @@ static bool PromptXboxKeyboard(
             out_text.push_back(static_cast<char>(result_w[i]));
         }
     }
+    if (g_active_input) g_active_input->PollSilent();
     return true;
 #else
     uint16_t title_u16[128];
@@ -195,10 +201,20 @@ static bool PromptXboxKeyboard(
     CopyAsciiToUtf16(desc_ascii, desc_u16, 128);
     CopyAsciiToUtf16(initial_text.c_str(), init_u16, 128);
 
+    uint32_t user_idx = 0;
+    char gamertag[XSDK_XAM_GAMERTAG_BYTES];
+    std::memset(gamertag, 0, sizeof(gamertag));
+    if (xsdk_xam_signed_in_user(&user_idx, gamertag) != ERROR_SUCCESS || user_idx >= XSDK_XAM_USERS) {
+        user_idx = 0;
+    }
+
     XAM_OVERLAPPED ov;
-    std::memset(&ov, 0, sizeof(ov));
-    uint32_t ret = xsdk_xam_keyboard(0, title_u16, desc_u16, init_u16, result_u16, 127, &ov);
-    if (ret != ERROR_IO_PENDING && ret != ERROR_SUCCESS) return false;
+    xsdk_xam_prepare(&ov);
+    uint32_t ret = xsdk_xam_keyboard(user_idx, title_u16, desc_u16, init_u16, result_u16, 127, &ov);
+    if (ret != ERROR_IO_PENDING && ret != ERROR_SUCCESS) {
+        if (g_active_input) g_active_input->PollSilent();
+        return false;
+    }
 
     if (ret == ERROR_IO_PENDING) {
         for (;;) {
@@ -209,9 +225,13 @@ static bool PromptXboxKeyboard(
                 xsdk_gpu_resolve(fb_addr, g_disp_w, g_disp_h, 0xFF0D1117u);
                 xsdk_present_end();
             }
+            if (g_active_input) g_active_input->PollSilent();
             uint32_t status = xsdk_xam_wait(&ov, 0, NULL);
             if (status == ERROR_IO_INCOMPLETE) continue;
-            if (status != ERROR_SUCCESS || ov.extended_error != 0) return false;
+            if (status != ERROR_SUCCESS || ov.extended_error != 0) {
+                if (g_active_input) g_active_input->PollSilent();
+                return false;
+            }
             break;
         }
     }
@@ -222,6 +242,7 @@ static bool PromptXboxKeyboard(
             out_text.push_back(static_cast<char>(result_u16[i]));
         }
     }
+    if (g_active_input) g_active_input->PollSilent();
     return true;
 #endif
 }
@@ -362,6 +383,7 @@ int main(int argc, char** argv) {
     c360::LiveSafetyReport boot_live_safety = launch_ini.EvaluateLiveSafety();
 
     // 4. Phase 4 services: JSON Theme Manager & Async On-Console Cover Scraper
+    c360::InitHttpSubsystem();
     c360::ThemeManager theme_manager;
     theme_manager.LoadThemesFromDir(c360::JoinPath(dash_dir, "themes"));
     if (!settings.theme.empty()) {
@@ -483,6 +505,7 @@ int main(int argc, char** argv) {
 
     ui.BindServices(drives, &file_manager, &launch_ini, &theme_manager);
     ui.ApplySettings(settings);
+    ui.SetNetworkOnline(c360::IsNetworkOnline());
     ui.SetSalviaContext(salvia_backend, consoles);
     ui.SetSystemTelemetry(
         telemetry, hw_monitor.GetFanPolicy(),
@@ -525,17 +548,24 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Show friendly one-time Welcome & Controls Quick-Start Guide on first boot
+    if (!settings.welcome_seen && !returned_from_salvia) {
+        ui.OpenOverlay(c360::OVERLAY_WELCOME_GUIDE);
+    }
+
     // Seamless first-boot automatic console backup (eliminates manual dump/BACK prompts after ABadAvatar)
     EnsureFirstBootConsoleBackup(dash_dir, launch_ini_path, telemetry);
 
     c360::ControllerInput input;
+    g_active_input = &input;
     unsigned int loop_frame = 0;
     std::string last_focused_scrape_id;
 
     for (;;) {
-        // Poll SMC hardware sensors & FTP stats every ~5 seconds (300 frames) so I2C bus never stutters 60fps UI
+        // Poll SMC hardware sensors, network link & FTP stats every ~5 seconds (300 frames) so I2C bus never stutters 60fps UI
         if ((loop_frame % 300) == 0) {
             telemetry = hw_monitor.Poll();
+            ui.SetNetworkOnline(c360::IsNetworkOnline());
             ui.SetSystemTelemetry(
                 telemetry, hw_monitor.GetFanPolicy(),
                 ftp_server.IsRunning(), ftp_server.BoundPort() > 0 ? ftp_server.BoundPort() : ftp_cfg.port,
@@ -597,7 +627,7 @@ int main(int argc, char** argv) {
                 if (cur && cur->id != last_focused_scrape_id) {
                     last_focused_scrape_id = cur->id;
                     if (cur->cover_path.empty() || !c360::FileExists(cur->cover_path)) {
-                        asset_scraper.RequestCover(*cur);
+                        asset_scraper.PrioritizeCover(*cur);
                     }
                 }
             }
@@ -610,7 +640,12 @@ int main(int argc, char** argv) {
 
 #ifdef __XSDK__
         bool guide_open = xsdk_system_ui_open();
-        c360::InputFrame frame_in = guide_open ? c360::InputFrame() : input.Poll();
+        c360::InputFrame frame_in;
+        if (guide_open) {
+            input.PollSilent(); // Keep button state synced so closing Xbox Guide never fires phantom presses
+        } else {
+            frame_in = input.Poll();
+        }
 #else
         c360::InputFrame frame_in = input.Poll();
 #endif
@@ -709,21 +744,29 @@ int main(int argc, char** argv) {
             ui.ExportSettings(settings);
             c360::SaveDashboardSettings(dash_dir, settings);
         } else if (act.type == c360::ACTION_SCRAPE_COVERS) {
-            if (!act.item_id.empty()) {
+            if (!c360::IsNetworkOnline()) {
+                toast_msg = "Xbox 360 is offline — connect Ethernet or Wi-Fi to download cover art.";
+            } else if (!act.item_id.empty()) {
+                asset_scraper.ResetFailed();
                 const c360::LibraryItem* one = library.FindById(act.item_id);
-                if (one && asset_scraper.RequestCover(*one)) {
-                    toast_msg = "Queued cover scrape for " + one->title;
+                if (one && asset_scraper.PrioritizeCover(*one)) {
+                    toast_msg = "Downloading cover online for " + one->title + "...";
                 } else {
-                    toast_msg = "Cover already cached or queued.";
+                    toast_msg = "Cover already cached locally.";
                 }
             } else {
+                asset_scraper.ResetFailed();
                 size_t enq = asset_scraper.EnqueueMissingCovers(library.Items(), 256);
-                char sbuf[96];
-                C360_SNPRINTF(sbuf, sizeof(sbuf), "Queued %u missing cover(s) for background scrape",
-                              static_cast<unsigned int>(enq));
-                toast_msg = sbuf;
+                if (enq > 0) {
+                    char sbuf[112];
+                    C360_SNPRINTF(sbuf, sizeof(sbuf), "Downloading %u missing cover(s) online in background...",
+                                  static_cast<unsigned int>(enq));
+                    toast_msg = sbuf;
+                } else {
+                    toast_msg = "All covers are already downloaded!";
+                }
             }
-            toast_timer = 180;
+            toast_timer = 210;
         } else if (act.type == c360::ACTION_ADD_SCAN_PATH_OSK) {
             std::string new_path;
             if (PromptXboxKeyboard("Add Custom Scan Path", "Enter folder path (e.g. Usb0:\\MyGames):", "Usb0:\\", new_path) && !new_path.empty()) {
@@ -1293,7 +1336,7 @@ int main(int argc, char** argv) {
                 if (!lr.ok) {
                     if (settings.ftp_enabled) ftp_server.Start(ftp_cfg);
                     toast_msg = lr.message;
-                    toast_timer = 210;
+                    toast_timer = 300;
                 }
             }
         }
@@ -1317,6 +1360,7 @@ int main(int argc, char** argv) {
     asset_scraper.Stop();
     ftp_server.Stop();
     scanner.WaitForCompletion();
+    g_active_input = NULL;
     ui.ShutdownGraphics();
 #ifdef _XBOX
     if (g_device) g_device->Release();
@@ -1450,7 +1494,28 @@ int main(int argc, char** argv) {
                   << "\n";
     }
 
-    // Exercise UI controller state machine: tab switch, coverflow toggle, detail sheet, favorite, search
+    // Exercise UI controller state machine: welcome guide, console filter checkboxes, layout toggle
+    {
+        ui.OpenOverlay(c360::OVERLAY_WELCOME_GUIDE);
+        c360::InputFrame win;
+        win.btn_a = true;
+        c360::DashboardAction wact = ui.Update(win, reloaded);
+        if (ui.CurrentOverlay() != c360::OVERLAY_NONE || !ui.WelcomeSeen() || wact.type != c360::ACTION_SAVE_SETTINGS) {
+            std::cerr << "  WELCOME GUIDE DISMISS FAILED\n";
+            return 12;
+        }
+        c360::InputFrame fin;
+        fin.btn_y = true;
+        ui.Update(fin, reloaded); // Open Per-Console Checkboxes Filter Drawer
+        if (ui.CurrentOverlay() != c360::OVERLAY_CONSOLE_FILTERS) {
+            std::cerr << "  CONSOLE FILTER DRAWER OPEN FAILED\n";
+            return 13;
+        }
+        fin = c360::InputFrame();
+        fin.btn_b = true;
+        ui.Update(fin, reloaded); // Close Filter Drawer
+    }
+
     c360::InputFrame in;
     in.btn_back = true;
     ui.Update(in, reloaded); // Open Quick Menu

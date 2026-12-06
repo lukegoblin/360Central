@@ -33,6 +33,9 @@ typedef SOCKET c360_http_sock_t;
 #ifdef C360_HAS_CURL
 #include <curl/curl.h>
 #endif
+#ifdef __XSDK__
+#include "xsdk/net.h"
+#endif
 typedef int c360_http_sock_t;
 #define C360_HTTP_INVALID_SOCK (-1)
 #define C360_HTTP_CLOSE(s) ::close(s)
@@ -253,6 +256,36 @@ static int C360CurlSockOptCb(void* userdata, curl_socket_t fd, curlsocktype purp
 }
 #endif
 
+#ifdef C360_HAS_CURL
+static bool g_curl_global_inited = false;
+#endif
+
+void InitHttpSubsystem() {
+#ifdef C360_HAS_CURL
+    if (!g_curl_global_inited) {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+        g_curl_global_inited = true;
+    }
+#endif
+}
+
+bool IsNetworkOnline() {
+#ifdef __XSDK__
+    uint32_t link = 0;
+    if (xsdk_net_link(&link) != 0 || (link & XSDK_NET_LINK_ACTIVE) == 0) {
+        return false;
+    }
+    struct in_addr addr;
+    std::memset(&addr, 0, sizeof(addr));
+    if (xsdk_net_address(&addr) != 0 || addr.s_addr == 0) {
+        return false;
+    }
+    return true;
+#else
+    return true;
+#endif
+}
+
 bool HttpGetBytes(
     const std::string& url,
     std::vector<u8>& out_body,
@@ -266,11 +299,7 @@ bool HttpGetBytes(
 
 #ifdef C360_HAS_CURL
     // Native HTTP + HTTPS (TLS 1.2) via xenosworks curl-xenon + mbedtls-xenon
-    static bool s_curl_inited = false;
-    if (!s_curl_inited) {
-        curl_global_init(CURL_GLOBAL_DEFAULT);
-        s_curl_inited = true;
-    }
+    InitHttpSubsystem();
 
     CURL* curl = curl_easy_init();
     if (!curl) {

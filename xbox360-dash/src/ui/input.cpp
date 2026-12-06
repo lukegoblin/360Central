@@ -34,7 +34,8 @@ ControllerInput::ControllerInput()
       hold_up_(0),
       hold_down_(0),
       hold_left_(0),
-      hold_right_(0)
+      hold_right_(0),
+      hold_exit_chord_(0)
 #endif
 {}
 
@@ -146,11 +147,29 @@ InputFrame ControllerInput::Poll() {
     prev_lt_ = cur_lt;
     prev_rt_ = cur_rt;
 
-    f.exit_chord = ((combined_buttons & kBtnStart) != 0) &&
-                   ((combined_buttons & kBtnBack) != 0);
+    bool raw_exit = ((combined_buttons & kBtnStart) != 0) &&
+                    ((combined_buttons & kBtnBack) != 0);
+    if (raw_exit) {
+        ++hold_exit_chord_;
+        f.exit_chord = (hold_exit_chord_ >= 20); // ~0.33s deliberate hold prevents accidental exits
+    } else {
+        hold_exit_chord_ = 0;
+        f.exit_chord = false;
+    }
 #endif
 
     return f;
+}
+
+void ControllerInput::PollSilent() {
+#if defined(_XBOX) || defined(__XSDK__)
+    (void)Poll();
+    hold_up_ = 0;
+    hold_down_ = 0;
+    hold_left_ = 0;
+    hold_right_ = 0;
+    hold_exit_chord_ = 0;
+#endif
 }
 
 } // namespace c360

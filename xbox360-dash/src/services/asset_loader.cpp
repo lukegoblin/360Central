@@ -238,6 +238,29 @@ static std::string MapSystemToLibretroGitHubRepo(const std::string& sys_name) {
     return out;
 }
 
+static void PushUniqueCandidate(std::vector<std::string>& list, const std::string& cand) {
+    if (cand.empty()) return;
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (list[i] == cand) return;
+    }
+    list.push_back(cand);
+}
+
+static std::string MoveLeadingTheForLibretro(const std::string& base_title) {
+    // Libretro Thumbnails names "The Legend of Zelda - Ocarina of Time" as
+    // "Legend of Zelda, The - Ocarina of Time", and "The Simpsons" as "Simpsons, The".
+    if (base_title.size() <= 4) return "";
+    std::string pfx = ToLowerAscii(base_title.substr(0, 4));
+    if (pfx != "the ") return "";
+    std::string rest = TrimAscii(base_title.substr(4));
+    if (rest.empty()) return "";
+    size_t dash = rest.find(" - ");
+    if (dash != std::string::npos) {
+        return rest.substr(0, dash) + ", The" + rest.substr(dash);
+    }
+    return rest + ", The";
+}
+
 static bool TryDownloadLibretroBoxart(
     const AssetScraperConfig& cfg,
     const LibraryItem& item,
@@ -252,38 +275,50 @@ static bool TryDownloadLibretroBoxart(
     std::string gh_repo = PercentEncodePathSeg(MapSystemToLibretroGitHubRepo(sys_name));
 
     std::vector<std::string> candidate_titles;
-    candidate_titles.push_back(item.title);
+    PushUniqueCandidate(candidate_titles, TrimAscii(item.title));
+
     std::string base_title = StripRegionTagsForCover(item.title);
+    std::string the_swapped = MoveLeadingTheForLibretro(base_title);
+    static const char* kSuffixes[] = { " (USA)", " (USA, Europe)", " (World)", " (Europe)", " (Japan)", "" };
+
     if (!base_title.empty()) {
-        static const char* kSuffixes[] = { " (USA)", " (USA, Europe)", " (World)", " (Europe)", " (Japan)", "" };
         for (int s = 0; s < 6; ++s) {
-            std::string cand = base_title + kSuffixes[s];
-            bool seen = false;
-            for (size_t k = 0; k < candidate_titles.size(); ++k) {
-                if (candidate_titles[k] == cand) { seen = true; break; }
-            }
-            if (!seen) candidate_titles.push_back(cand);
+            PushUniqueCandidate(candidate_titles, base_title + kSuffixes[s]);
+        }
+    }
+    if (!the_swapped.empty()) {
+        for (int s = 0; s < 4; ++s) {
+            PushUniqueCandidate(candidate_titles, the_swapped + kSuffixes[s]);
         }
     }
 
+    int net_failures = 0;
     for (size_t i = 0; i < candidate_titles.size(); ++i) {
         std::string fn_enc = EncodeLibretroFilenameUrl(candidate_titles[i]) + ".png";
         std::vector<u8> img_bytes;
+        int http_status = 0;
 #ifdef C360_HAS_CURL
         // Primary: Fast GitHub raw CDN over native Xbox 360 HTTPS TLS 1.2 (same as desktop app!)
         std::string gh_url = "https://raw.githubusercontent.com/libretro-thumbnails/" + gh_repo +
                              "/master/Named_Boxarts/" + fn_enc;
-        if (HttpGetBytes(gh_url, img_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
+        if (HttpGetBytes(gh_url, img_bytes, &http_status, NULL, 4 * 1024 * 1024, 7000)) {
             if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
                 return true;
             }
+        } else if (http_status == 0) {
+            ++net_failures;
+            if (net_failures >= 2) return false; // Host/network unreachable; stop immediately
         }
 #endif
+        http_status = 0;
         std::string url = base + "/" + sys_enc + "/Named_Boxarts/" + fn_enc;
-        if (HttpGetBytes(url, img_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
+        if (HttpGetBytes(url, img_bytes, &http_status, NULL, 4 * 1024 * 1024, 7000)) {
             if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
                 return true;
             }
+        } else if (http_status == 0) {
+            ++net_failures;
+            if (net_failures >= 2) return false;
         }
     }
     return false;
@@ -458,6 +493,12 @@ static void SleepMsLocal(int ms) {
 
 void AsyncAssetScraper::WorkerLoop(AsyncAssetScraper::Impl* impl) {
     while (!impl->stop_requested) {
+        // When offline on Xbox 360, pause politely without burning timeouts or losing queued covers!
+        if (!IsNetworkOnline()) {
+            SleepMsLocal(500);
+            continue;
+        }
+
         LibraryItem next_item;
         bool has_job = false;
         AssetScraperConfig cfg_copy;
@@ -589,6 +630,43 @@ bool AsyncAssetScraper::RequestCover(const LibraryItem& item) {
     impl_->queue.push_back(item);
     impl_->Unlock();
     return true;
+}
+
+bool AsyncAssetScraper::PrioritizeCover(const LibraryItem& item) {
+    if (!impl_->running) return false;
+    if (!item.cover_path.empty() && FileExists(item.cover_path)) return false;
+    if (item.category == CAT_HOMEBREW) return false;
+
+    impl_->Lock();
+    // If already queued, move directly to the front so the visible 3D box downloads next!
+    for (std::deque<LibraryItem>::iterator it = impl_->queue.begin(); it != impl_->queue.end(); ++it) {
+        if (it->id == item.id) {
+            LibraryItem copy = *it;
+            impl_->queue.erase(it);
+            impl_->queue.push_front(copy);
+            impl_->Unlock();
+            return true;
+        }
+    }
+    // If not already attempted this session, insert directly at the front
+    if (impl_->seen_ids.find(item.id) != impl_->seen_ids.end()) {
+        impl_->Unlock();
+        return false;
+    }
+    impl_->seen_ids.insert(item.id);
+    impl_->queue.push_front(item);
+    impl_->Unlock();
+    return true;
+}
+
+void AsyncAssetScraper::ResetFailed() {
+    impl_->Lock();
+    impl_->seen_ids.clear();
+    for (size_t i = 0; i < impl_->queue.size(); ++i) {
+        impl_->seen_ids.insert(impl_->queue[i].id);
+    }
+    impl_->failed_count = 0;
+    impl_->Unlock();
 }
 
 size_t AsyncAssetScraper::EnqueueMissingCovers(const std::vector<LibraryItem>& items, size_t max_enqueue) {

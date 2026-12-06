@@ -58,7 +58,8 @@ enum OverlayMode {
     OVERLAY_AI_CHAT           = 12,
     OVERLAY_TRAINERS_CHEATS   = 13,
     OVERLAY_SYSTEM_LINK       = 14,
-    OVERLAY_STREAMING         = 15
+    OVERLAY_STREAMING         = 15,
+    OVERLAY_WELCOME_GUIDE     = 16
 };
 
 enum DashboardActionType {
@@ -175,6 +176,9 @@ public:
         const std::string& status_note = ""
     );
     void SetScraperStatus(size_t pending, size_t completed);
+    void SetNetworkOnline(bool online) { network_online_ = online; }
+    bool WelcomeSeen() const { return welcome_seen_; }
+    void SetWelcomeSeen(bool seen) { welcome_seen_ = seen; }
 
     // Phase 5 PC Companion, Discover, Queue & AI Chat data setters
     void SetCompanionState(
@@ -378,6 +382,8 @@ private:
     std::vector<RemoteTitleUpdate> tu_remote_;
 
     bool salvia_auto_resume_;
+    bool welcome_seen_;
+    bool network_online_;
     SalviaBackendInfo salvia_backend_;
     std::vector<ConsoleDefinition> consoles_;
 
@@ -517,12 +523,14 @@ private:
 
     void RenderHeader(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives, const ScanProgress& scan);
     void RenderFilterBar();
-    void RenderGrid(const LibraryDb& db);
-    void RenderCoverflow(const LibraryDb& db);
+    void RenderEmptyOrScanningState(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives, const ScanProgress& scan);
+    void RenderGrid(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives, const ScanProgress& scan);
+    void RenderCoverflow(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives, const ScanProgress& scan);
     void RenderBlades(const LibraryDb& db);
     void RenderDetailSheet(const LibraryDb& db);
     void RenderQuickMenu();
     void RenderConsoleFilters(const LibraryDb& db);
+    void RenderWelcomeGuide(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives);
     void RenderFileManager();
     void RenderSystemHardware();
     void RenderLaunchIniEditor();

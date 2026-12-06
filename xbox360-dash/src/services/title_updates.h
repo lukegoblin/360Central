@@ -8,6 +8,12 @@
 
 namespace c360 {
 
+// Initialize global HTTP/TLS subsystem once safely on the main thread before spawning worker threads.
+void InitHttpSubsystem();
+
+// Returns true when the Xbox 360 has an active Ethernet/Wi-Fi link and IPv4 address (always true on host).
+bool IsNetworkOnline();
+
 // Lightweight cross-platform HTTP/1.1 GET helper (Xbox 360 XNet / Win32 Winsock2 / POSIX sockets)
 // Supports http://host[:port]/path (for XboxUnity, LAN companion/mirrors, and localhost unit tests).
 bool HttpGetBytes(

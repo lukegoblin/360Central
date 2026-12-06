@@ -59,6 +59,12 @@ public:
     // Enqueues a cover fetch if not already cached or previously queued this session
     bool RequestCover(const LibraryItem& item);
 
+    // Moves an already-queued item to the front of the queue (or inserts at front) for immediate display
+    bool PrioritizeCover(const LibraryItem& item);
+
+    // Clears previous failure/seen memory so a manual re-scrape retries missing covers
+    void ResetFailed();
+
     // Enqueues all items missing covers (capped per batch to stay polite on LAN/WAN)
     size_t EnqueueMissingCovers(const std::vector<LibraryItem>& items, size_t max_enqueue = 64);
 

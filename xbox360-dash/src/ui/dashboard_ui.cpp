@@ -97,6 +97,8 @@ DashboardUI::DashboardUI()
       tu_title_id_(0),
       tu_media_id_(0),
       salvia_auto_resume_(false),
+      welcome_seen_(false),
+      network_online_(true),
       ftp_running_(false),
       ftp_port_(21),
       ftp_user_("xboxftp"),
@@ -151,7 +153,7 @@ const std::string& DashboardUI::ActiveTabKey() const {
 }
 
 int DashboardUI::QuickMenuCatItemCount(int cat) const {
-    if (cat == 0) return 4; // Layout, Theme, Filter Consoles, Sort By
+    if (cat == 0) return 5; // Layout, Theme, Filter Consoles, Sort By, Controls & Quick Guide
     if (cat == 1) return 4; // Download Covers Online, Rescan Drives, Add Scan Path, Salvia Auto-Resume
     if (cat == 2) return 5; // PC Companion, Discover, Download Queue, AI Chat, LiNK System Link
     if (cat == 3) return 4; // Temps/Fan/FTP, File Manager, DashLaunch launch.ini, Audio/Video Stream
@@ -164,6 +166,7 @@ void DashboardUI::ApplySettings(const DashboardSettings& settings) {
     else layout_ = LAYOUT_COVERFLOW;
     sort_mode_ = settings.sort_mode.empty() ? std::string("title") : settings.sort_mode;
     salvia_auto_resume_ = settings.salvia_auto_resume;
+    welcome_seen_ = settings.welcome_seen;
 
     enabled_consoles_.clear();
     filter_favorites_only_ = false;
@@ -198,6 +201,7 @@ void DashboardUI::ExportSettings(DashboardSettings& settings) const {
     settings.sort_mode = sort_mode_;
     settings.default_view = ActiveTabKey();
     settings.salvia_auto_resume = salvia_auto_resume_;
+    settings.welcome_seen = welcome_seen_;
 }
 
 void DashboardUI::ApplyTheme(const ThemeDefinition& theme, bool apply_layout) {
@@ -704,6 +708,18 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
         return act;
     }
 
+    // 0. First-Boot Welcome & Quick Controls Guide overlay
+    if (overlay_ == OVERLAY_WELCOME_GUIDE) {
+        if (in.btn_a || in.btn_b || in.btn_start || in.btn_back) {
+            overlay_ = OVERLAY_NONE;
+            if (!welcome_seen_) {
+                welcome_seen_ = true;
+                act.type = ACTION_SAVE_SETTINGS;
+            }
+        }
+        return act;
+    }
+
     // 1. Game Detail Sheet overlay
     if (overlay_ == OVERLAY_DETAIL) {
         if (in.btn_b || in.btn_x) {
@@ -983,6 +999,8 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
                 } else if (quick_menu_index_ == 3) {
                     CycleSortMode(db);
                     act.type = ACTION_SAVE_SETTINGS;
+                } else if (quick_menu_index_ == 4) {
+                    OpenOverlay(OVERLAY_WELCOME_GUIDE);
                 }
             } else if (quick_menu_cat_ == 1) {
                 // Category 1: Library & Covers
@@ -2519,11 +2537,122 @@ void DashboardUI::RenderFilterBar() {
     }
 }
 
-void DashboardUI::RenderGrid(const LibraryDb& db) {
+void DashboardUI::RenderEmptyOrScanningState(
+    const LibraryDb& db,
+    const std::vector<MountedDriveInfo>& drives,
+    const ScanProgress& scan
+) {
+    if (scan.running) {
+        // Reassuring Aurora-style live scanning card on first boot / drive rescan
+        const float cx = 240.0f, cy = 205.0f, cw = 800.0f, ch = 264.0f;
+        DrawRect(cx, cy, cw, ch, kColBgSecondary);
+        DrawRectOutline(cx, cy, cw, ch, 2.0f, kColAccent);
+        DrawRect(cx, cy, cw, 5.0f, kColAccent);
+
+        DrawTextCentered(640.0f, cy + 32.0f, "Scanning Your Storage Drives...", 2.35f, kColTextPrimary);
+
+        std::string stage = scan.current_stage.empty() ? std::string("Looking for Xbox 360 & retro games...") : scan.current_stage;
+        DrawTextCentered(640.0f, cy + 84.0f, BitmapFont::Truncate(stage, 720.0f, 1.55f), 1.55f, kColAccent);
+
+        // Smooth animated pixel progress bar
+        const float bar_x = cx + 90.0f, bar_y = cy + 128.0f, bar_w = cw - 180.0f, bar_h = 12.0f;
+        DrawRect(bar_x, bar_y, bar_w, bar_h, kColBgElevated);
+        float phase = static_cast<float>(frame_count_ % 90u) / 90.0f;
+        float seg_w = bar_w * 0.28f;
+        float seg_x = bar_x + phase * (bar_w - seg_w);
+        DrawRect(seg_x, bar_y, seg_w, bar_h, kColXboxGreen);
+
+        char found_buf[96];
+        C360_SNPRINTF(found_buf, sizeof(found_buf), "%u game%s discovered so far...",
+                      static_cast<unsigned int>(scan.items_found),
+                      scan.items_found == 1 ? "" : "s");
+        DrawTextCentered(640.0f, cy + 166.0f, found_buf, 1.55f, kColXboxGreen);
+        DrawTextCentered(640.0f, cy + 210.0f,
+                         network_online_
+                             ? "Cover art will download automatically over HTTPS once scanning finishes."
+                             : "Offline mode: connect Ethernet/Wi-Fi anytime to auto-download covers.",
+                         1.3f, kColTextMuted);
+        return;
+    }
+
+    if (!db.Items().empty()) {
+        // Games exist on disk, just hidden by the active console checkbox / search filter
+        const float cx = 250.0f, cy = 230.0f, cw = 780.0f, ch = 200.0f;
+        DrawRect(cx, cy, cw, ch, kColBgSecondary);
+        DrawRectOutline(cx, cy, cw, ch, 2.0f, kColBorder);
+        DrawTextCentered(640.0f, cy + 44.0f, "No games match your current console filter.", 2.15f, kColTextPrimary);
+        DrawTextCentered(640.0f, cy + 96.0f, "Active filter: " + ActiveFilterSummary(), 1.45f, kColTextMuted);
+        DrawTextCentered(640.0f, cy + 140.0f, "Press [Y] to check consoles or [LB / RB] to switch back to All Games.", 1.45f, kColAccent);
+        return;
+    }
+
+    // Truly empty library on a brand-new drive -> friendly New-User Setup Guide!
+    const float cx = 170.0f, cy = 148.0f, cw = 940.0f, ch = 446.0f;
+    DrawRect(cx, cy, cw, ch, kColBgSecondary);
+    DrawRectOutline(cx, cy, cw, ch, 2.0f, kColXboxGreen);
+    DrawRect(cx, cy, cw, 5.0f, kColXboxGreen);
+
+    DrawTextCentered(640.0f, cy + 26.0f, "Welcome to 360Central! Ready to Add Games", 2.3f, kColTextPrimary);
+    DrawTextCentered(640.0f, cy + 66.0f, "No games were found on connected storage yet. Drop games into any of these folders:", 1.38f, kColTextMuted);
+
+    // Mounted Drives summary strip
+    std::string drv_summary = "Detected Drives: ";
+    int avail_count = 0;
+    for (size_t i = 0; i < drives.size(); ++i) {
+        if (!drives[i].available || ToLowerAscii(drives[i].mount_name) == "hddx:") continue;
+        if (avail_count > 0) drv_summary += "   |   ";
+        drv_summary += drives[i].mount_name;
+        if (drives[i].total_bytes > 0) {
+            drv_summary += " (" + FormatSizeHuman(drives[i].free_bytes) + " free)";
+        }
+        ++avail_count;
+    }
+    if (avail_count == 0) drv_summary += "None detected (plug in a FAT32 USB drive or HDD)";
+    DrawRect(cx + 30.0f, cy + 104.0f, cw - 60.0f, 36.0f, kColBgPrimary);
+    DrawText(cx + 46.0f, cy + 115.0f, BitmapFont::Truncate(drv_summary, cw - 92.0f, 1.35f),
+             1.35f, avail_count > 0 ? kColXboxGreen : kColWarning);
+
+    // Folder guide rows
+    const float ly = cy + 158.0f;
+    DrawText(cx + 40.0f, ly,         "Xbox 360 / XBLA :", 1.45f, kColXboxGreen);
+    DrawText(cx + 255.0f, ly,        "Games/   or   Games Xbox360/   or   Content/0000000000000000/", 1.4f, kColTextPrimary);
+
+    DrawText(cx + 40.0f, ly + 36.0f, "Original Xbox   :", 1.45f, 0xFF2EA043u);
+    DrawText(cx + 255.0f, ly + 36.0f, "Games Xbox/<GameName>/default.xbe   or   Xbox1/<GameName>/", 1.4f, kColTextPrimary);
+
+    DrawText(cx + 40.0f, ly + 72.0f, "Retro ROMs      :", 1.45f, 0xFF60A5FAu);
+    DrawText(cx + 255.0f, ly + 72.0f, "Apps/Salvia/roms/<console>/   (n64, snes, nes, ps1, gba, ...)", 1.4f, kColTextPrimary);
+
+    DrawText(cx + 40.0f, ly + 108.0f, "Homebrew Apps   :", 1.45f, 0xFFA371F7u);
+    DrawText(cx + 255.0f, ly + 108.0f, "Homebrew/<AppName>/default.xex", 1.4f, kColTextPrimary);
+
+    // Live transfer tip (FTP / PC Companion)
+    DrawRect(cx + 30.0f, cy + 318.0f, cw - 60.0f, 54.0f, kColBgElevated);
+    if (ftp_running_ && !telemetry_.ip_address.empty() && telemetry_.ip_address != "0.0.0.0") {
+        char ftip[160];
+        C360_SNPRINTF(ftip, sizeof(ftip),
+                      "Tip: Transfer games wirelessly over FTP at  ftp://%s:%d  (user: %s)",
+                      telemetry_.ip_address.c_str(), ftp_port_, ftp_user_.c_str());
+        DrawText(cx + 46.0f, cy + 336.0f, BitmapFont::Truncate(ftip, cw - 92.0f, 1.38f), 1.38f, kColAccent);
+    } else {
+        DrawText(cx + 46.0f, cy + 336.0f,
+                 "Tip: Use the 360Central Desktop App (USB Drive Builder or LAN Companion) to add games easily.",
+                 1.35f, kColAccent);
+    }
+
+    DrawTextCentered(640.0f, cy + 398.0f,
+                     "Press [Start / Back] -> Library & Covers -> Rescan All Drives (or Add Custom Scan Path)",
+                     1.4f, kColTextPrimary);
+}
+
+void DashboardUI::RenderGrid(
+    const LibraryDb& db,
+    const std::vector<MountedDriveInfo>& drives,
+    const ScanProgress& scan
+) {
     const std::vector<LibraryItem>& items = db.Items();
     if (filtered_indices_.empty()) {
-        DrawTextCentered(640.0f, 325.0f, "No games match your current console filter.", 2.2f, kColTextMuted);
-        DrawTextCentered(640.0f, 368.0f, "Press [Y] to check consoles or [LB/RB] to switch view.", 1.5f, kColAccent);
+        RenderEmptyOrScanningState(db, drives, scan);
         return;
     }
 
@@ -2856,11 +2985,14 @@ void DashboardUI::DrawGameBox3D(const LibraryItem& it, float rel, bool is_focuse
     }
 }
 
-void DashboardUI::RenderCoverflow(const LibraryDb& db) {
+void DashboardUI::RenderCoverflow(
+    const LibraryDb& db,
+    const std::vector<MountedDriveInfo>& drives,
+    const ScanProgress& scan
+) {
     const std::vector<LibraryItem>& items = db.Items();
     if (filtered_indices_.empty()) {
-        DrawTextCentered(640.0f, 320.0f, "No games match your current console filter.", 2.2f, kColTextMuted);
-        DrawTextCentered(640.0f, 365.0f, "Press [Y] to check consoles or [LB/RB] to switch view.", 1.5f, kColAccent);
+        RenderEmptyOrScanningState(db, drives, scan);
         return;
     }
 
@@ -3201,6 +3333,9 @@ void DashboardUI::RenderQuickMenu() {
 
         titles.push_back("Sort Games By: " + sort_mode_);
         descs.push_back("Cycle sorting between Title, Recently Played, Console, and File Size");
+
+        titles.push_back("Controls & Quick Start Guide");
+        descs.push_back("View controller shortcuts, storage status, and new-user tips");
     } else if (quick_menu_cat_ == 1) {
         char cov_buf[96];
         if (scraper_pending_ > 0) {
@@ -3535,6 +3670,98 @@ void DashboardUI::RenderConsoleFilters(const LibraryDb& db) {
     DrawText(mx + 36.0f, my + mh - 40.0f,
              "[A] Check/Uncheck   [X] Only This / All   [Y] Search   [Start] Reset   [B] Done",
              1.25f, kColTextMuted);
+}
+
+void DashboardUI::RenderWelcomeGuide(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives) {
+    (void)db;
+    DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, 0xCC06090Fu);
+
+    const float mx = 130.0f, my = 76.0f, mw = 1020.0f, mh = 564.0f;
+    DrawRect(mx, my, mw, mh, kColBgSecondary);
+    DrawRectOutline(mx, my, mw, mh, 2.0f, kColXboxGreen);
+    DrawRect(mx, my, mw, 6.0f, kColXboxGreen);
+
+    // Header
+    DrawRect(mx + 32.0f, my + 24.0f, 34.0f, 34.0f, kColXboxGreen);
+    DrawText(mx + 39.0f, my + 32.0f, "36", 2.0f, kColBgPrimary);
+    DrawText(mx + 80.0f, my + 24.0f, "Welcome to 360Central", 2.35f, kColTextPrimary);
+    DrawText(mx + 80.0f, my + 54.0f, "Quick-Start Controller Guide & Console Readiness", 1.38f, kColTextMuted);
+    DrawRect(mx + 28.0f, my + 82.0f, mw - 56.0f, 1.0f, kColBorder);
+
+    // 3 Spacious Control Cards
+    const float card_y = my + 102.0f;
+    const float card_h = 266.0f;
+    const float card_w = 304.0f;
+    const float card_gap = 22.0f;
+    const float start_x = mx + 32.0f;
+
+    // Card 1: Browse & Play
+    {
+        float x = start_x;
+        DrawRect(x, card_y, card_w, card_h, kColBgElevated);
+        DrawRect(x, card_y, card_w, 4.0f, kColXboxGreen);
+        DrawText(x + 18.0f, card_y + 18.0f, "1. Browse & Play", 1.65f, kColXboxGreen);
+        DrawText(x + 18.0f, card_y + 62.0f, "Left Stick / D-Pad", 1.4f, kColTextPrimary);
+        DrawText(x + 18.0f, card_y + 84.0f, "Spin the 3D game disc boxes", 1.25f, kColTextMuted);
+        DrawText(x + 18.0f, card_y + 124.0f, "[A]  Play Game", 1.4f, kColTextPrimary);
+        DrawText(x + 18.0f, card_y + 146.0f, "Boots Xbox 360, XBLA & Retro", 1.25f, kColTextMuted);
+        DrawText(x + 18.0f, card_y + 186.0f, "[X]  Game Details", 1.4f, kColTextPrimary);
+        DrawText(x + 18.0f, card_y + 208.0f, "Favorites, Updates, DLC & Cheats", 1.25f, kColTextMuted);
+    }
+
+    // Card 2: Filter Consoles
+    {
+        float x = start_x + (card_w + card_gap);
+        DrawRect(x, card_y, card_w, card_h, kColBgElevated);
+        DrawRect(x, card_y, card_w, 4.0f, kColAccent);
+        DrawText(x + 18.0f, card_y + 18.0f, "2. Filter Consoles", 1.65f, kColAccent);
+        DrawText(x + 18.0f, card_y + 62.0f, "[LB / RB]  Quick Console", 1.4f, kColTextPrimary);
+        DrawText(x + 18.0f, card_y + 84.0f, "Cycle Xbox 360, N64, SNES, PS1...", 1.25f, kColTextMuted);
+        DrawText(x + 18.0f, card_y + 124.0f, "[Y]  Console Checkboxes", 1.4f, kColTextPrimary);
+        DrawText(x + 18.0f, card_y + 146.0f, "Check any mix of consoles + Search", 1.25f, kColTextMuted);
+        DrawText(x + 18.0f, card_y + 186.0f, "[LT / RT]  Jump A - Z", 1.4f, kColTextPrimary);
+        DrawText(x + 18.0f, card_y + 208.0f, "Skip quickly through large libraries", 1.25f, kColTextMuted);
+    }
+
+    // Card 3: System & Online
+    {
+        float x = start_x + 2.0f * (card_w + card_gap);
+        DrawRect(x, card_y, card_w, card_h, kColBgElevated);
+        DrawRect(x, card_y, card_w, 4.0f, 0xFFA371F7u);
+        DrawText(x + 18.0f, card_y + 18.0f, "3. System & Online", 1.65f, 0xFFA371F7u);
+        DrawText(x + 18.0f, card_y + 62.0f, "[Start / Back]  Menu", 1.4f, kColTextPrimary);
+        DrawText(x + 18.0f, card_y + 84.0f, "Themes, Fan, FTP, File Manager", 1.25f, kColTextMuted);
+        DrawText(x + 18.0f, card_y + 124.0f, "Automatic Online Covers", 1.4f, kColTextPrimary);
+        DrawText(x + 18.0f, card_y + 146.0f, "Pulls boxart directly on console", 1.25f, kColTextMuted);
+        DrawText(x + 18.0f, card_y + 186.0f, "Hold [Start + Back]", 1.4f, kColTextPrimary);
+        DrawText(x + 18.0f, card_y + 208.0f, "Return to Xbox System Dashboard", 1.25f, kColTextMuted);
+    }
+
+    // System Readiness Strip
+    int avail_drives = 0;
+    for (size_t i = 0; i < drives.size(); ++i) {
+        if (drives[i].available && ToLowerAscii(drives[i].mount_name) != "hddx:") ++avail_drives;
+    }
+    char ready_buf[220];
+    C360_SNPRINTF(
+        ready_buf, sizeof(ready_buf),
+        "Storage: %d drive(s)   |   Retro: %s   |   Fans: %s   |   Network: %s",
+        avail_drives,
+        salvia_backend_.status_label.c_str(),
+        fan_policy_.manual_override ? "Manual" : "Stock Auto (Quiet)",
+        network_online_ ? "Online (Auto Covers)" : "Offline"
+    );
+    DrawRect(mx + 32.0f, my + 392.0f, mw - 64.0f, 44.0f, kColBgPrimary);
+    DrawTextCentered(640.0f, my + 406.0f, BitmapFont::Truncate(ready_buf, mw - 96.0f, 1.38f),
+                     1.38f, kColXboxGreen);
+
+    // Big Get Started button
+    const float btn_w = 290.0f, btn_h = 48.0f;
+    DrawRect(640.0f - btn_w * 0.5f, my + 462.0f, btn_w, btn_h, kColXboxGreen);
+    DrawTextCentered(640.0f, my + 478.0f, "[A]  Get Started", 1.75f, kColBgPrimary);
+    DrawTextCentered(640.0f, my + 526.0f,
+                     "You can reopen this guide anytime from [Start] -> View & Filters -> Controls & Quick Start Guide.",
+                     1.22f, kColTextMuted);
 }
 
 void DashboardUI::RenderThemePicker() {
@@ -4195,14 +4422,16 @@ void DashboardUI::Render(
     RenderFilterBar();
 
     if (layout_ == LAYOUT_COVERFLOW) {
-        RenderCoverflow(db);
+        RenderCoverflow(db, drives, scan_progress);
     } else if (layout_ == LAYOUT_BLADES) {
         RenderBlades(db);
     } else {
-        RenderGrid(db);
+        RenderGrid(db, drives, scan_progress);
     }
 
-    if (overlay_ == OVERLAY_DETAIL) {
+    if (overlay_ == OVERLAY_WELCOME_GUIDE) {
+        RenderWelcomeGuide(db, drives);
+    } else if (overlay_ == OVERLAY_DETAIL) {
         RenderDetailSheet(db);
     } else if (overlay_ == OVERLAY_QUICK_MENU) {
         RenderQuickMenu();

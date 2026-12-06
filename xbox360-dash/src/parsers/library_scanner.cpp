@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 
 #if defined(_XBOX)
 #include <xtl.h>
@@ -92,11 +93,20 @@ static std::string ResolveCachedCover(
     u32 title_id,
     const std::string& title,
     const std::string& salvia_box2d_dir = "",
-    const std::string& raw_filename_stem = ""
+    const std::string& raw_filename_stem = "",
+    const std::string& secondary_assets_dir = ""
 ) {
     static const char* kExts[] = { ".png", ".jpg", ".jpeg", ".bmp", ".dds" };
 
-    if (!assets_dir.empty() && DirExists(assets_dir)) {
+    std::vector<std::string> search_dirs;
+    if (!assets_dir.empty() && DirExists(assets_dir)) search_dirs.push_back(assets_dir);
+    if (!secondary_assets_dir.empty() &&
+        ToLowerAscii(secondary_assets_dir) != ToLowerAscii(assets_dir) &&
+        DirExists(secondary_assets_dir)) {
+        search_dirs.push_back(secondary_assets_dir);
+    }
+
+    if (!search_dirs.empty()) {
         std::vector<std::string> stems;
         if (title_id != 0) {
             std::string hex = FormatHexU32(title_id);
@@ -131,10 +141,12 @@ static std::string ResolveCachedCover(
             }
         }
 
-        for (size_t i = 0; i < stems.size(); ++i) {
-            for (size_t e = 0; e < 5; ++e) {
-                std::string cand = JoinPath(assets_dir, stems[i] + kExts[e]);
-                if (FileExists(cand)) return cand;
+        for (size_t d = 0; d < search_dirs.size(); ++d) {
+            for (size_t i = 0; i < stems.size(); ++i) {
+                for (size_t e = 0; e < 5; ++e) {
+                    std::string cand = JoinPath(search_dirs[d], stems[i] + kExts[e]);
+                    if (FileExists(cand)) return cand;
+                }
             }
         }
     }
@@ -171,6 +183,7 @@ static void ScanStfsContentTree(
     const std::string& drive_root,
     const std::string& content_dir,
     const std::string& assets_dir,
+    const std::string& global_assets_dir,
     std::vector<LibraryItem>& out_items,
     std::map<u32, u16>& dlc_counts,
     std::map<u32, u16>& tu_counts
@@ -240,7 +253,7 @@ static void ScanStfsContentTree(
                 }
                 it.size_bytes = total_sz;
                 it.id = std::string(is_xbla ? "xbla:" : "god:") + FormatHexU32(tid) + ":" + files[f].name;
-                it.cover_path = ResolveCachedCover(assets_dir, "xbox360", tid, it.title);
+                it.cover_path = ResolveCachedCover(assets_dir, "xbox360", tid, it.title, "", "", global_assets_dir);
 
                 out_items.push_back(it);
             }
@@ -248,11 +261,24 @@ static void ScanStfsContentTree(
     }
 }
 
+static bool IsEightCharHexDir(const std::string& name) {
+    if (name.size() != 8) return false;
+    for (size_t i = 0; i < 8; ++i) {
+        char c = name[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
 static void ScanXbox360GamesFolder(
     const std::string& drive_root,
     const std::string& games_dir,
     const std::string& assets_dir,
-    std::vector<LibraryItem>& out_items
+    const std::string& global_assets_dir,
+    std::vector<LibraryItem>& out_items,
+    std::map<u32, u16>& dlc_counts,
+    std::map<u32, u16>& tu_counts
 ) {
     if (!DirExists(games_dir)) return;
 
@@ -289,7 +315,7 @@ static void ScanXbox360GamesFolder(
                 }
                 it.size_bytes = total_sz;
                 it.id = "god360:" + FormatHexU32(stfs.title_id) + ":" + entries[i].name;
-                it.cover_path = ResolveCachedCover(assets_dir, "xbox360", stfs.title_id, it.title);
+                it.cover_path = ResolveCachedCover(assets_dir, "xbox360", stfs.title_id, it.title, "", "", global_assets_dir);
                 out_items.push_back(it);
             }
             continue;
@@ -315,16 +341,21 @@ static void ScanXbox360GamesFolder(
             it.mtime_unix = entries[i].mtime_unix;
             it.size_bytes = ComputeDirectorySizeShallow(entries[i].full_path, 2);
             it.id = "xex:" + (it.title_id ? FormatHexU32(it.title_id) : ToLowerAscii(entries[i].name)) + ":" + entries[i].name;
-            it.cover_path = ResolveCachedCover(assets_dir, "xbox360", it.title_id, it.title);
+            it.cover_path = ResolveCachedCover(assets_dir, "xbox360", it.title_id, it.title, "", "", global_assets_dir);
             out_items.push_back(it);
             continue;
         }
 
-        // Also check 1-level nested GOD folder layout (e.g. Games Xbox360/<GameName>/<TitleID>/00007000/...)
+        // Also check nested GOD / iso2god folder layouts:
+        //  (a) Games/<GameName>/<GOD_file>
+        //  (b) Games/<GameName>/<8-char TitleID>/00007000/<GOD_file> (standard iso2god output!)
         std::vector<DirEntry> sub;
         if (ListDirectory(entries[i].full_path, sub)) {
+            bool found_nested_tid_dir = false;
             for (size_t s = 0; s < sub.size(); ++s) {
-                if (!sub[s].is_dir && !IsIgnorableDotfile(sub[s].name)) {
+                if (sub[s].is_dir && IsEightCharHexDir(sub[s].name)) {
+                    found_nested_tid_dir = true;
+                } else if (!sub[s].is_dir && !IsIgnorableDotfile(sub[s].name)) {
                     StfsHeaderInfo stfs;
                     if (ParseStfsFile(sub[s].full_path, stfs) &&
                         (stfs.content_type == kContentTypeGamesOnDemand || stfs.content_type == kContentTypeArcadeTitle)) {
@@ -346,10 +377,14 @@ static void ScanXbox360GamesFolder(
                         it.has_embedded_icon = stfs.has_thumbnail_png;
                         it.size_bytes = ComputeDirectorySizeShallow(entries[i].full_path, 2);
                         it.id = "godfolder:" + FormatHexU32(stfs.title_id) + ":" + sub[s].name;
-                        it.cover_path = ResolveCachedCover(assets_dir, "xbox360", stfs.title_id, it.title);
+                        it.cover_path = ResolveCachedCover(assets_dir, "xbox360", stfs.title_id, it.title, "", "", global_assets_dir);
                         out_items.push_back(it);
                     }
                 }
+            }
+            if (found_nested_tid_dir) {
+                ScanStfsContentTree(drive_root, entries[i].full_path, assets_dir, global_assets_dir,
+                                    out_items, dlc_counts, tu_counts);
             }
         }
     }
@@ -359,6 +394,7 @@ static void ScanXboxOgFolder(
     const std::string& drive_root,
     const std::string& og_dir,
     const std::string& assets_dir,
+    const std::string& global_assets_dir,
     std::vector<LibraryItem>& out_items
 ) {
     if (!DirExists(og_dir)) return;
@@ -387,7 +423,7 @@ static void ScanXboxOgFolder(
         it.mtime_unix = entries[i].mtime_unix;
         it.size_bytes = ComputeDirectorySizeShallow(entries[i].full_path, 2);
         it.id = "xog:" + (it.title_id ? FormatHexU32(it.title_id) : ToLowerAscii(entries[i].name)) + ":" + entries[i].name;
-        it.cover_path = ResolveCachedCover(assets_dir, "xbox_og", it.title_id, it.title);
+        it.cover_path = ResolveCachedCover(assets_dir, "xbox_og", it.title_id, it.title, "", "", global_assets_dir);
         out_items.push_back(it);
     }
 }
@@ -396,6 +432,7 @@ static void ScanHomebrewFolder(
     const std::string& drive_root,
     const std::string& hb_dir,
     const std::string& assets_dir,
+    const std::string& global_assets_dir,
     std::vector<LibraryItem>& out_items
 ) {
     if (!DirExists(hb_dir)) return;
@@ -436,7 +473,7 @@ static void ScanHomebrewFolder(
         it.mtime_unix = entries[i].mtime_unix;
         it.size_bytes = ComputeDirectorySizeShallow(entries[i].full_path, 2);
         it.id = "hb:" + ToLowerAscii(entries[i].name);
-        it.cover_path = ResolveCachedCover(assets_dir, "homebrew", it.title_id, it.title);
+        it.cover_path = ResolveCachedCover(assets_dir, "homebrew", it.title_id, it.title, "", "", global_assets_dir);
         out_items.push_back(it);
     }
 }
@@ -446,6 +483,7 @@ static void ScanSalviaConsoleDir(
     const std::string& dir_path,
     const ConsoleDefinition& con,
     const std::string& assets_dir,
+    const std::string& global_assets_dir,
     const std::string& salvia_box2d_dir,
     int depth_left,
     std::vector<LibraryItem>& out_items
@@ -470,7 +508,7 @@ static void ScanSalviaConsoleDir(
 
         if (entries[i].is_dir) {
             if (depth_left > 0) {
-                ScanSalviaConsoleDir(drive_root, entries[i].full_path, con, assets_dir, salvia_box2d_dir, depth_left - 1, out_items);
+                ScanSalviaConsoleDir(drive_root, entries[i].full_path, con, assets_dir, global_assets_dir, salvia_box2d_dir, depth_left - 1, out_items);
             }
             continue;
         }
@@ -495,11 +533,26 @@ static void ScanSalviaConsoleDir(
         it.mtime_unix = entries[i].mtime_unix;
         it.id = "salvia:" + con.key + ":" + entries[i].name;
         it.cover_path = ResolveCachedCover(
-            assets_dir, con.key, 0, it.title, salvia_box2d_dir, StripExtension(entries[i].name)
+            assets_dir, con.key, 0, it.title, salvia_box2d_dir, StripExtension(entries[i].name), global_assets_dir
         );
 
         out_items.push_back(it);
     }
+}
+
+static void EmitScanProgress(
+    ScanProgress* progress_out,
+    ScanProgressCallback on_progress,
+    void* progress_ctx,
+    const std::string& stage,
+    u32 items_found,
+    bool bump_folder
+) {
+    if (!progress_out) return;
+    progress_out->current_stage = stage;
+    progress_out->items_found = items_found;
+    if (bump_folder) progress_out->folders_scanned += 1;
+    if (on_progress) on_progress(progress_ctx, *progress_out);
 }
 
 void ScanAllMountedDrives(
@@ -508,7 +561,9 @@ void ScanAllMountedDrives(
     const std::vector<ConsoleDefinition>& consoles,
     std::vector<LibraryItem>& out_items,
     ScanProgress* progress_out,
-    const std::vector<std::string>* custom_scan_paths
+    const std::vector<std::string>* custom_scan_paths,
+    ScanProgressCallback on_progress,
+    void* progress_ctx
 ) {
     out_items.clear();
     if (progress_out) {
@@ -516,11 +571,25 @@ void ScanAllMountedDrives(
         progress_out->completed = false;
         progress_out->items_found = 0;
         progress_out->folders_scanned = 0;
-        progress_out->current_stage = "Scanning storage...";
+        EmitScanProgress(progress_out, on_progress, progress_ctx, "Scanning storage...", 0, false);
+    }
+
+    // Primary shared cover-art cache (so Hdd1: games find covers downloaded onto Usb0:, and vice versa)
+    std::string global_assets_dir;
+    if (!txbm.source_drive.empty()) {
+        global_assets_dir = JoinPath(txbm.source_drive, txbm.assets_cache_path);
+    } else {
+        for (size_t d = 0; d < drives.size(); ++d) {
+            if (drives[d].available && ToLowerAscii(drives[d].mount_name) != "hddx:") {
+                std::string cand = JoinPath(drives[d].mount_name, txbm.assets_cache_path);
+                if (DirExists(cand)) { global_assets_dir = cand; break; }
+            }
+        }
     }
 
     std::map<u32, u16> dlc_counts;
     std::map<u32, u16> tu_counts;
+    std::set<std::string> visited_dirs;
 
     for (size_t d = 0; d < drives.size(); ++d) {
         if (!drives[d].available) continue;
@@ -530,45 +599,80 @@ void ScanAllMountedDrives(
         const std::string& root = drives[d].mount_name;
         std::string assets_dir = JoinPath(root, txbm.assets_cache_path);
 
-        if (progress_out) progress_out->current_stage = "Scanning Xbox 360 Content (" + root + ")";
-        ScanStfsContentTree(root, JoinPath(root, txbm.content_path), assets_dir, out_items, dlc_counts, tu_counts);
+        // 1. Official STFS Content tree (GOD, XBLA, DLC, Title Updates)
+        EmitScanProgress(progress_out, on_progress, progress_ctx,
+                         "Scanning Xbox 360 Content (" + root + ")", static_cast<u32>(out_items.size()), true);
+        std::string content_dir = JoinPath(root, txbm.content_path);
+        visited_dirs.insert(ToLowerAscii(NormalizeSlashes(content_dir)));
+        ScanStfsContentTree(root, content_dir, assets_dir, global_assets_dir, out_items, dlc_counts, tu_counts);
 
-        if (progress_out) progress_out->current_stage = "Scanning Xbox 360 Games (" + root + ")";
-        std::string games360_dir = JoinPath(root, txbm.xbox360_games_path);
-        ScanStfsContentTree(root, games360_dir, assets_dir, out_items, dlc_counts, tu_counts);
-        ScanXbox360GamesFolder(root, games360_dir, assets_dir, out_items);
+        // 2. Xbox 360 Games folders: TXBM default + standard Aurora / XeXMenu folders!
+        EmitScanProgress(progress_out, on_progress, progress_ctx,
+                         "Scanning Xbox 360 Games (" + root + ")", static_cast<u32>(out_items.size()), true);
+        const char* kExtra360Folders[] = { "Games", "Xbox360", "Xbox 360", "XBLA" };
+        std::vector<std::string> x360_dirs;
+        x360_dirs.push_back(JoinPath(root, txbm.xbox360_games_path));
+        for (size_t ef = 0; ef < 4; ++ef) {
+            x360_dirs.push_back(JoinPath(root, kExtra360Folders[ef]));
+        }
+        for (size_t xi = 0; xi < x360_dirs.size(); ++xi) {
+            std::string key = ToLowerAscii(NormalizeSlashes(x360_dirs[xi]));
+            if (visited_dirs.find(key) != visited_dirs.end()) continue;
+            if (!DirExists(x360_dirs[xi])) continue;
+            visited_dirs.insert(key);
+            ScanStfsContentTree(root, x360_dirs[xi], assets_dir, global_assets_dir, out_items, dlc_counts, tu_counts);
+            ScanXbox360GamesFolder(root, x360_dirs[xi], assets_dir, global_assets_dir, out_items, dlc_counts, tu_counts);
+        }
 
-        if (progress_out) progress_out->current_stage = "Scanning Original Xbox (" + root + ")";
-        ScanXboxOgFolder(root, JoinPath(root, txbm.xbox_og_path), assets_dir, out_items);
+        // 3. Original Xbox folders: TXBM default + standard Aurora/Xbox1 folders
+        EmitScanProgress(progress_out, on_progress, progress_ctx,
+                         "Scanning Original Xbox (" + root + ")", static_cast<u32>(out_items.size()), true);
+        const char* kExtraOgFolders[] = { "Xbox1", "Xbox" };
+        std::vector<std::string> og_dirs;
+        og_dirs.push_back(JoinPath(root, txbm.xbox_og_path));
+        for (size_t ef = 0; ef < 2; ++ef) og_dirs.push_back(JoinPath(root, kExtraOgFolders[ef]));
+        for (size_t oi = 0; oi < og_dirs.size(); ++oi) {
+            std::string key = ToLowerAscii(NormalizeSlashes(og_dirs[oi]));
+            if (visited_dirs.find(key) != visited_dirs.end()) continue;
+            if (!DirExists(og_dirs[oi])) continue;
+            visited_dirs.insert(key);
+            ScanXboxOgFolder(root, og_dirs[oi], assets_dir, global_assets_dir, out_items);
+        }
 
-        if (progress_out) progress_out->current_stage = "Scanning Homebrew (" + root + ")";
-        ScanHomebrewFolder(root, JoinPath(root, txbm.homebrew_path), assets_dir, out_items);
+        // 4. Homebrew folder
+        EmitScanProgress(progress_out, on_progress, progress_ctx,
+                         "Scanning Homebrew (" + root + ")", static_cast<u32>(out_items.size()), true);
+        std::string hb_dir = JoinPath(root, txbm.homebrew_path);
+        visited_dirs.insert(ToLowerAscii(NormalizeSlashes(hb_dir)));
+        ScanHomebrewFolder(root, hb_dir, assets_dir, global_assets_dir, out_items);
 
-        std::string roms_root = JoinPath(root, txbm.roms_path);
-        if (DirExists(roms_root)) {
+        // 5. Salvia 360 Retro ROMs (Apps/Salvia/roms/<console> + optional root ROMS/<console>)
+        std::vector<std::string> rom_roots;
+        rom_roots.push_back(JoinPath(root, txbm.roms_path));
+        rom_roots.push_back(JoinPath(root, "ROMS"));
+        for (size_t rr = 0; rr < rom_roots.size(); ++rr) {
+            std::string rr_key = ToLowerAscii(NormalizeSlashes(rom_roots[rr]));
+            if (visited_dirs.find(rr_key) != visited_dirs.end()) continue;
+            if (!DirExists(rom_roots[rr])) continue;
+            visited_dirs.insert(rr_key);
+
             for (size_t c = 0; c < consoles.size(); ++c) {
                 if (!consoles[c].is_salvia || consoles[c].roms_subdir.empty()) continue;
-                std::string cdir = JoinPath(roms_root, consoles[c].roms_subdir);
+                std::string cdir = JoinPath(rom_roots[rr], consoles[c].roms_subdir);
                 if (!DirExists(cdir)) continue;
 
-                if (progress_out) {
-                    progress_out->current_stage = "Scanning " + consoles[c].name;
-                    progress_out->folders_scanned += 1;
-                }
+                EmitScanProgress(progress_out, on_progress, progress_ctx,
+                                 "Scanning " + consoles[c].name, static_cast<u32>(out_items.size()), true);
                 std::string salvia_box2d = JoinPath(
                     JoinPath(JoinPath(root, txbm.salvia_path), "assets"),
                     JoinPath(consoles[c].roms_subdir, "box2d")
                 );
-                ScanSalviaConsoleDir(root, cdir, consoles[c], assets_dir, salvia_box2d, 2, out_items);
-                if (progress_out) {
-                    progress_out->items_found = static_cast<u32>(out_items.size());
-                }
+                ScanSalviaConsoleDir(root, cdir, consoles[c], assets_dir, global_assets_dir, salvia_box2d, 2, out_items);
             }
         }
 
-        if (progress_out) {
-            progress_out->items_found = static_cast<u32>(out_items.size());
-        }
+        EmitScanProgress(progress_out, on_progress, progress_ctx,
+                         "Finished " + root, static_cast<u32>(out_items.size()), false);
     }
 
     // Scan user-configured custom scan paths (GOD / loose .xex / OG Xbox .xbe / homebrew)
@@ -582,14 +686,15 @@ void ScanAllMountedDrives(
         for (size_t p = 0; p < custom_scan_paths->size(); ++p) {
             std::string cpath = TrimAscii((*custom_scan_paths)[p]);
             if (cpath.empty() || !DirExists(cpath)) continue;
-            if (progress_out) {
-                progress_out->current_stage = "Scanning custom path: " + BaseName(cpath);
-                progress_out->folders_scanned += 1;
-            }
-            ScanStfsContentTree(fallback_root, cpath, assets_dir, out_items, dlc_counts, tu_counts);
-            ScanXbox360GamesFolder(fallback_root, cpath, assets_dir, out_items);
-            ScanXboxOgFolder(fallback_root, cpath, assets_dir, out_items);
-            ScanHomebrewFolder(fallback_root, cpath, assets_dir, out_items);
+            std::string ckey = ToLowerAscii(NormalizeSlashes(cpath));
+            if (visited_dirs.find(ckey) != visited_dirs.end()) continue;
+            visited_dirs.insert(ckey);
+            EmitScanProgress(progress_out, on_progress, progress_ctx,
+                             "Scanning custom path: " + BaseName(cpath), static_cast<u32>(out_items.size()), true);
+            ScanStfsContentTree(fallback_root, cpath, assets_dir, global_assets_dir, out_items, dlc_counts, tu_counts);
+            ScanXbox360GamesFolder(fallback_root, cpath, assets_dir, global_assets_dir, out_items, dlc_counts, tu_counts);
+            ScanXboxOgFolder(fallback_root, cpath, assets_dir, global_assets_dir, out_items);
+            ScanHomebrewFolder(fallback_root, cpath, assets_dir, global_assets_dir, out_items);
         }
     }
 
@@ -666,13 +771,21 @@ struct AsyncLibraryScanner::Impl {
     }
 
 #if defined(_XBOX) || defined(_WIN32)
+    static void OnLiveProgress(void* ctx, const ScanProgress& p) {
+        Impl* impl = reinterpret_cast<Impl*>(ctx);
+        EnterCriticalSection(&impl->lock);
+        impl->progress = p;
+        LeaveCriticalSection(&impl->lock);
+    }
+
     static DWORD WINAPI ThreadProc(LPVOID param) {
         Impl* impl = reinterpret_cast<Impl*>(param);
         std::vector<LibraryItem> found;
         ScanProgress local_prog;
         ScanAllMountedDrives(
             impl->drives, impl->txbm, impl->consoles, found, &local_prog,
-            impl->custom_scan_paths.empty() ? NULL : &impl->custom_scan_paths
+            impl->custom_scan_paths.empty() ? NULL : &impl->custom_scan_paths,
+            &Impl::OnLiveProgress, impl
         );
 
         EnterCriticalSection(&impl->lock);
@@ -685,13 +798,21 @@ struct AsyncLibraryScanner::Impl {
         return 0;
     }
 #elif defined(__XSDK__)
+    static void OnLiveProgress(void* ctx, const ScanProgress& p) {
+        Impl* impl = reinterpret_cast<Impl*>(ctx);
+        pthread_mutex_lock(&impl->lock);
+        impl->progress = p;
+        pthread_mutex_unlock(&impl->lock);
+    }
+
     static void* ThreadProc(void* param) {
         Impl* impl = reinterpret_cast<Impl*>(param);
         std::vector<LibraryItem> found;
         ScanProgress local_prog;
         ScanAllMountedDrives(
             impl->drives, impl->txbm, impl->consoles, found, &local_prog,
-            impl->custom_scan_paths.empty() ? NULL : &impl->custom_scan_paths
+            impl->custom_scan_paths.empty() ? NULL : &impl->custom_scan_paths,
+            &Impl::OnLiveProgress, impl
         );
 
         pthread_mutex_lock(&impl->lock);
