@@ -13,6 +13,7 @@ namespace c360 {
 
 static const int kStreamDefaultAudioUdpPort = 36002;
 static const int kStreamDefaultVideoTcpPort = 36003;
+static const int kStreamDefaultPadUdpPort   = 36012;
 static const char* const kStreamConfigFilename = "stream_config.json";
 
 static const u8 kStreamVideoCodecJpeg   = 1;
@@ -48,9 +49,49 @@ bool SaveStreamConfig(const std::string& dash_dir, const StreamBridgeConfig& cfg
 // Checks whether the resident DashLaunch plugin (360CentralPlugin.xex) is present on disk
 std::string FindResidentPluginPath(const std::string& dash_dir);
 
-// Portable UTF-16LE in-memory Guide HUD string patcher ("Xbox Home" -> "360Central Home" / "360Central")
-// Used by 360CentralPlugin.xex on hud.xex memory and unit-tested directly on host.
+// Portable UTF-16LE/BE Guide HUD string patcher ("Xbox Home" -> "360Central Home" / "360 Home")
+// Used directly on console boot and unit-tested on host.
 int PatchUtf16GuideHomeBuffer(u8* buffer, size_t byte_len, bool big_endian_utf16);
+
+// Patches loaded Xbox 360 Guide HUD module (hud.xex) in memory so pressing the Xbox Guide button
+// displays "360Central Home" instead of stock "Xbox Home". Safe no-op on host builds.
+int ApplyGuideHomeHudPatch();
+
+// Live PC/Mac Bluetooth controller state received over LAN UDP (port 36012, magic "C360P1")
+struct RemotePadState {
+    u32 buttons;   // Standard Xbox 360 bitmask (DPAD, Start, Back, LB, RB, A, B, X, Y)
+    u8  lt;
+    u8  rt;
+    int lx;        // -32768..32767
+    int ly;        // -32768..32767
+    bool active;
+
+    RemotePadState() : buttons(0), lt(0), rt(0), lx(0), ly(0), active(false) {}
+};
+
+// Non-blocking UDP receiver allowing a Bluetooth controller paired to the Windows/macOS
+// 360Central Desktop App to control the Xbox 360 dashboard over LAN.
+class RemotePadReceiver {
+public:
+    RemotePadReceiver();
+    ~RemotePadReceiver();
+
+    bool Start(int udp_port = kStreamDefaultPadUdpPort);
+    void Stop();
+    bool IsListening() const { return sock_ >= 0; }
+    bool IsControllerActive() const { return state_.active; }
+    u32 PacketsReceived() const { return packets_rx_; }
+
+    // Non-blocking per-frame poll (drains queued UDP packets; times out state after ~90 idle frames)
+    RemotePadState Poll();
+
+private:
+    int sock_;
+    int port_;
+    u32 packets_rx_;
+    int idle_frames_;
+    RemotePadState state_;
+};
 
 // Console-side UDP Audio (C360A1) & TCP Video (C360V1) transmitter
 class StreamBridgeClient {

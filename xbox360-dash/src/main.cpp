@@ -456,6 +456,13 @@ int main(int argc, char** argv) {
     }
     c360::StreamBridgeClient stream_client;
     stream_client.Configure(stream_cfg);
+    c360::RemotePadReceiver remote_pad;
+    if (c360::IsNetworkOnline()) {
+        remote_pad.Start(c360::kStreamDefaultPadUdpPort);
+    }
+    if (stream_cfg.guide_home_branding) {
+        c360::ApplyGuideHomeHudPatch();
+    }
     bool stream_plugin_present = !c360::FindResidentPluginPath(dash_dir).empty();
     bool stream_plugin2_reg = (c360::ToLowerAscii(launch_ini.GetPlugin(2)).find("360centralplugin.xex") != std::string::npos);
 
@@ -560,12 +567,46 @@ int main(int argc, char** argv) {
     g_active_input = &input;
     unsigned int loop_frame = 0;
     std::string last_focused_scrape_id;
+    bool was_online = c360::IsNetworkOnline();
+    bool prev_guide_open = false;
 
     for (;;) {
-        // Poll SMC hardware sensors, network link & FTP stats every ~5 seconds (300 frames) so I2C bus never stutters 60fps UI
+        // Check network link every ~2 seconds (120 frames): the instant Ethernet/Wi-Fi connects,
+        // auto-start FTP + Bluetooth controller listener and immediately download all missing covers!
+        if ((loop_frame % 120) == 0) {
+            bool now_online = c360::IsNetworkOnline();
+            ui.SetNetworkOnline(now_online);
+            if (now_online && !was_online) {
+                if (settings.ftp_enabled && !ftp_server.IsRunning()) {
+                    ftp_server.SetMountsFromDrives(drives);
+                    ftp_server.Start(ftp_cfg);
+                }
+                if (!remote_pad.IsListening()) {
+                    remote_pad.Start(c360::kStreamDefaultPadUdpPort);
+                }
+                if (settings.auto_scrape_covers) {
+                    asset_scraper.ResetFailed();
+                    asset_scraper.EnqueueMissingCovers(library.Items(), 256);
+                    const c360::LibraryItem* cur_cov = ui.FocusedItem(library);
+                    if (cur_cov && (cur_cov->cover_path.empty() || !c360::FileExists(cur_cov->cover_path))) {
+                        asset_scraper.PrioritizeCover(*cur_cov);
+                    }
+                }
+                telemetry = hw_monitor.Poll();
+                ui.SetSystemTelemetry(
+                    telemetry, hw_monitor.GetFanPolicy(),
+                    ftp_server.IsRunning(), ftp_server.BoundPort() > 0 ? ftp_server.BoundPort() : ftp_cfg.port,
+                    ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred()
+                );
+                toast_msg = "Network connected! Downloading covers & FTP active (" + telemetry.ip_address + ")";
+                toast_timer = 240;
+            }
+            was_online = now_online;
+        }
+
+        // Poll SMC hardware sensors & FTP stats every ~5 seconds (300 frames) so I2C bus never stutters 60fps UI
         if ((loop_frame % 300) == 0) {
             telemetry = hw_monitor.Poll();
-            ui.SetNetworkOnline(c360::IsNetworkOnline());
             ui.SetSystemTelemetry(
                 telemetry, hw_monitor.GetFanPolicy(),
                 ftp_server.IsRunning(), ftp_server.BoundPort() > 0 ? ftp_server.BoundPort() : ftp_cfg.port,
@@ -638,16 +679,24 @@ int main(int argc, char** argv) {
             if (toast_timer == 0) toast_msg.clear();
         }
 
+        c360::RemotePadState rpad = remote_pad.Poll();
+        ui.SetRemotePadActive(rpad.active);
+
 #ifdef __XSDK__
         bool guide_open = xsdk_system_ui_open();
+        if (guide_open && !prev_guide_open && stream_cfg.guide_home_branding) {
+            c360::ApplyGuideHomeHudPatch();
+        }
+        prev_guide_open = guide_open;
         c360::InputFrame frame_in;
         if (guide_open) {
             input.PollSilent(); // Keep button state synced so closing Xbox Guide never fires phantom presses
         } else {
-            frame_in = input.Poll();
+            frame_in = input.Poll(rpad.buttons, rpad.lt, rpad.rt, rpad.lx, rpad.ly);
         }
 #else
-        c360::InputFrame frame_in = input.Poll();
+        (void)prev_guide_open;
+        c360::InputFrame frame_in = input.Poll(rpad.buttons, rpad.lt, rpad.rt, rpad.lx, rpad.ly);
 #endif
 
         c360::DashboardAction act = ui.Update(frame_in, library);
@@ -1494,12 +1543,15 @@ int main(int argc, char** argv) {
                   << "\n";
     }
 
-    // Exercise UI controller state machine: welcome guide, console filter checkboxes, layout toggle
+    // Exercise UI controller state machine: 5-step welcome tour, console filter checkboxes, layout toggle
     {
         ui.OpenOverlay(c360::OVERLAY_WELCOME_GUIDE);
-        c360::InputFrame win;
-        win.btn_a = true;
-        c360::DashboardAction wact = ui.Update(win, reloaded);
+        c360::DashboardAction wact;
+        for (int step = 0; step < 5; ++step) {
+            c360::InputFrame win;
+            win.btn_a = true;
+            wact = ui.Update(win, reloaded);
+        }
         if (ui.CurrentOverlay() != c360::OVERLAY_NONE || !ui.WelcomeSeen() || wact.type != c360::ACTION_SAVE_SETTINGS) {
             std::cerr << "  WELCOME GUIDE DISMISS FAILED\n";
             return 12;

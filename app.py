@@ -421,7 +421,8 @@ def map_all_paths_to_drive(drive_root):
     strip_su = get_target_settings().get('txbm', {}).get('strip_system_update', True)
     v4_txbm = {**x360.DEFAULT_TXBM_CONFIG, 'strip_system_update': bool(strip_su)}
     target = x360.LocalTarget(drive_abs, txbm_config=v4_txbm)
-    target.init_structure(salvia_console_folders=SALVIA_CONSOLE_FOLDERS)
+    has_aurora_dir = os.path.isdir(target.resolve(v4_txbm.get('aurora_path', 'Apps/Aurora')))
+    target.init_structure(salvia_console_folders=SALVIA_CONSOLE_FOLDERS, include_aurora=has_aurora_dir)
 
     roms_rel = target.config['roms_path']  # Apps/Salvia/roms
     new_folders = {
@@ -3610,6 +3611,8 @@ def api_drive_build():
         consoles_json_path=_resolve_shared_consoles_json_path(),
         assets_cache_dir=ASSETS_CACHE_DIR,
         sync_covers=bool(data.get('sync_covers', False)),
+        preconfig_pc_ip=(comp_mod.detect_lan_ipv4() if bool(data.get('preconfig_pc', True)) else ''),
+        preconfig_companion_port=int(COMPANION_MGR.http_port or 36001),
         repo_root=BASE_DIR,
     )
 
@@ -5333,7 +5336,54 @@ def api_stream_status():
         return auth_err
     st = STREAM_RX.get_status()
     st['host_ip'] = comp_mod.detect_lan_ipv4()
+    st['pad_udp_port'] = stream_mod.DEFAULT_PAD_UDP_PORT
+    paired_ip = ''
+    try:
+        consoles = COMPANION_MGR.get_paired_consoles()
+        if consoles and consoles[0].get('console_ip'):
+            paired_ip = consoles[0]['console_ip']
+    except Exception:
+        pass
+    if not paired_ip:
+        t_cfg = get_target_settings()
+        if t_cfg.get('ftp_host'):
+            paired_ip = str(t_cfg['ftp_host']).strip()
+    st['paired_xbox_ip'] = paired_ip or st.get('audio_source_ip') or st.get('video_source_ip') or ''
     return jsonify({'ok': True, **st})
+
+
+@app.route('/api/stream/controller/input', methods=['POST'])
+def api_stream_controller_input():
+    """Relay PC/Mac Bluetooth Gamepad API input to the Xbox 360 dashboard over UDP (port 36012)."""
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    target_ip = str(data.get('target_ip') or '').strip()
+    if not target_ip:
+        try:
+            consoles = COMPANION_MGR.get_paired_consoles()
+            if consoles and consoles[0].get('console_ip'):
+                target_ip = consoles[0]['console_ip']
+        except Exception:
+            pass
+    if not target_ip:
+        t_cfg = get_target_settings()
+        target_ip = str(t_cfg.get('ftp_host') or '').strip()
+    if not target_ip:
+        return jsonify({'ok': False, 'error': 'Enter your Xbox 360 LAN IP address first.'}), 400
+
+    ok = stream_mod.send_remote_pad_packet(
+        target_ip=target_ip,
+        buttons=safe_int(data.get('buttons'), 0),
+        lt=safe_int(data.get('lt'), 0),
+        rt=safe_int(data.get('rt'), 0),
+        lx=safe_int(data.get('lx'), 0),
+        ly=safe_int(data.get('ly'), 0),
+        active=bool(data.get('active', True)),
+        port=safe_int(data.get('port'), stream_mod.DEFAULT_PAD_UDP_PORT),
+    )
+    return jsonify({'ok': ok, 'target_ip': target_ip})
 
 
 @app.route('/api/stream/toggle', methods=['POST'])

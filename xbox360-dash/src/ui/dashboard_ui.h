@@ -177,8 +177,10 @@ public:
     );
     void SetScraperStatus(size_t pending, size_t completed);
     void SetNetworkOnline(bool online) { network_online_ = online; }
+    void SetRemotePadActive(bool active) { remote_pad_active_ = active; }
     bool WelcomeSeen() const { return welcome_seen_; }
     void SetWelcomeSeen(bool seen) { welcome_seen_ = seen; }
+    int WelcomeStep() const { return welcome_step_; }
 
     // Phase 5 PC Companion, Discover, Queue & AI Chat data setters
     void SetCompanionState(
@@ -383,7 +385,9 @@ private:
 
     bool salvia_auto_resume_;
     bool welcome_seen_;
+    int welcome_step_;
     bool network_online_;
+    bool remote_pad_active_;
     SalviaBackendInfo salvia_backend_;
     std::vector<ConsoleDefinition> consoles_;
 
@@ -526,7 +530,7 @@ private:
     void RenderEmptyOrScanningState(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives, const ScanProgress& scan);
     void RenderGrid(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives, const ScanProgress& scan);
     void RenderCoverflow(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives, const ScanProgress& scan);
-    void RenderBlades(const LibraryDb& db);
+    void RenderBlades(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives, const ScanProgress& scan);
     void RenderDetailSheet(const LibraryDb& db);
     void RenderQuickMenu();
     void RenderConsoleFilters(const LibraryDb& db);

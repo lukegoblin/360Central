@@ -34,8 +34,8 @@ class ControllerInput {
 public:
     ControllerInput();
 
-    // Polls controllers 0..3 via XInput on Xbox 360 (no-op returning idle InputFrame on headless Win32)
-    InputFrame Poll();
+    // Polls controllers 0..3 via XInput on Xbox 360, optionally merging a PC Bluetooth controller packet
+    InputFrame Poll(u32 remote_buttons = 0, u8 remote_lt = 0, u8 remote_rt = 0, int remote_lx = 0, int remote_ly = 0);
 
     // Syncs button state without emitting edge triggers (prevents phantom presses after Guide/Keyboard closes)
     void PollSilent();

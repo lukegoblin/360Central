@@ -12,7 +12,7 @@ ThemeDefinition::ThemeDefinition()
     : id("360central-dark"),
       name("360Central Dark (Default)"),
       author("360Central"),
-      default_layout("coverflow"),
+      default_layout("blades"),
       grid_cols(4),
       col_bg_primary(0xFF0D1117),
       col_bg_secondary(0xFF161B22),

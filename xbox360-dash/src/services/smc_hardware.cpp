@@ -147,11 +147,12 @@ bool SmcHardwareMonitor::ReadSmcTemperatures(HardwareTelemetry& out_t) {
     smc_send(tx, rx);
 #endif
 
-    // 8.8 fixed-point little-endian readings: low byte = fraction/256, high byte = integer C
-    out_t.cpu_temp_c   = static_cast<float>(static_cast<u16>(rx[2]) | (static_cast<u16>(rx[3]) << 8)) / 256.0f;
-    out_t.gpu_temp_c   = static_cast<float>(static_cast<u16>(rx[4]) | (static_cast<u16>(rx[5]) << 8)) / 256.0f;
-    out_t.edram_temp_c = static_cast<float>(static_cast<u16>(rx[6]) | (static_cast<u16>(rx[7]) << 8)) / 256.0f;
-    out_t.case_temp_c  = static_cast<float>(static_cast<u16>(rx[8]) | (static_cast<u16>(rx[9]) << 8)) / 256.0f;
+    // Xbox 360 SMC 0x07 response: rx[0] = 0x07 echo, followed by four 16-bit little-endian 8.8 fixed-point temps:
+    // CPU = rx[1..2], GPU = rx[3..4], eDRAM = rx[5..6], Case/Motherboard = rx[7..8]
+    out_t.cpu_temp_c   = static_cast<float>(static_cast<u16>(rx[1]) | (static_cast<u16>(rx[2]) << 8)) / 256.0f;
+    out_t.gpu_temp_c   = static_cast<float>(static_cast<u16>(rx[3]) | (static_cast<u16>(rx[4]) << 8)) / 256.0f;
+    out_t.edram_temp_c = static_cast<float>(static_cast<u16>(rx[5]) | (static_cast<u16>(rx[6]) << 8)) / 256.0f;
+    out_t.case_temp_c  = static_cast<float>(static_cast<u16>(rx[7]) | (static_cast<u16>(rx[8]) << 8)) / 256.0f;
 
     out_t.sensors_valid = (out_t.cpu_temp_c > 5.0f && out_t.cpu_temp_c < 115.0f);
     return out_t.sensors_valid;

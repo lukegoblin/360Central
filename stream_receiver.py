@@ -20,8 +20,10 @@ import time
 
 AUDIO_MAGIC = b"C360A1"
 VIDEO_MAGIC = b"C360V1"
+PAD_MAGIC = b"C360P1"
 DEFAULT_AUDIO_UDP_PORT = 36002
 DEFAULT_VIDEO_TCP_PORT = 36003
+DEFAULT_PAD_UDP_PORT = 36012
 
 CODEC_JPEG = 1
 CODEC_RGB565 = 2
@@ -471,3 +473,51 @@ class StreamReceiverManager:
                 "video_frames": self._video_frames,
                 "video_fps": video_fps if video_active else 0.0,
             }
+
+
+_PAD_TX_LOCK = threading.Lock()
+_PAD_TX_SOCK = None
+_PAD_TX_SEQ = 0
+
+
+def send_remote_pad_packet(
+    target_ip,
+    buttons=0,
+    lt=0,
+    rt=0,
+    lx=0,
+    ly=0,
+    active=True,
+    port=DEFAULT_PAD_UDP_PORT,
+):
+    """Send a 20-byte C360P1 UDP controller state packet from a PC/Mac Bluetooth gamepad to the Xbox 360."""
+    global _PAD_TX_SOCK, _PAD_TX_SEQ
+    ip = str(target_ip or "").strip()
+    if not ip:
+        return False
+    clamped_lt = max(0, min(255, int(lt)))
+    clamped_rt = max(0, min(255, int(rt)))
+    clamped_lx = max(-32768, min(32767, int(lx)))
+    clamped_ly = max(-32768, min(32767, int(ly)))
+    flags = 0x0001 if active else 0x0000
+
+    with _PAD_TX_LOCK:
+        if _PAD_TX_SOCK is None:
+            _PAD_TX_SOCK = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        _PAD_TX_SEQ = (_PAD_TX_SEQ + 1) & 0xFFFF
+        pkt = struct.pack(
+            "<6sHIBBhhH",
+            PAD_MAGIC,
+            flags,
+            int(buttons) & 0xFFFFFFFF,
+            clamped_lt,
+            clamped_rt,
+            clamped_lx,
+            clamped_ly,
+            _PAD_TX_SEQ,
+        )
+        try:
+            _PAD_TX_SOCK.sendto(pkt, (ip, int(port or DEFAULT_PAD_UDP_PORT)))
+            return True
+        except OSError:
+            return False

@@ -2870,7 +2870,7 @@ class LocalTarget:
             os.makedirs(self.root_path, exist_ok=True)
         _write_drive_text_file(self.txbm_path, json.dumps(self.config, indent=2))
 
-    def init_structure(self, salvia_console_folders=None):
+    def init_structure(self, salvia_console_folders=None, include_aurora=False):
         dash_base = self.config.get('dashboard_path', 'Apps/360Central')
         assets_cache = self.config.get('assets_cache_path', f'{dash_base}/cache/assets')
         salvia_base = self.config.get('salvia_path', 'Apps/Salvia')
@@ -2879,7 +2879,6 @@ class LocalTarget:
             self.config.get('apps_path', 'Apps'),
             dash_base,
             assets_cache,
-            self.config.get('aurora_path', 'Apps/Aurora'),
             salvia_base,
             roms_root,
             self.config.get('badupdate_path', 'BadUpdatePayload'),
@@ -2895,6 +2894,8 @@ class LocalTarget:
             f"{salvia_base}/cheats",
             f"{salvia_base}/plugins",
         ]
+        if include_aurora:
+            base_dirs.append(self.config.get('aurora_path', 'Apps/Aurora'))
         for rel in base_dirs:
             os.makedirs(self.resolve(rel), exist_ok=True)
         if salvia_console_folders:
@@ -5356,6 +5357,9 @@ def build_playable_drive(
     consoles_json_path='',
     assets_cache_dir='',
     sync_covers=False,
+    preconfig_pc_ip='',
+    preconfig_companion_port=36001,
+    preconfig_companion_token='',
     progress_cb=None,
     cancel_event=None,
     repo_root='',
@@ -5459,9 +5463,10 @@ def build_playable_drive(
     os.makedirs(cache_root, exist_ok=True)
 
     target = LocalTarget(drive_abs, txbm_config=dict(DEFAULT_TXBM_CONFIG))
-    target.init_structure(salvia_console_folders=salvia_console_folders)
+    target.init_structure(salvia_console_folders=salvia_console_folders, include_aurora=bool(include_aurora))
+    apps_created = "Apps/360Central, Apps/Aurora, Apps/Salvia" if include_aurora else "Apps/360Central, Apps/Salvia"
     _add_step(
-        f"Created Apps/Aurora, Apps/Salvia (with {len(salvia_console_folders)} roms/<console> folders), "
+        f"Created {apps_created} (with {len(salvia_console_folders)} roms/<console> folders), "
         f"BadUpdatePayload, Emulators, Games Xbox, Games Xbox360, Homebrew, Downloads & Content + .txbm"
     )
 
@@ -6063,6 +6068,76 @@ def build_playable_drive(
     }.get(effective_boot, central_xex_rel)
     target.config['default_dashboard'] = effective_boot
     target.save_txbm()
+
+    if preconfig_pc_ip and str(preconfig_pc_ip).strip() not in ('', '0.0.0.0', '127.0.0.1'):
+        pc_ip = str(preconfig_pc_ip).strip()
+        dash_abs = os.path.join(drive_abs, dash_rel_dir.replace('\\', '/'))
+        os.makedirs(dash_abs, exist_ok=True)
+        stream_cfg_path = os.path.join(dash_abs, 'stream_config.json')
+        stream_cfg_obj = {
+            'schema_version': 1,
+            'audio_enabled': False,
+            'video_enabled': False,
+            'guide_home_branding': True,
+            'target_ip': pc_ip,
+            'audio_port': 36002,
+            'video_port': 36003,
+            'video_fps': 15,
+            'video_width': 640,
+            'video_height': 360,
+        }
+        if os.path.isfile(stream_cfg_path):
+            try:
+                with open(stream_cfg_path, 'r', encoding='utf-8') as sf:
+                    existing_sc = json.load(sf)
+                if isinstance(existing_sc, dict):
+                    stream_cfg_obj.update(existing_sc)
+                    stream_cfg_obj['target_ip'] = pc_ip
+            except Exception:
+                pass
+        _write_drive_text_file(stream_cfg_path, json.dumps(stream_cfg_obj, indent=2) + '\n')
+
+        dash_cfg_path = os.path.join(dash_abs, 'dashboard.json')
+        dash_cfg_obj = {
+            'schema_version': 1,
+            'dashboard_name': '360Central',
+            'theme': '360central-dark',
+            'default_view': 'all',
+            'layout_mode': 'blades',
+            'sort_mode': 'title',
+            'auto_scrape_covers': True,
+            'ftp_enabled': True,
+            'ftp_port': 21,
+            'ftp_user': 'xboxftp',
+            'ftp_pass': 'xboxftp',
+            'fan_manual_override': False,
+            'fan_target_cpu_c': 75,
+            'fan_target_gpu_c': 75,
+            'fan_target_edram_c': 75,
+            'companion': {
+                'enabled': True,
+                'host': pc_ip,
+                'port': int(preconfig_companion_port or 36001),
+                'pair_token': str(preconfig_companion_token or ''),
+            },
+        }
+        if os.path.isfile(dash_cfg_path):
+            try:
+                with open(dash_cfg_path, 'r', encoding='utf-8') as df:
+                    existing_dc = json.load(df)
+                if isinstance(existing_dc, dict):
+                    dash_cfg_obj.update(existing_dc)
+                    comp_d = dash_cfg_obj.get('companion') if isinstance(dash_cfg_obj.get('companion'), dict) else {}
+                    comp_d['enabled'] = True
+                    comp_d['host'] = pc_ip
+                    comp_d['port'] = int(preconfig_companion_port or 36001)
+                    if preconfig_companion_token:
+                        comp_d['pair_token'] = str(preconfig_companion_token)
+                    dash_cfg_obj['companion'] = comp_d
+            except Exception:
+                pass
+        _write_drive_text_file(dash_cfg_path, json.dumps(dash_cfg_obj, indent=2) + '\n')
+        _add_step(f'Pre-configured connection to this PC/Mac ({pc_ip}) in Apps/360Central/stream_config.json & dashboard.json')
 
     if sync_covers and assets_cache_dir and os.path.isdir(assets_cache_dir):
         _check_cancel()

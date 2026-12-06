@@ -51,17 +51,17 @@ bool ControllerInput::TickRepeat(bool held, int& counter) {
     return false;
 }
 
-InputFrame ControllerInput::Poll() {
+InputFrame ControllerInput::Poll(u32 remote_buttons, u8 remote_lt, u8 remote_rt, int remote_lx, int remote_ly) {
     InputFrame f;
 
 #if defined(_XBOX) || defined(__XSDK__)
-    u32 combined_buttons = 0;
-    bool cur_lt = false;
-    bool cur_rt = false;
-    bool stick_up = false;
-    bool stick_down = false;
-    bool stick_left = false;
-    bool stick_right = false;
+    u32 combined_buttons = remote_buttons;
+    bool cur_lt = (remote_lt >= 96);
+    bool cur_rt = (remote_rt >= 96);
+    bool stick_up = (remote_ly > 14000);
+    bool stick_down = (remote_ly < -14000);
+    bool stick_left = (remote_lx < -14000);
+    bool stick_right = (remote_lx > 14000);
 
     const int kStickDeadzone = 14000;
     const u8  kTriggerThresh = 96;
@@ -156,6 +156,12 @@ InputFrame ControllerInput::Poll() {
         hold_exit_chord_ = 0;
         f.exit_chord = false;
     }
+#else
+    (void)remote_buttons;
+    (void)remote_lt;
+    (void)remote_rt;
+    (void)remote_lx;
+    (void)remote_ly;
 #endif
 
     return f;

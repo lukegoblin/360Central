@@ -405,6 +405,7 @@ class Central360 {
         document.getElementById('streamFullscreenVideoBtn')?.addEventListener('click', () => {
             document.getElementById('streamVideoImg')?.requestFullscreen?.();
         });
+        document.getElementById('btPadToggleBtn')?.addEventListener('click', () => this.toggleBtControllerBridge());
 
         // History modal
         document.getElementById('historyFilterInput').addEventListener('input', () => this.renderDownloadHistory());
@@ -2855,7 +2856,8 @@ class Central360 {
                     salvia_mode: document.getElementById('drvSalviaMode')?.value || 'direct_boot',
                     include_xexmenu: document.getElementById('drvIncXexMenu').checked,
                     include_nandflasher: document.getElementById('drvIncNandFlasher').checked,
-                    sync_covers: false,
+                    sync_covers: document.getElementById('drvSyncCovers')?.checked ?? false,
+                    preconfig_pc: document.getElementById('drvPreconfigPc')?.checked ?? true,
                     default_boot: document.getElementById('drvDefaultBoot').value,
                     auto_map_paths: document.getElementById('drvAutoMap').checked,
                     local_overrides: {
@@ -3693,6 +3695,10 @@ class Central360 {
                 }</p>
             `;
 
+            const btIpInput = document.getElementById('btPadXboxIp');
+            if (btIpInput && !btIpInput.value.trim() && st.paired_xbox_ip) {
+                btIpInput.value = st.paired_xbox_ip;
+            }
             if (st.running && !this._streamStatusTimer) {
                 this._streamStatusTimer = setInterval(() => {
                     if (this.activeView === 'builder') this.loadStreamReceiverStatus();
@@ -3705,6 +3711,91 @@ class Central360 {
             badge.textContent = 'Error';
             badge.className = 'dash-toolchain-badge missing';
         }
+    }
+
+    toggleBtControllerBridge() {
+        const btn = document.getElementById('btPadToggleBtn');
+        const statusEl = document.getElementById('btPadStatusText');
+        const ipEl = document.getElementById('btPadXboxIp');
+
+        if (this._btPadTimer) {
+            clearInterval(this._btPadTimer);
+            this._btPadTimer = null;
+            const targetIp = (ipEl?.value || '').trim();
+            if (targetIp) {
+                fetch('/api/stream/controller/input', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ target_ip: targetIp, buttons: 0, lt: 0, rt: 0, lx: 0, ly: 0, active: false }),
+                }).catch(() => {});
+            }
+            if (btn) btn.textContent = 'Start BT Controller';
+            if (statusEl) statusEl.textContent = 'Stopped — pair a Bluetooth controller and click Start';
+            return;
+        }
+
+        const targetIp = (ipEl?.value || '').trim();
+        if (!targetIp) {
+            if (statusEl) statusEl.textContent = 'Enter your Xbox 360 IP first (e.g. 192.168.1.42)';
+            return;
+        }
+        if (btn) btn.textContent = 'Stop BT Controller';
+        if (statusEl) statusEl.textContent = `Listening for Bluetooth pad -> ${targetIp}:36012`;
+
+        this._btPadLastKey = '';
+        this._btPadLastSend = 0;
+        this._btPadTimer = setInterval(() => {
+            const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+            let gp = null;
+            for (let i = 0; i < pads.length; i++) {
+                if (pads[i] && pads[i].connected) { gp = pads[i]; break; }
+            }
+            if (!gp) {
+                if (statusEl) statusEl.textContent = `Waiting for Bluetooth controller (press any button)...`;
+                return;
+            }
+            const b = gp.buttons || [];
+            const pressed = (idx) => Boolean(b[idx] && b[idx].pressed);
+            let mask = 0;
+            if (pressed(12)) mask |= 0x0001; // D-Up
+            if (pressed(13)) mask |= 0x0002; // D-Down
+            if (pressed(14)) mask |= 0x0004; // D-Left
+            if (pressed(15)) mask |= 0x0008; // D-Right
+            if (pressed(9))  mask |= 0x0010; // Start
+            if (pressed(8))  mask |= 0x0020; // Back
+            if (pressed(4))  mask |= 0x0100; // LB
+            if (pressed(5))  mask |= 0x0200; // RB
+            if (pressed(0))  mask |= 0x1000; // A
+            if (pressed(1))  mask |= 0x2000; // B
+            if (pressed(2))  mask |= 0x4000; // X
+            if (pressed(3))  mask |= 0x8000; // Y
+
+            const lt = b[6] ? Math.round((b[6].value || 0) * 255) : 0;
+            const rt = b[7] ? Math.round((b[7].value || 0) * 255) : 0;
+            const ax0 = (gp.axes && gp.axes.length > 0) ? gp.axes[0] : 0;
+            const ax1 = (gp.axes && gp.axes.length > 1) ? gp.axes[1] : 0;
+            const lx = Math.abs(ax0) > 0.15 ? Math.round(ax0 * 32767) : 0;
+            const ly = Math.abs(ax1) > 0.15 ? Math.round(-ax1 * 32767) : 0;
+
+            const key = `${mask}:${lt}:${rt}:${lx}:${ly}`;
+            const now = Date.now();
+            if (key !== this._btPadLastKey || (now - this._btPadLastSend) >= 350) {
+                this._btPadLastKey = key;
+                this._btPadLastSend = now;
+                const ip = (document.getElementById('btPadXboxIp')?.value || '').trim();
+                if (ip) {
+                    fetch('/api/stream/controller/input', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ target_ip: ip, buttons: mask, lt, rt, lx, ly, active: true }),
+                    }).catch(() => {});
+                }
+            }
+            if (statusEl) {
+                const name = (gp.id || 'Bluetooth Controller').slice(0, 34);
+                statusEl.textContent = `Active: ${name} -> ${targetIp}:36012`;
+            }
+        }, 33);
     }
 
     async toggleStreamReceiver() {

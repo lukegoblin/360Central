@@ -62,7 +62,7 @@ DashboardUI::DashboardUI()
       retro_filter_(""),
       sort_mode_("title"),
       search_query_(""),
-      layout_(LAYOUT_COVERFLOW),
+      layout_(LAYOUT_BLADES),
       overlay_(OVERLAY_NONE),
       selected_index_(0),
       detail_btn_index_(0),
@@ -98,7 +98,9 @@ DashboardUI::DashboardUI()
       tu_media_id_(0),
       salvia_auto_resume_(false),
       welcome_seen_(false),
+      welcome_step_(0),
       network_online_(true),
+      remote_pad_active_(false),
       ftp_running_(false),
       ftp_port_(21),
       ftp_user_("xboxftp"),
@@ -162,8 +164,8 @@ int DashboardUI::QuickMenuCatItemCount(int cat) const {
 
 void DashboardUI::ApplySettings(const DashboardSettings& settings) {
     if (settings.layout_mode == "grid") layout_ = LAYOUT_GRID;
-    else if (settings.layout_mode == "blades") layout_ = LAYOUT_BLADES;
-    else layout_ = LAYOUT_COVERFLOW;
+    else if (settings.layout_mode == "coverflow") layout_ = LAYOUT_COVERFLOW;
+    else layout_ = LAYOUT_BLADES;
     sort_mode_ = settings.sort_mode.empty() ? std::string("title") : settings.sort_mode;
     salvia_auto_resume_ = settings.salvia_auto_resume;
     welcome_seen_ = settings.welcome_seen;
@@ -221,8 +223,8 @@ void DashboardUI::ApplyTheme(const ThemeDefinition& theme, bool apply_layout) {
 
     if (apply_layout) {
         if (theme_.default_layout == "grid") layout_ = LAYOUT_GRID;
-        else if (theme_.default_layout == "blades") layout_ = LAYOUT_BLADES;
-        else layout_ = LAYOUT_COVERFLOW;
+        else if (theme_.default_layout == "coverflow") layout_ = LAYOUT_COVERFLOW;
+        else layout_ = LAYOUT_BLADES;
     }
 }
 
@@ -452,6 +454,8 @@ void DashboardUI::OpenOverlay(OverlayMode mode) {
     } else if (mode == OVERLAY_QUICK_MENU) {
         quick_menu_cat_ = 0;
         quick_menu_index_ = 0;
+    } else if (mode == OVERLAY_WELCOME_GUIDE) {
+        welcome_step_ = 0;
     } else if (mode == OVERLAY_STREAMING) {
         stream_menu_index_ = 0;
     }
@@ -637,6 +641,7 @@ void DashboardUI::RebuildFilteredList(const LibraryDb& db, const std::string& pr
         }
     }
     ClampSelection();
+    scroll_row_visual_ = 0.0f;
     coverflow_visual_idx_ = static_cast<float>(selected_index_);
 }
 
@@ -708,14 +713,33 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
         return act;
     }
 
-    // 0. First-Boot Welcome & Quick Controls Guide overlay
+    // 0. Interactive 5-Step New-User Walkthrough Tour (moves live through dashboard regions)
     if (overlay_ == OVERLAY_WELCOME_GUIDE) {
-        if (in.btn_a || in.btn_b || in.btn_start || in.btn_back) {
+        static const int kTourSteps = 5;
+        if (in.btn_b || in.btn_back) {
             overlay_ = OVERLAY_NONE;
             if (!welcome_seen_) {
                 welcome_seen_ = true;
                 act.type = ACTION_SAVE_SETTINGS;
             }
+            return act;
+        }
+        if (in.btn_lb || in.nav_left) {
+            if (welcome_step_ > 0) --welcome_step_;
+            return act;
+        }
+        if (in.btn_a || in.btn_rb || in.nav_right || in.btn_start) {
+            if (welcome_step_ + 1 < kTourSteps) {
+                ++welcome_step_;
+            } else {
+                overlay_ = OVERLAY_NONE;
+                welcome_step_ = 0;
+                if (!welcome_seen_) {
+                    welcome_seen_ = true;
+                    act.type = ACTION_SAVE_SETTINGS;
+                }
+            }
+            return act;
         }
         return act;
     }
@@ -2375,10 +2399,10 @@ void DashboardUI::RenderHeader(
     DrawRect(0.0f, 0.0f, 1280.0f, 56.0f, kColBgSecondary);
     DrawRect(0.0f, 56.0f, 1280.0f, 2.0f, kColBorder);
 
-    // Left: Crisp pixel brand emblem
-    DrawRect(42.0f, 14.0f, 28.0f, 28.0f, kColXboxGreen);
-    DrawText(48.0f, 21.0f, "36", 1.75f, kColBgPrimary);
-    DrawText(80.0f, 18.0f, "360Central", 2.25f, kColTextPrimary);
+    // Left: Crisp "360Central" brand with Xbox green strictly behind "360" (zero overlap)
+    DrawRect(40.0f, 11.0f, 58.0f, 34.0f, kColXboxGreen);
+    DrawText(45.0f, 20.0f, "360", 2.0f, kColBgPrimary);
+    DrawText(104.0f, 20.0f, "Central", 2.0f, kColTextPrimary);
 
     // Center-Left: Active Console Top Bar (shows focused game's console, matching desktop app)
     const LibraryItem* cur = FocusedItem(db);
@@ -2391,11 +2415,11 @@ void DashboardUI::RenderHeader(
                       selected_index_ + 1,
                       static_cast<unsigned int>(filtered_indices_.size()));
 
-        float bar_x = 286.0f;
+        float bar_x = 252.0f;
         float lbl_w = BitmapFont::MeasureWidth(con_lbl, 1.48f);
         float cnt_w = BitmapFont::MeasureWidth(idx_buf, 1.32f);
         float bar_w = lbl_w + cnt_w + 52.0f;
-        if (bar_w > 510.0f) bar_w = 510.0f;
+        if (bar_w > 500.0f) bar_w = 500.0f;
 
         DrawRect(bar_x, 12.0f, bar_w, 32.0f, WithAlphaArgb(con_bg, 0xCCu));
         DrawRect(bar_x, 12.0f, 5.0f, 32.0f, con_ac);
@@ -2407,7 +2431,7 @@ void DashboardUI::RenderHeader(
     } else {
         char count_buf[48];
         C360_SNPRINTF(count_buf, sizeof(count_buf), "%u titles", static_cast<unsigned int>(filtered_indices_.size()));
-        DrawPill(286.0f, 15.0f, count_buf, 1.4f, kColBgElevated, kColTextMuted);
+        DrawPill(252.0f, 15.0f, count_buf, 1.4f, kColBgElevated, kColTextMuted);
     }
 
     // Right: Spacious minimal Aurora telemetry (max 2 clean pills)
@@ -2441,7 +2465,7 @@ void DashboardUI::RenderHeader(
             dx -= 10.0f;
             ++pills_drawn;
         }
-        if (pills_drawn < 2 && scraper_pending_ > 0) {
+        if (pills_drawn < 2 && scraper_pending_ > 0 && network_online_) {
             char cbuf[48];
             C360_SNPRINTF(cbuf, sizeof(cbuf), "Covers: %u", static_cast<unsigned int>(scraper_pending_));
             float pw = BitmapFont::MeasureWidth(cbuf, 1.3f) + 16.0f;
@@ -2455,6 +2479,13 @@ void DashboardUI::RenderHeader(
             float pw = BitmapFont::MeasureWidth(fbuf, 1.3f) + 16.0f;
             dx -= pw;
             DrawPill(dx, 16.0f, fbuf, 1.3f, kColAccentSoft, kColAccent);
+            dx -= 10.0f;
+            ++pills_drawn;
+        } else if (pills_drawn < 2 && !network_online_) {
+            const char* obuf = "Offline";
+            float pw = BitmapFont::MeasureWidth(obuf, 1.3f) + 16.0f;
+            dx -= pw;
+            DrawPill(dx, 16.0f, obuf, 1.3f, 0xFF3A2D12, kColWarning);
             dx -= 10.0f;
             ++pills_drawn;
         }
@@ -2568,32 +2599,40 @@ void DashboardUI::RenderEmptyOrScanningState(
                       scan.items_found == 1 ? "" : "s");
         DrawTextCentered(640.0f, cy + 166.0f, found_buf, 1.55f, kColXboxGreen);
         DrawTextCentered(640.0f, cy + 210.0f,
-                         network_online_
-                             ? "Cover art will download automatically over HTTPS once scanning finishes."
-                             : "Offline mode: connect Ethernet/Wi-Fi anytime to auto-download covers.",
-                         1.3f, kColTextMuted);
+                         BitmapFont::Truncate(
+                             network_online_
+                                 ? "Covers download automatically over HTTPS once scanning finishes."
+                                 : "Offline: connect Ethernet/Wi-Fi anytime to auto-download covers.",
+                             cw - 80.0f, 1.25f),
+                         1.25f, kColTextMuted);
         return;
     }
 
     if (!db.Items().empty()) {
         // Games exist on disk, just hidden by the active console checkbox / search filter
-        const float cx = 250.0f, cy = 230.0f, cw = 780.0f, ch = 200.0f;
+        const float cx = 230.0f, cy = 230.0f, cw = 820.0f, ch = 200.0f;
         DrawRect(cx, cy, cw, ch, kColBgSecondary);
         DrawRectOutline(cx, cy, cw, ch, 2.0f, kColBorder);
-        DrawTextCentered(640.0f, cy + 44.0f, "No games match your current console filter.", 2.15f, kColTextPrimary);
-        DrawTextCentered(640.0f, cy + 96.0f, "Active filter: " + ActiveFilterSummary(), 1.45f, kColTextMuted);
-        DrawTextCentered(640.0f, cy + 140.0f, "Press [Y] to check consoles or [LB / RB] to switch back to All Games.", 1.45f, kColAccent);
+        DrawTextCentered(640.0f, cy + 44.0f, "No games match your current console filter.", 2.0f, kColTextPrimary);
+        DrawTextCentered(640.0f, cy + 94.0f,
+                         BitmapFont::Truncate("Active filter: " + ActiveFilterSummary(), cw - 60.0f, 1.4f),
+                         1.4f, kColTextMuted);
+        DrawTextCentered(640.0f, cy + 140.0f,
+                         BitmapFont::Truncate("Press [Y] to check consoles or [LB/RB] for All Games.", cw - 60.0f, 1.38f),
+                         1.38f, kColAccent);
         return;
     }
 
     // Truly empty library on a brand-new drive -> friendly New-User Setup Guide!
-    const float cx = 170.0f, cy = 148.0f, cw = 940.0f, ch = 446.0f;
+    const float cx = 140.0f, cy = 144.0f, cw = 1000.0f, ch = 456.0f;
     DrawRect(cx, cy, cw, ch, kColBgSecondary);
     DrawRectOutline(cx, cy, cw, ch, 2.0f, kColXboxGreen);
     DrawRect(cx, cy, cw, 5.0f, kColXboxGreen);
 
-    DrawTextCentered(640.0f, cy + 26.0f, "Welcome to 360Central! Ready to Add Games", 2.3f, kColTextPrimary);
-    DrawTextCentered(640.0f, cy + 66.0f, "No games were found on connected storage yet. Drop games into any of these folders:", 1.38f, kColTextMuted);
+    DrawTextCentered(640.0f, cy + 26.0f, "Welcome to 360Central! Ready to Add Games", 2.15f, kColTextPrimary);
+    DrawTextCentered(640.0f, cy + 64.0f,
+                     BitmapFont::Truncate("No games found yet. Drop games into any of these folders:", cw - 64.0f, 1.35f),
+                     1.35f, kColTextMuted);
 
     // Mounted Drives summary strip
     std::string drv_summary = "Detected Drives: ";
@@ -2608,41 +2647,42 @@ void DashboardUI::RenderEmptyOrScanningState(
         ++avail_count;
     }
     if (avail_count == 0) drv_summary += "None detected (plug in a FAT32 USB drive or HDD)";
-    DrawRect(cx + 30.0f, cy + 104.0f, cw - 60.0f, 36.0f, kColBgPrimary);
-    DrawText(cx + 46.0f, cy + 115.0f, BitmapFont::Truncate(drv_summary, cw - 92.0f, 1.35f),
-             1.35f, avail_count > 0 ? kColXboxGreen : kColWarning);
+    DrawRect(cx + 30.0f, cy + 100.0f, cw - 60.0f, 36.0f, kColBgPrimary);
+    DrawText(cx + 46.0f, cy + 111.0f, BitmapFont::Truncate(drv_summary, cw - 92.0f, 1.32f),
+             1.32f, avail_count > 0 ? kColXboxGreen : kColWarning);
 
-    // Folder guide rows
-    const float ly = cy + 158.0f;
-    DrawText(cx + 40.0f, ly,         "Xbox 360 / XBLA :", 1.45f, kColXboxGreen);
-    DrawText(cx + 255.0f, ly,        "Games/   or   Games Xbox360/   or   Content/0000000000000000/", 1.4f, kColTextPrimary);
+    // Folder guide rows (strictly bounded inside card width)
+    const float ly = cy + 156.0f;
+    const float path_max_w = cw - 280.0f;
+    DrawText(cx + 36.0f, ly,         "Xbox 360 / XBLA :", 1.38f, kColXboxGreen);
+    DrawText(cx + 244.0f, ly,        BitmapFont::Truncate("Games/  or  Games Xbox360/  or  Content/0000000000000000/", path_max_w, 1.32f), 1.32f, kColTextPrimary);
 
-    DrawText(cx + 40.0f, ly + 36.0f, "Original Xbox   :", 1.45f, 0xFF2EA043u);
-    DrawText(cx + 255.0f, ly + 36.0f, "Games Xbox/<GameName>/default.xbe   or   Xbox1/<GameName>/", 1.4f, kColTextPrimary);
+    DrawText(cx + 36.0f, ly + 36.0f, "Original Xbox   :", 1.38f, 0xFF2EA043u);
+    DrawText(cx + 244.0f, ly + 36.0f, BitmapFont::Truncate("Games Xbox/<Game>/default.xbe  or  Xbox1/<Game>/", path_max_w, 1.32f), 1.32f, kColTextPrimary);
 
-    DrawText(cx + 40.0f, ly + 72.0f, "Retro ROMs      :", 1.45f, 0xFF60A5FAu);
-    DrawText(cx + 255.0f, ly + 72.0f, "Apps/Salvia/roms/<console>/   (n64, snes, nes, ps1, gba, ...)", 1.4f, kColTextPrimary);
+    DrawText(cx + 36.0f, ly + 72.0f, "Retro ROMs      :", 1.38f, 0xFF60A5FAu);
+    DrawText(cx + 244.0f, ly + 72.0f, BitmapFont::Truncate("Apps/Salvia/roms/<console>/  (n64, snes, nes, ps1, gba...)", path_max_w, 1.32f), 1.32f, kColTextPrimary);
 
-    DrawText(cx + 40.0f, ly + 108.0f, "Homebrew Apps   :", 1.45f, 0xFFA371F7u);
-    DrawText(cx + 255.0f, ly + 108.0f, "Homebrew/<AppName>/default.xex", 1.4f, kColTextPrimary);
+    DrawText(cx + 36.0f, ly + 108.0f, "Homebrew Apps   :", 1.38f, 0xFFA371F7u);
+    DrawText(cx + 244.0f, ly + 108.0f, BitmapFont::Truncate("Homebrew/<AppName>/default.xex", path_max_w, 1.32f), 1.32f, kColTextPrimary);
 
     // Live transfer tip (FTP / PC Companion)
-    DrawRect(cx + 30.0f, cy + 318.0f, cw - 60.0f, 54.0f, kColBgElevated);
-    if (ftp_running_ && !telemetry_.ip_address.empty() && telemetry_.ip_address != "0.0.0.0") {
+    DrawRect(cx + 30.0f, cy + 318.0f, cw - 60.0f, 52.0f, kColBgElevated);
+    if (ftp_running_ && !telemetry_.ip_address.empty() && telemetry_.ip_address != "0.0.0.0" && telemetry_.ip_address != "No Link") {
         char ftip[160];
         C360_SNPRINTF(ftip, sizeof(ftip),
-                      "Tip: Transfer games wirelessly over FTP at  ftp://%s:%d  (user: %s)",
+                      "Tip: Transfer games over FTP at  ftp://%s:%d  (user: %s)",
                       telemetry_.ip_address.c_str(), ftp_port_, ftp_user_.c_str());
-        DrawText(cx + 46.0f, cy + 336.0f, BitmapFont::Truncate(ftip, cw - 92.0f, 1.38f), 1.38f, kColAccent);
+        DrawText(cx + 46.0f, cy + 336.0f, BitmapFont::Truncate(ftip, cw - 92.0f, 1.32f), 1.32f, kColAccent);
     } else {
         DrawText(cx + 46.0f, cy + 336.0f,
-                 "Tip: Use the 360Central Desktop App (USB Drive Builder or LAN Companion) to add games easily.",
-                 1.35f, kColAccent);
+                 BitmapFont::Truncate("Tip: Connect Ethernet/Wi-Fi for FTP & auto-covers, or use 360Central on PC/Mac.", cw - 92.0f, 1.3f),
+                 1.3f, kColAccent);
     }
 
-    DrawTextCentered(640.0f, cy + 398.0f,
-                     "Press [Start / Back] -> Library & Covers -> Rescan All Drives (or Add Custom Scan Path)",
-                     1.4f, kColTextPrimary);
+    DrawTextCentered(640.0f, cy + 402.0f,
+                     BitmapFont::Truncate("Press [Start/Back] -> Library & Covers -> Rescan All Drives", cw - 60.0f, 1.38f),
+                     1.38f, kColTextPrimary);
 }
 
 void DashboardUI::RenderGrid(
@@ -2670,7 +2710,7 @@ void DashboardUI::RenderGrid(
 
     for (int row = first_row; row <= last_row; ++row) {
         float y = kStartY + (static_cast<float>(row) - scroll_row_visual_) * (kCardH + kGapY);
-        if (y + kCardH < 114.0f || y > 668.0f) continue;
+        if (y < 100.0f || y + kCardH > 670.0f) continue;
 
         for (int col = 0; col < kGridCols; ++col) {
             int idx = row * kGridCols + col;
@@ -3097,8 +3137,17 @@ void DashboardUI::RenderCoverflow(
     }
 }
 
-void DashboardUI::RenderBlades(const LibraryDb& db) {
+void DashboardUI::RenderBlades(
+    const LibraryDb& db,
+    const std::vector<MountedDriveInfo>& drives,
+    const ScanProgress& scan
+) {
     const std::vector<LibraryItem>& items = db.Items();
+    if (filtered_indices_.empty()) {
+        RenderEmptyOrScanningState(db, drives, scan);
+        return;
+    }
+
     // Classic Xbox 360 Blades-Inspired split: left per-console blade rail + right active title blade
     const float rail_x = 36.0f, rail_y = 110.0f, rail_w = 248.0f, rail_h = 548.0f;
     DrawRect(rail_x, rail_y, rail_w, rail_h, kColBgSecondary);
@@ -3112,21 +3161,19 @@ void DashboardUI::RenderBlades(const LibraryDb& db) {
         int t = rail_start + r;
         float by = rail_y + 18.0f + r * 56.0f;
         bool active = (t == active_quick_slot_);
+        const QuickFilterSlot& sl = quick_slots_[static_cast<size_t>(t)];
+        u32 ac = (sl.key == "all" || sl.key == "favorites" || sl.key == "recent")
+            ? kColAccent : ConsoleAccentColorByKey(sl.key);
         DrawRect(rail_x + 14.0f, by, rail_w - 28.0f, 44.0f, active ? kColAccentSoft : kColBgElevated);
-        if (active) DrawRect(rail_x + 14.0f, by, 5.0f, 44.0f, kColAccent);
+        if (active) DrawRect(rail_x + 14.0f, by, 5.0f, 44.0f, ac);
         DrawText(rail_x + 26.0f, by + 14.0f,
-                 BitmapFont::Truncate(quick_slots_[static_cast<size_t>(t)].label, rail_w - 48.0f, 1.5f),
-                 1.5f, active ? kColTextPrimary : kColTextMuted);
+                 BitmapFont::Truncate(sl.label, rail_w - 48.0f, 1.48f),
+                 1.48f, active ? kColTextPrimary : kColTextMuted);
     }
 
     const float stage_x = 300.0f, stage_y = 110.0f, stage_w = 944.0f, stage_h = 548.0f;
     DrawRect(stage_x, stage_y, stage_w, stage_h, kColBgSecondary);
     DrawRectOutline(stage_x, stage_y, stage_w, stage_h, 2.0f, kColAccent);
-
-    if (filtered_indices_.empty()) {
-        DrawTextCentered(stage_x + stage_w * 0.5f, stage_y + 240.0f, "No titles in this blade.", 2.1f, kColTextMuted);
-        return;
-    }
 
     // Left half of blade: scrollable vertical list (10 visible titles)
     const int count = static_cast<int>(filtered_indices_.size());
@@ -3138,35 +3185,54 @@ void DashboardUI::RenderBlades(const LibraryDb& db) {
         float ry = stage_y + 18.0f + r * 50.0f;
         bool sel = (idx == selected_index_);
         DrawRect(stage_x + 18.0f, ry, 520.0f, 42.0f, sel ? kColAccentSoft : kColBgElevated);
-        if (sel) DrawRect(stage_x + 18.0f, ry, 5.0f, 42.0f, kColAccent);
-        DrawText(stage_x + 32.0f, ry + 13.0f, BitmapFont::Truncate(it.title, 390.0f, 1.55f),
-                 1.55f, sel ? kColTextPrimary : kColTextMuted);
-        DrawText(stage_x + 432.0f, ry + 14.0f, BitmapFont::Truncate(it.console_name, 98.0f, 1.2f),
-                 1.2f, ConsoleAccentColor(it));
+        if (sel) DrawRect(stage_x + 18.0f, ry, 5.0f, 42.0f, ConsoleAccentColor(it));
+        DrawText(stage_x + 32.0f, ry + 13.0f, BitmapFont::Truncate(it.title, 384.0f, 1.5f),
+                 1.5f, sel ? kColTextPrimary : kColTextMuted);
+        DrawText(stage_x + 428.0f, ry + 14.0f, BitmapFont::Truncate(it.console_name, 102.0f, 1.18f),
+                 1.18f, ConsoleAccentColor(it));
     }
 
-    // Right half of blade: focused boxart spotlight + quick specs
+    // Right half of blade: crisp console-branded cover box spotlight + metadata
     const LibraryItem* cur = FocusedItem(db);
     if (cur) {
         const float px = stage_x + 566.0f, py = stage_y + 24.0f;
+        const float box_x = px + 46.0f, box_w = 264.0f, box_h = 356.0f, top_h = 36.0f;
+        u32 b_banner = ConsoleBannerColor(*cur);
+        u32 b_accent = ConsoleAccentColor(*cur);
+
+        DrawRect(box_x, py, box_w, top_h, b_banner);
+        DrawRect(box_x, py + top_h - 3.0f, box_w, 3.0f, b_accent);
+        DrawTextCentered(box_x + box_w * 0.5f, py + 11.0f,
+                         BitmapFont::Truncate(ConsoleBannerLabel(*cur), box_w - 20.0f, 1.35f),
+                         1.35f, kColTextPrimary);
+
         TextureHandle cover = tex_cache_.GetOrLoadCover(*cur);
         if (cover) {
-            DrawTexturedQuad(px + 48.0f, py, 260.0f, 345.0f, cover, 0xFFFFFFFF);
+            float u0, v0, u1, v1;
+            ComputeCoverFitUV(tex_cache_.GetCoverAspect(cur->id), box_w / (box_h - top_h), u0, v0, u1, v1);
+            DrawSkewedQuadUV(box_x, py + top_h, box_x + box_w, py + top_h,
+                             box_x, py + box_h, box_x + box_w, py + box_h,
+                             u0, v0, u1, v1, cover, 0xFFFFFFFF);
         } else {
-            DrawRectGradientV(px + 48.0f, py, 260.0f, 345.0f, kColBgElevated, kColBgPrimary);
-            DrawRectOutline(px + 48.0f, py, 260.0f, 345.0f, 2.0f, kColAccent);
-            DrawTextCentered(px + 178.0f, py + 150.0f, cur->console_name, 1.7f, ConsoleAccentColor(*cur));
+            DrawRectGradientV(box_x, py + top_h, box_w, box_h - top_h, kColBgElevated, kColBgPrimary);
+            DrawTextCentered(box_x + box_w * 0.5f, py + 184.0f,
+                             BitmapFont::Truncate(cur->console_name, box_w - 24.0f, 1.55f),
+                             1.55f, b_accent);
         }
-        DrawTextCentered(px + 178.0f, py + 368.0f, BitmapFont::Truncate(cur->title, 340.0f, 1.9f), 1.9f, kColTextPrimary);
+        DrawRectOutline(box_x, py, box_w, box_h, 2.0f, b_accent);
+
+        DrawTextCentered(px + 178.0f, py + 378.0f, BitmapFont::Truncate(cur->title, 340.0f, 1.85f), 1.85f, kColTextPrimary);
         std::string info = cur->console_name + "  |  " + FormatSizeHuman(cur->size_bytes);
         if (cur->disc_count > 1) {
             char dbuf[32];
             C360_SNPRINTF(dbuf, sizeof(dbuf), "  |  %u Discs", static_cast<unsigned int>(cur->disc_count));
             info += dbuf;
         }
-        DrawTextCentered(px + 178.0f, py + 402.0f, info, 1.35f, kColTextMuted);
+        DrawTextCentered(px + 178.0f, py + 412.0f, BitmapFont::Truncate(info, 340.0f, 1.3f), 1.3f, kColTextMuted);
         if (!cur->custom_category.empty()) {
-            DrawPill(px + 112.0f, py + 432.0f, "Category: " + cur->custom_category, 1.3f, kColAccentSoft, kColAccent);
+            DrawPill(px + 106.0f, py + 444.0f,
+                     BitmapFont::Truncate("Cat: " + cur->custom_category, 160.0f, 1.25f),
+                     1.25f, kColAccentSoft, kColAccent);
         }
     }
 }
@@ -3517,8 +3583,14 @@ void DashboardUI::RenderSystemHardware() {
     rows[3] = buf;
     C360_SNPRINTF(buf, sizeof(buf), "Target eDRAM Temp      : %d C", fan_policy_.target_edram_c);
     rows[4] = buf;
-    C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : %s  (port %d, user %s)",
-                  ftp_running_ ? "RUNNING" : "STOPPED", ftp_port_, ftp_user_.c_str());
+    if (ftp_running_) {
+        C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : RUNNING  (ftp://%s:%d, user %s)",
+                      telemetry_.ip_address.c_str(), ftp_port_, ftp_user_.c_str());
+    } else if (!network_online_) {
+        C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : WAITING FOR ETHERNET / WI-FI (Auto-starts online)");
+    } else {
+        C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : STOPPED  (press A to start on port %d)", ftp_port_);
+    }
     rows[5] = buf;
 
     for (int i = 0; i < 6; ++i) {
@@ -3673,95 +3745,124 @@ void DashboardUI::RenderConsoleFilters(const LibraryDb& db) {
 }
 
 void DashboardUI::RenderWelcomeGuide(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives) {
-    (void)db;
-    DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, 0xCC06090Fu);
+    // Interactive 5-Step Guided Tour that spotlights live dashboard regions (just like desktop Quick Start!)
+    static const int kTotalSteps = 5;
+    int step = welcome_step_;
+    if (step < 0) step = 0;
+    if (step >= kTotalSteps) step = kTotalSteps - 1;
 
-    const float mx = 130.0f, my = 76.0f, mw = 1020.0f, mh = 564.0f;
-    DrawRect(mx, my, mw, mh, kColBgSecondary);
-    DrawRectOutline(mx, my, mw, mh, 2.0f, kColXboxGreen);
-    DrawRect(mx, my, mw, 6.0f, kColXboxGreen);
+    // Subtle dimming scrim leaving the spotlighted live area crystal clear
+    DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, 0x8806090Fu);
 
-    // Header
-    DrawRect(mx + 32.0f, my + 24.0f, 34.0f, 34.0f, kColXboxGreen);
-    DrawText(mx + 39.0f, my + 32.0f, "36", 2.0f, kColBgPrimary);
-    DrawText(mx + 80.0f, my + 24.0f, "Welcome to 360Central", 2.35f, kColTextPrimary);
-    DrawText(mx + 80.0f, my + 54.0f, "Quick-Start Controller Guide & Console Readiness", 1.38f, kColTextMuted);
-    DrawRect(mx + 28.0f, my + 82.0f, mw - 56.0f, 1.0f, kColBorder);
-
-    // 3 Spacious Control Cards
-    const float card_y = my + 102.0f;
-    const float card_h = 266.0f;
-    const float card_w = 304.0f;
-    const float card_gap = 22.0f;
-    const float start_x = mx + 32.0f;
-
-    // Card 1: Browse & Play
-    {
-        float x = start_x;
-        DrawRect(x, card_y, card_w, card_h, kColBgElevated);
-        DrawRect(x, card_y, card_w, 4.0f, kColXboxGreen);
-        DrawText(x + 18.0f, card_y + 18.0f, "1. Browse & Play", 1.65f, kColXboxGreen);
-        DrawText(x + 18.0f, card_y + 62.0f, "Left Stick / D-Pad", 1.4f, kColTextPrimary);
-        DrawText(x + 18.0f, card_y + 84.0f, "Spin the 3D game disc boxes", 1.25f, kColTextMuted);
-        DrawText(x + 18.0f, card_y + 124.0f, "[A]  Play Game", 1.4f, kColTextPrimary);
-        DrawText(x + 18.0f, card_y + 146.0f, "Boots Xbox 360, XBLA & Retro", 1.25f, kColTextMuted);
-        DrawText(x + 18.0f, card_y + 186.0f, "[X]  Game Details", 1.4f, kColTextPrimary);
-        DrawText(x + 18.0f, card_y + 208.0f, "Favorites, Updates, DLC & Cheats", 1.25f, kColTextMuted);
+    // Draw live region spotlight ring matching the current tour step!
+    if (step == 1) {
+        // Spotlight: Main game browsing stage (Blades / 3D Boxes / Grid)
+        DrawRectOutline(32.0f, 106.0f, 1216.0f, 556.0f, 4.0f, kColXboxGreen);
+    } else if (step == 2) {
+        // Spotlight: Top Per-Console Filter Bar & [Y] Filter Consoles button
+        DrawRectOutline(32.0f, 56.0f, 1216.0f, 46.0f, 4.0f, kColAccent);
+    } else if (step == 3) {
+        // Spotlight: Top-Right Status Bar (Live CPU Temp, Online Covers, FTP)
+        DrawRectOutline(750.0f, 4.0f, 500.0f, 52.0f, 4.0f, kColAccent);
+    } else if (step == 4) {
+        // Spotlight: Bottom action bar & System Menu entry
+        DrawRectOutline(32.0f, 670.0f, 1216.0f, 48.0f, 4.0f, 0xFFA371F7u);
     }
 
-    // Card 2: Filter Consoles
-    {
-        float x = start_x + (card_w + card_gap);
-        DrawRect(x, card_y, card_w, card_h, kColBgElevated);
-        DrawRect(x, card_y, card_w, 4.0f, kColAccent);
-        DrawText(x + 18.0f, card_y + 18.0f, "2. Filter Consoles", 1.65f, kColAccent);
-        DrawText(x + 18.0f, card_y + 62.0f, "[LB / RB]  Quick Console", 1.4f, kColTextPrimary);
-        DrawText(x + 18.0f, card_y + 84.0f, "Cycle Xbox 360, N64, SNES, PS1...", 1.25f, kColTextMuted);
-        DrawText(x + 18.0f, card_y + 124.0f, "[Y]  Console Checkboxes", 1.4f, kColTextPrimary);
-        DrawText(x + 18.0f, card_y + 146.0f, "Check any mix of consoles + Search", 1.25f, kColTextMuted);
-        DrawText(x + 18.0f, card_y + 186.0f, "[LT / RT]  Jump A - Z", 1.4f, kColTextPrimary);
-        DrawText(x + 18.0f, card_y + 208.0f, "Skip quickly through large libraries", 1.25f, kColTextMuted);
+    // Position the tour card cleanly so it never hides the spotlighted area
+    const float cw = 820.0f;
+    const float ch = 330.0f;
+    const float cx = (1280.0f - cw) * 0.5f;
+    const float cy = (step == 2 || step == 3) ? 180.0f : ((step == 4) ? 190.0f : 205.0f);
+
+    DrawRect(cx, cy, cw, ch, kColBgSecondary);
+    DrawRectOutline(cx, cy, cw, ch, 2.0f, kColXboxGreen);
+    DrawRect(cx, cy, cw, 5.0f, kColXboxGreen);
+
+    // Step indicator pill + progress dots
+    char step_badge[48];
+    C360_SNPRINTF(step_badge, sizeof(step_badge), "STEP %d OF %d", step + 1, kTotalSteps);
+    DrawPill(cx + 28.0f, cy + 20.0f, step_badge, 1.3f, kColAccentSoft, kColAccent);
+
+    for (int d = 0; d < kTotalSteps; ++d) {
+        float dx = cx + cw - 150.0f + d * 24.0f;
+        DrawRect(dx, cy + 26.0f, 16.0f, 8.0f, (d == step) ? kColXboxGreen : kColBgElevated);
     }
 
-    // Card 3: System & Online
-    {
-        float x = start_x + 2.0f * (card_w + card_gap);
-        DrawRect(x, card_y, card_w, card_h, kColBgElevated);
-        DrawRect(x, card_y, card_w, 4.0f, 0xFFA371F7u);
-        DrawText(x + 18.0f, card_y + 18.0f, "3. System & Online", 1.65f, 0xFFA371F7u);
-        DrawText(x + 18.0f, card_y + 62.0f, "[Start / Back]  Menu", 1.4f, kColTextPrimary);
-        DrawText(x + 18.0f, card_y + 84.0f, "Themes, Fan, FTP, File Manager", 1.25f, kColTextMuted);
-        DrawText(x + 18.0f, card_y + 124.0f, "Automatic Online Covers", 1.4f, kColTextPrimary);
-        DrawText(x + 18.0f, card_y + 146.0f, "Pulls boxart directly on console", 1.25f, kColTextMuted);
-        DrawText(x + 18.0f, card_y + 186.0f, "Hold [Start + Back]", 1.4f, kColTextPrimary);
-        DrawText(x + 18.0f, card_y + 208.0f, "Return to Xbox System Dashboard", 1.25f, kColTextMuted);
+    // Step content (every line strictly truncated to cw - 64 so ZERO text ever escapes!)
+    const float tx = cx + 32.0f;
+    const float max_w = cw - 64.0f;
+    std::string title;
+    std::string line1, line2, line3, highlight;
+
+    if (step == 0) {
+        int avail_drives = 0;
+        for (size_t i = 0; i < drives.size(); ++i) {
+            if (drives[i].available && ToLowerAscii(drives[i].mount_name) != "hddx:") ++avail_drives;
+        }
+        char st_line[160];
+        C360_SNPRINTF(st_line, sizeof(st_line),
+                      "Storage: %d drive(s)  |  Games: %u  |  Fans: Stock Auto  |  %s",
+                      avail_drives,
+                      static_cast<unsigned int>(db.Items().size()),
+                      network_online_ ? "Online" : "Offline");
+        title = "Welcome to 360Central for Xbox 360!";
+        line1 = "Your unified launcher for Xbox 360, XBLA, Original Xbox, and 40+ Retro systems.";
+        line2 = "Your console's quiet Stock Auto fan curve is active so it stays cool & quiet.";
+        line3 = "Let's take a quick 30-second tour of the dashboard right on screen.";
+        highlight = st_line;
+    } else if (step == 1) {
+        title = "Browse & Launch Your Games (Blades, 3D Boxes, or Grid)";
+        line1 = "Use D-Pad or Left Stick to pick a game, then press [A] to play immediately.";
+        line2 = "Press [X] on any game for Details: Favorites, Title Updates, DLC, and Cheats.";
+        line3 = "Switch anytime between Classic Blades, 3D Rotating Boxes, and Box Grid in [Start].";
+        highlight = "Tip: Retro ROMs launch straight into gameplay via Salvia 360 Direct-Boot!";
+    } else if (step == 2) {
+        title = "Filter by Specific Console & Instant Search";
+        line1 = "Look at the highlighted bar above: tap [LB] / [RB] to hop between consoles.";
+        line2 = "Press [Y] anytime to open Console Checkboxes and check any mix of systems.";
+        line3 = "Use [LT] / [RT] to jump alphabetically (A-Z) across large libraries.";
+        highlight = "No generic Retro bucket — Xbox 360, N64, SNES, PS1, GBA each have their own filter!";
+    } else if (step == 3) {
+        title = "Automatic Online Covers, Built-In FTP & PC Streaming";
+        line1 = "The moment Ethernet or Wi-Fi connects, 360Central downloads cover art over HTTPS.";
+        line2 = "Built-in FTP auto-starts when online so you can copy games from your PC/Mac.";
+        line3 = "Stream Xbox audio to PC Bluetooth headphones, view live video, or use a PC BT pad!";
+        highlight = network_online_
+            ? ("Online now! IP: " + telemetry_.ip_address + "  (Covers & FTP ready)")
+            : "Currently offline — plug in Ethernet or connect Wi-Fi anytime to auto-enable.";
+    } else {
+        title = "System Menu, LiNK Multiplayer & Ready to Play!";
+        line1 = "Press [Start] or [Back] anytime for Themes, Temps/Fan, File Manager & launch.ini.";
+        line2 = "Open LiNK / XLink Kai to play System Link multiplayer online without Xbox Live.";
+        line3 = "Hold [Start + Back] briefly to exit back to the stock Xbox System Dashboard.";
+        highlight = "You can replay this tour anytime from [Start] -> View & Filters -> Quick Start Guide.";
     }
 
-    // System Readiness Strip
-    int avail_drives = 0;
-    for (size_t i = 0; i < drives.size(); ++i) {
-        if (drives[i].available && ToLowerAscii(drives[i].mount_name) != "hddx:") ++avail_drives;
-    }
-    char ready_buf[220];
-    C360_SNPRINTF(
-        ready_buf, sizeof(ready_buf),
-        "Storage: %d drive(s)   |   Retro: %s   |   Fans: %s   |   Network: %s",
-        avail_drives,
-        salvia_backend_.status_label.c_str(),
-        fan_policy_.manual_override ? "Manual" : "Stock Auto (Quiet)",
-        network_online_ ? "Online (Auto Covers)" : "Offline"
-    );
-    DrawRect(mx + 32.0f, my + 392.0f, mw - 64.0f, 44.0f, kColBgPrimary);
-    DrawTextCentered(640.0f, my + 406.0f, BitmapFont::Truncate(ready_buf, mw - 96.0f, 1.38f),
-                     1.38f, kColXboxGreen);
+    DrawText(tx, cy + 64.0f, BitmapFont::Truncate(title, max_w, 1.85f), 1.85f, kColTextPrimary);
+    DrawText(tx, cy + 108.0f, BitmapFont::Truncate(line1, max_w, 1.32f), 1.32f, 0xFFC9D1D9);
+    DrawText(tx, cy + 138.0f, BitmapFont::Truncate(line2, max_w, 1.32f), 1.32f, 0xFFC9D1D9);
+    DrawText(tx, cy + 168.0f, BitmapFont::Truncate(line3, max_w, 1.32f), 1.32f, 0xFFC9D1D9);
 
-    // Big Get Started button
-    const float btn_w = 290.0f, btn_h = 48.0f;
-    DrawRect(640.0f - btn_w * 0.5f, my + 462.0f, btn_w, btn_h, kColXboxGreen);
-    DrawTextCentered(640.0f, my + 478.0f, "[A]  Get Started", 1.75f, kColBgPrimary);
-    DrawTextCentered(640.0f, my + 526.0f,
-                     "You can reopen this guide anytime from [Start] -> View & Filters -> Controls & Quick Start Guide.",
-                     1.22f, kColTextMuted);
+    // Highlight callout box
+    DrawRect(tx, cy + 206.0f, max_w, 40.0f, kColBgPrimary);
+    DrawRect(tx, cy + 206.0f, 4.0f, 40.0f, kColXboxGreen);
+    DrawText(tx + 14.0f, cy + 219.0f, BitmapFont::Truncate(highlight, max_w - 28.0f, 1.28f), 1.28f, kColXboxGreen);
+
+    // Navigation buttons at bottom of tour card
+    const float by = cy + ch - 56.0f;
+    if (step > 0) {
+        DrawRect(tx, by, 140.0f, 38.0f, kColBgElevated);
+        DrawTextCentered(tx + 70.0f, by + 12.0f, "[LB] Back", 1.35f, kColTextPrimary);
+    }
+    DrawRect(tx + 156.0f, by, 150.0f, 38.0f, kColBgElevated);
+    DrawTextCentered(tx + 231.0f, by + 12.0f, "[B] Skip Tour", 1.35f, kColTextMuted);
+
+    const float next_w = 220.0f;
+    DrawRect(cx + cw - 32.0f - next_w, by, next_w, 38.0f, kColXboxGreen);
+    DrawTextCentered(cx + cw - 32.0f - next_w * 0.5f, by + 12.0f,
+                     (step + 1 < kTotalSteps) ? "[A] Next Step" : "[A] Start Playing!",
+                     1.42f, kColBgPrimary);
 }
 
 void DashboardUI::RenderThemePicker() {
@@ -4255,39 +4356,54 @@ void DashboardUI::RenderTrainersCheatsOverlay() {
 
 void DashboardUI::RenderSystemLinkOverlay() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 120.0f, my = 62.0f, mw = 1040.0f, mh = 582.0f;
+    const float mx = 100.0f, my = 56.0f, mw = 1080.0f, mh = 594.0f;
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
     std::string hdr = "LiNK & XLink Kai System Link";
     if (!sl_title_name_.empty()) hdr += " - " + sl_title_name_;
-    DrawText(mx + 26.0f, my + 18.0f, BitmapFont::Truncate(hdr, mw - 280.0f, 1.9f), 1.9f, kColTextPrimary);
-    DrawPill(mx + mw - 235.0f, my + 18.0f,
+    DrawText(mx + 26.0f, my + 18.0f, BitmapFont::Truncate(hdr, mw - 270.0f, 1.8f), 1.8f, kColTextPrimary);
+    DrawPill(mx + mw - 216.0f, my + 16.0f,
              sl_readiness_.ping_patch_enabled ? "pingpatch: ON" : "pingpatch: OFF",
-             1.35f,
+             1.28f,
              sl_readiness_.ping_patch_enabled ? 0xFF193524 : 0xFF3A2D12,
              sl_readiness_.ping_patch_enabled ? kColXboxGreen : kColWarning);
 
+    // Plain-English explainer for new users (what LiNK & XLink Kai actually do!)
+    DrawRect(mx + 24.0f, my + 56.0f, mw - 48.0f, 56.0f, kColBgElevated);
+    DrawRect(mx + 24.0f, my + 56.0f, 4.0f, 56.0f, kColAccent);
+    DrawText(mx + 38.0f, my + 65.0f,
+             BitmapFont::Truncate("What is this? Play System Link games (Halo, CoD, Gears...) online for FREE — no Xbox Live needed.", mw - 80.0f, 1.25f),
+             1.25f, kColTextPrimary);
+    DrawText(mx + 38.0f, my + 89.0f,
+             BitmapFont::Truncate("LiNK joins XboxUnity rooms directly on Xbox 360; XLink Kai connects through the XLink Kai app on PC/Mac.", mw - 80.0f, 1.2f),
+             1.2f, kColTextMuted);
+
     // Readiness & XLink Kai LAN Relay bar
-    DrawRect(mx + 24.0f, my + 60.0f, mw - 48.0f, 74.0f, kColBgPrimary);
-    DrawText(mx + 38.0f, my + 72.0f, BitmapFont::Truncate(sl_readiness_.summary, mw - 80.0f, 1.42f),
-             1.42f, sl_readiness_.ping_patch_enabled ? kColXboxGreen : kColWarning);
+    DrawRect(mx + 24.0f, my + 122.0f, mw - 48.0f, 66.0f, kColBgPrimary);
+    DrawText(mx + 38.0f, my + 132.0f, BitmapFont::Truncate(sl_readiness_.summary, mw - 80.0f, 1.32f),
+             1.32f, sl_readiness_.ping_patch_enabled ? kColXboxGreen : kColWarning);
     std::string kai_line = sl_readiness_.xlink_engine_found
         ? ("XLink Kai Relay: " + sl_readiness_.xlink_engine_name + " (" + sl_readiness_.xlink_host_ip + ")")
-        : "XLink Kai Relay: Not detected on LAN yet (press [LB] to scan UDP 34522)";
-    if (!sl_joined_room_.empty()) kai_line += "   |   Joined Room: " + sl_joined_room_;
-    DrawText(mx + 38.0f, my + 102.0f, BitmapFont::Truncate(kai_line, mw - 80.0f, 1.35f),
-             1.35f, sl_readiness_.xlink_engine_found ? kColAccent : kColTextMuted);
+        : (network_online_
+            ? "XLink Kai Relay: Not detected on LAN yet (press [LB] to scan UDP 34522)"
+            : "Console is offline — connect Ethernet or Wi-Fi to browse online System Link rooms.");
+    if (!sl_joined_room_.empty()) kai_line += "  |  Room: " + sl_joined_room_;
+    DrawText(mx + 38.0f, my + 160.0f, BitmapFont::Truncate(kai_line, mw - 80.0f, 1.25f),
+             1.25f, sl_readiness_.xlink_engine_found ? kColAccent : kColTextMuted);
 
-    // Active LiNK Rooms list
-    const float list_y = my + 150.0f;
+    // Active LiNK Rooms list (clean non-overlapping 3-column layout)
+    const float list_y = my + 200.0f;
     if (sl_rooms_.empty()) {
-        DrawRect(mx + 24.0f, list_y, mw - 48.0f, 330.0f, kColBgPrimary);
-        DrawTextCentered(mx + mw * 0.5f, list_y + 135.0f,
-                         "No LiNK rooms loaded yet. Press [Y] to query XboxUnity LiNK directory or [LB] for XLink Kai.",
-                         1.45f, kColTextMuted);
+        DrawRect(mx + 24.0f, list_y, mw - 48.0f, 290.0f, kColBgPrimary);
+        DrawTextCentered(mx + mw * 0.5f, list_y + 112.0f,
+                         BitmapFont::Truncate("No rooms loaded yet.", mw - 96.0f, 1.65f),
+                         1.65f, kColTextPrimary);
+        DrawTextCentered(mx + mw * 0.5f, list_y + 150.0f,
+                         BitmapFont::Truncate("Press [Y] to load XboxUnity LiNK rooms or [LB] to scan for XLink Kai on LAN.", mw - 96.0f, 1.3f),
+                         1.3f, kColTextMuted);
     } else {
-        const int visible = 7;
+        const int visible = 6;
         int start = (sl_room_index_ >= visible) ? (sl_room_index_ - visible + 1) : 0;
         for (int r = 0; r < visible && (start + r) < static_cast<int>(sl_rooms_.size()); ++r) {
             int idx = start + r;
@@ -4295,51 +4411,57 @@ void DashboardUI::RenderSystemLinkOverlay() {
             float ry = list_y + static_cast<float>(r) * 46.0f;
             bool sel = (idx == sl_room_index_);
             DrawRect(mx + 24.0f, ry, mw - 48.0f, 40.0f, sel ? kColAccentSoft : kColBgElevated);
-            DrawPill(mx + 34.0f, ry + 8.0f, rm.backend, 1.2f, kColBgPrimary, kColAccent);
-            DrawText(mx + 140.0f, ry + 12.0f, BitmapFont::Truncate(rm.name, 450.0f, 1.45f),
-                     1.45f, sel ? kColTextPrimary : kColTextMuted);
+            DrawPill(mx + 34.0f, ry + 8.0f, BitmapFont::Truncate(rm.backend, 86.0f, 1.15f), 1.15f, kColBgPrimary, kColAccent);
+            DrawText(mx + 148.0f, ry + 13.0f, BitmapFont::Truncate(rm.name, 440.0f, 1.38f),
+                     1.38f, sel ? kColTextPrimary : kColTextMuted);
             char meta[128];
-            C360_SNPRINTF(meta, sizeof(meta), "Host: %s   %d/%d players   %dms",
+            C360_SNPRINTF(meta, sizeof(meta), "%s  |  %d/%d  |  %dms",
                           rm.host_gamertag.c_str(), rm.players_current, rm.players_max, rm.ping_ms);
-            DrawText(mx + mw - 410.0f, ry + 12.0f, BitmapFont::Truncate(meta, 375.0f, 1.32f),
-                     1.32f, kColXboxGreen);
+            DrawText(mx + 608.0f, ry + 13.0f, BitmapFont::Truncate(meta, 430.0f, 1.28f),
+                     1.28f, kColXboxGreen);
         }
     }
 
     if (!sl_note_.empty()) {
-        DrawText(mx + 26.0f, my + mh - 68.0f, BitmapFont::Truncate(sl_note_, mw - 52.0f, 1.35f), 1.35f, kColAccent);
+        DrawText(mx + 26.0f, my + mh - 66.0f, BitmapFont::Truncate(sl_note_, mw - 52.0f, 1.28f), 1.28f, kColAccent);
     }
     DrawText(mx + 26.0f, my + mh - 36.0f,
-             sl_readiness_.ping_patch_enabled
-                 ? "[Y] Query LiNK Rooms   [LB] Scan XLink Kai LAN   [A] Join Room   [B] Close"
-                 : "[X] Enable DashLaunch pingpatch   [Y] Query LiNK Rooms   [LB] Scan XLink Kai   [B] Close",
-             1.32f, kColTextMuted);
+             BitmapFont::Truncate(
+                 sl_readiness_.ping_patch_enabled
+                     ? "[Y] Query LiNK Rooms   [LB] Scan XLink Kai LAN   [A] Join Room   [B] Close"
+                     : "[X] Enable pingpatch   [Y] Query LiNK Rooms   [LB] Scan XLink Kai   [B] Close",
+                 mw - 52.0f, 1.28f),
+             1.28f, kColTextMuted);
 }
 
 void DashboardUI::RenderStreamingOverlay() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 140.0f, my = 62.0f, mw = 1000.0f, mh = 582.0f;
+    const float mx = 120.0f, my = 56.0f, mw = 1040.0f, mh = 594.0f;
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
-    DrawText(mx + 26.0f, my + 18.0f, "Network Audio (PC Bluetooth Bridge), Video Stream & Guide Home", 1.85f, kColTextPrimary);
-    DrawPill(mx + mw - 180.0f, my + 18.0f,
+    DrawText(mx + 26.0f, my + 18.0f,
+             BitmapFont::Truncate("PC Audio, Video Stream, Bluetooth Pad & Guide Home", mw - 240.0f, 1.72f),
+             1.72f, kColTextPrimary);
+    DrawPill(mx + mw - 184.0f, my + 16.0f,
              (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) ? "STREAMING ON" : "STREAM OFF",
-             1.35f,
+             1.3f,
              (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) ? 0xFF193524 : kColBgElevated,
              (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) ? kColXboxGreen : kColTextMuted);
 
-    DrawRect(mx + 24.0f, my + 58.0f, mw - 48.0f, 52.0f, kColBgPrimary);
-    char sinfo[220];
+    DrawRect(mx + 24.0f, my + 56.0f, mw - 48.0f, 54.0f, kColBgPrimary);
+    char sinfo[240];
     C360_SNPRINTF(
         sinfo, sizeof(sinfo),
-        "Target PC/Mac: %s   |   Audio UDP: %d (48kHz Stereo)   |   Video TCP: %d   |   Plugin: %s",
-        stream_cfg_.target_ip.empty() ? "(not set — pair PC or enter IP)" : stream_cfg_.target_ip.c_str(),
+        "PC/Mac IP: %s  |  Audio: %d  |  Video: %d  |  BT Pad (UDP %d): %s",
+        stream_cfg_.target_ip.empty() ? "(not set — pre-config in Drive Builder or enter IP)" : stream_cfg_.target_ip.c_str(),
         stream_cfg_.audio_port,
         stream_cfg_.video_port,
-        stream_plugin_present_ ? (stream_plugin2_registered_ ? "Active (plugin2)" : "Present (not registered)") : "Not installed yet"
+        kStreamDefaultPadUdpPort,
+        remote_pad_active_ ? "CONNECTED" : (network_online_ ? "Listening" : "Offline")
     );
-    DrawText(mx + 36.0f, my + 76.0f, BitmapFont::Truncate(sinfo, mw - 72.0f, 1.35f), 1.35f, kColAccent);
+    DrawText(mx + 36.0f, my + 75.0f, BitmapFont::Truncate(sinfo, mw - 72.0f, 1.28f), 1.28f,
+             remote_pad_active_ ? kColXboxGreen : kColAccent);
 
     char qbuf[64];
     C360_SNPRINTF(qbuf, sizeof(qbuf), "%dx%d @ %dfps (RGB565)", stream_cfg_.video_width, stream_cfg_.video_height, stream_cfg_.video_fps);
@@ -4418,16 +4540,17 @@ void DashboardUI::Render(
     Begin2D();
 #endif
 
-    RenderHeader(db, drives, scan_progress);
-    RenderFilterBar();
-
+    // Draw library stage FIRST, then paint Header & Filter Bar on top so games can NEVER bleed/overlap over tabs!
     if (layout_ == LAYOUT_COVERFLOW) {
         RenderCoverflow(db, drives, scan_progress);
     } else if (layout_ == LAYOUT_BLADES) {
-        RenderBlades(db);
+        RenderBlades(db, drives, scan_progress);
     } else {
         RenderGrid(db, drives, scan_progress);
     }
+
+    RenderHeader(db, drives, scan_progress);
+    RenderFilterBar();
 
     if (overlay_ == OVERLAY_WELCOME_GUIDE) {
         RenderWelcomeGuide(db, drives);

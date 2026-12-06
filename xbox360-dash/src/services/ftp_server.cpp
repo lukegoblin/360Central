@@ -282,9 +282,22 @@ bool FtpServer::Start(const FtpServerConfig& cfg) {
         return false;
     }
 
+#ifdef __XSDK__
+    {
+        uint32_t link = 0;
+        struct in_addr ip_check;
+        std::memset(&ip_check, 0, sizeof(ip_check));
+        if (xsdk_net_link(&link) != 0 || (link & XSDK_NET_LINK_ACTIVE) == 0 ||
+            xsdk_net_address(&ip_check) != 0 || ip_check.s_addr == 0) {
+            last_error_ = "No Ethernet/Wi-Fi connection — FTP will auto-start when connected";
+            return false;
+        }
+    }
+#endif
+
     FtpSocket sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == kInvalidSock) {
-        last_error_ = "socket() failed";
+        last_error_ = "Network offline (connect Ethernet or Wi-Fi to start FTP)";
         return false;
     }
 

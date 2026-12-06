@@ -531,6 +531,7 @@
                         <label class="check-label"><input type="checkbox" id="drvIncSalvia" checked><span>Salvia 360 Retro Emulators (<code>Apps/Salvia/roms</code>)</span></label>
                         <label class="check-label"><input type="checkbox" id="drvIncludeBios" checked><span>Salvia 360 BIOS Updater (auto-downloads missing BIOS files)</span></label>
                         <label class="check-label"><input type="checkbox" id="drvIncXexMenu" checked><span>XeXMenu 1.2</span></label>
+                        <label class="check-label"><input type="checkbox" id="drvPreconfigPc" checked><span>Pre-configure PC/Mac connection (auto-sets IP for streaming &amp; companion)</span></label>
                         <label class="check-label"><input type="checkbox" id="drvAutoMap" checked><span>Auto-map all 360Central paths</span></label>
                     </div>
 
@@ -571,6 +572,7 @@
                             </div>
                             <div class="checks-grid" style="grid-column: 1 / -1;">
                                 <label class="check-label"><input type="checkbox" id="drvIncNandFlasher"><span>Simple 360 NAND Flasher (Read-Only v1.5b)</span></label>
+                                <label class="check-label"><input type="checkbox" id="drvSyncCovers"><span>Copy PC covers physically onto drive (for fully offline Xbox 360s)</span></label>
                             </div>
                             <div class="form-group">
                                 <label for="ovExploit">Exploit .zip</label>
@@ -831,6 +833,21 @@
                     <img id="streamVideoImg" alt="Xbox 360 Live Video Stream" style="max-width:100%; max-height:380px; border-radius:8px; background:#000;">
                 </div>
                 <div id="streamRxOutput" class="result-output"></div>
+
+                <!-- PC/Mac Bluetooth Controller -> Xbox 360 LAN Bridge -->
+                <div class="sub-card" style="margin-top: 14px;">
+                    <div class="panel-header-row" style="margin-bottom: 8px;">
+                        <div>
+                            <h3 style="margin: 0; font-size: 1rem;">PC/Mac Bluetooth Controller Bridge (UDP <code>36012</code>)</h3>
+                            <p class="subtitle" style="margin-top: 3px;">Pair any Bluetooth controller (Xbox Wireless, PS4/PS5 DualSense, Switch Pro, 8BitDo) to this PC/Mac and control the 360Central Xbox 360 dashboard directly over Wi-Fi/Ethernet.</p>
+                        </div>
+                        <button type="button" class="btn btn-sm btn-primary" id="btPadToggleBtn">Start BT Controller</button>
+                    </div>
+                    <div class="inline-field" style="gap: 8px; align-items: center;">
+                        <input type="text" id="btPadXboxIp" placeholder="Xbox 360 LAN IP (auto-filled when paired, e.g. 192.168.1.42)" style="flex:1;">
+                        <span id="btPadStatusText" class="subtitle" style="margin: 0; white-space: nowrap;">Idle &mdash; press a button on your Bluetooth controller</span>
+                    </div>
+                </div>
             </div>
             </div>
         </section>

@@ -22,11 +22,14 @@ typedef SOCKET c360_st_sock_t;
 #define C360_ST_CLOSE(s) closesocket(static_cast<SOCKET>(s))
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 #ifdef __XSDK__
+#include "xsdk/kernel.h"
+#include "xsdk/net.h"
 #include "xsdk/thread.h"
 #endif
 #define C360_ST_INVALID (-1)
@@ -198,6 +201,145 @@ int PatchUtf16GuideHomeBuffer(u8* buffer, size_t byte_len, bool big_endian_utf16
         }
     }
     return total;
+}
+
+int ApplyGuideHomeHudPatch() {
+#ifdef __XSDK__
+    int total = 0;
+    static const char* kHudMods[2] = { "hud.xex", "huduiskin.xex" };
+    for (int m = 0; m < 2; ++m) {
+        HANDLE h_mod = 0;
+        if (XexGetModuleHandle(kHudMods[m], &h_mod) != 0 || h_mod == 0) continue;
+
+        // First try scanning the module's embedded XUI resource section(s)
+        static const char* kSections[3] = { "hud.xex", "shrdres", ".rdata" };
+        for (int s = 0; s < 3; ++s) {
+            const void* sec_data = NULL;
+            uint32_t sec_size = 0;
+            if (NT_SUCCESS(XexGetModuleSection(h_mod, kSections[s], &sec_data, &sec_size)) &&
+                sec_data != NULL && sec_size >= 32u && sec_size <= 8u * 1024u * 1024u) {
+                u8* writable = const_cast<u8*>(reinterpret_cast<const u8*>(sec_data));
+                total += PatchUtf16GuideHomeBuffer(writable, static_cast<size_t>(sec_size), true);
+                total += PatchUtf16GuideHomeBuffer(writable, static_cast<size_t>(sec_size), false);
+            }
+        }
+
+        // Also scan the loaded module image range from LDR_DATA_TABLE_ENTRY
+        LDR_DATA_TABLE_ENTRY* ldr = reinterpret_cast<LDR_DATA_TABLE_ENTRY*>(static_cast<uintptr_t>(h_mod));
+        if (ldr && ldr->image_base >= 0x80000000u &&
+            ldr->image_size >= 4096u && ldr->image_size <= 16u * 1024u * 1024u) {
+            u8* base = reinterpret_cast<u8*>(static_cast<uintptr_t>(ldr->image_base));
+            size_t len = static_cast<size_t>(ldr->image_size);
+            total += PatchUtf16GuideHomeBuffer(base, len, true);
+            total += PatchUtf16GuideHomeBuffer(base, len, false);
+        }
+    }
+    return total;
+#else
+    return 0;
+#endif
+}
+
+// ============ RemotePadReceiver (PC/Mac Bluetooth Controller UDP Bridge) ============
+
+RemotePadReceiver::RemotePadReceiver()
+    : sock_(C360_ST_INVALID),
+      port_(kStreamDefaultPadUdpPort),
+      packets_rx_(0),
+      idle_frames_(999) {}
+
+RemotePadReceiver::~RemotePadReceiver() {
+    Stop();
+}
+
+bool RemotePadReceiver::Start(int udp_port) {
+    Stop();
+    port_ = udp_port > 0 ? udp_port : kStreamDefaultPadUdpPort;
+
+#ifdef __XSDK__
+    uint32_t link = 0;
+    struct in_addr ip_check;
+    std::memset(&ip_check, 0, sizeof(ip_check));
+    if (xsdk_net_link(&link) != 0 || (link & XSDK_NET_LINK_ACTIVE) == 0 ||
+        xsdk_net_address(&ip_check) != 0 || ip_check.s_addr == 0) {
+        return false;
+    }
+#endif
+
+    int s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    if (s == C360_ST_INVALID) return false;
+
+    int reuse = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+    struct sockaddr_in bind_addr;
+    std::memset(&bind_addr, 0, sizeof(bind_addr));
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_port = htons(static_cast<unsigned short>(port_));
+    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(s, reinterpret_cast<struct sockaddr*>(&bind_addr), sizeof(bind_addr)) != 0) {
+        C360_ST_CLOSE(s);
+        return false;
+    }
+
+#if defined(_XBOX) || defined(_WIN32)
+    u_long nb = 1;
+    ioctlsocket(static_cast<SOCKET>(s), FIONBIO, &nb);
+#else
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+#endif
+
+    sock_ = s;
+    idle_frames_ = 999;
+    state_ = RemotePadState();
+    return true;
+}
+
+void RemotePadReceiver::Stop() {
+    if (sock_ != C360_ST_INVALID) {
+        C360_ST_CLOSE(sock_);
+        sock_ = C360_ST_INVALID;
+    }
+    state_ = RemotePadState();
+    idle_frames_ = 999;
+}
+
+RemotePadState RemotePadReceiver::Poll() {
+    if (sock_ == C360_ST_INVALID) {
+        state_.active = false;
+        return state_;
+    }
+
+    bool got_any = false;
+    u8 buf[64];
+    for (int iter = 0; iter < 16; ++iter) {
+        int n = static_cast<int>(recvfrom(sock_, reinterpret_cast<char*>(buf), sizeof(buf), 0, NULL, NULL));
+        if (n < 20) break;
+        if (std::memcmp(buf, "C360P1", 6) != 0) continue;
+
+        u16 flags = ReadLE16(&buf[6]);
+        state_.buttons = ReadLE32(&buf[8]);
+        state_.lt = buf[12];
+        state_.rt = buf[13];
+        u16 ulx = ReadLE16(&buf[14]);
+        u16 uly = ReadLE16(&buf[16]);
+        state_.lx = static_cast<int>(static_cast<short>(ulx));
+        state_.ly = static_cast<int>(static_cast<short>(uly));
+        state_.active = ((flags & 0x0001u) != 0);
+        ++packets_rx_;
+        got_any = true;
+    }
+
+    if (got_any) {
+        idle_frames_ = 0;
+    } else {
+        ++idle_frames_;
+        if (idle_frames_ > 90) {
+            state_ = RemotePadState();
+        }
+    }
+    return state_;
 }
 
 StreamBridgeClient::StreamBridgeClient()

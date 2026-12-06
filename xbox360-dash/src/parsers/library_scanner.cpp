@@ -478,6 +478,61 @@ static void ScanHomebrewFolder(
     }
 }
 
+static bool IsBiosOrSystemRomFile(const std::string& filename) {
+    if (filename.empty()) return true;
+    // Skip Salvia / BIOS Updater marker files such as "@bios-only" or "@bios-only.txt"
+    if (filename[0] == '@') return true;
+
+    std::string lo_full = ToLowerAscii(filename);
+    std::string lo_stem = ToLowerAscii(StripExtension(filename));
+    if (lo_stem.empty()) return true;
+
+    // Explicit BIOS-only marker / token checks
+    if (lo_full.find("@bios") != std::string::npos ||
+        lo_full.find("bios-only") != std::string::npos ||
+        lo_full.find("bios_only") != std::string::npos ||
+        lo_full.find("[bios]") != std::string::npos ||
+        lo_full.find("(bios)") != std::string::npos ||
+        lo_stem == "bios" ||
+        lo_stem.compare(0, 5, "bios_") == 0 ||
+        lo_stem.compare(0, 5, "bios-") == 0 ||
+        lo_stem.compare(0, 4, "scph") == 0 ||
+        lo_stem.compare(0, 7, "syscard") == 0 ||
+        lo_stem.compare(0, 6, "panafz") == 0 ||
+        lo_stem.compare(0, 8, "uni-bios") == 0) {
+        return true;
+    }
+    if (lo_stem.size() >= 5 &&
+        (lo_stem.compare(lo_stem.size() - 5, 5, "_bios") == 0 ||
+         lo_stem.compare(lo_stem.size() - 5, 5, "-bios") == 0 ||
+         lo_stem.compare(lo_stem.size() - 4, 4, "bios") == 0)) {
+        // Common arcade BIOS archives end with "bios" (stvbios, awbios, galgbios, macsbios, etc.)
+        if (lo_stem == "stvbios" || lo_stem == "awbios" || lo_stem == "galgbios" ||
+            lo_stem == "macsbios" || lo_stem == "gba_bios" || lo_stem == "gb_bios" ||
+            lo_stem == "gbc_bios" || lo_stem == "sgb_bios" || lo_stem == "cd_bios" ||
+            lo_stem.compare(lo_stem.size() - 5, 5, "_bios") == 0 ||
+            lo_stem.compare(lo_stem.size() - 5, 5, "-bios") == 0) {
+            return true;
+        }
+    }
+
+    // Standard FBNeo / MAME / Neo Geo / console BIOS archive stems installed by Salvia BIOS Updater
+    static const char* kBiosStems[] = {
+        "neogeo", "neocdz", "neocd", "neogeocd",
+        "pgm", "skns", "qsound", "qsound_hle",
+        "decocass", "isgsm", "midssio", "namcoc69", "namcoc70", "namcoc75",
+        "ym2608", "cchip", "bubsys", "acpsx", "cpzn1", "cpzn2",
+        "taitofx1", "tps", "konamigv", "konamigx", "sys573",
+        "hng64", "naomi", "chihiro", "megaplay", "megatech",
+        "nss", "playch10", "disksys", "sp-s2", "sfix", "000-lo"
+    };
+    const size_t n = sizeof(kBiosStems) / sizeof(kBiosStems[0]);
+    for (size_t i = 0; i < n; ++i) {
+        if (lo_stem == kBiosStems[i]) return true;
+    }
+    return false;
+}
+
 static void ScanSalviaConsoleDir(
     const std::string& drive_root,
     const std::string& dir_path,
@@ -507,11 +562,14 @@ static void ScanSalviaConsoleDir(
         if (IsIgnorableDotfile(entries[i].name)) continue;
 
         if (entries[i].is_dir) {
+            if (entries[i].name[0] == '@') continue;
             if (depth_left > 0) {
                 ScanSalviaConsoleDir(drive_root, entries[i].full_path, con, assets_dir, global_assets_dir, salvia_box2d_dir, depth_left - 1, out_items);
             }
             continue;
         }
+
+        if (IsBiosOrSystemRomFile(entries[i].name)) continue;
 
         std::string ext = GetExtensionLower(entries[i].name);
         if (has_cue_or_m3u && (ext == ".bin" || ext == ".img" || ext == ".wav")) {
