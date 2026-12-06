@@ -234,7 +234,7 @@ jobs:
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file release_notes.md
+            gh release edit "$RELEASE_TAG" --title "$RELEASE_TITLE" --notes-file release_notes.md --draft=false $PRERELEASE_FLAG
           else
             gh release create "$RELEASE_TAG" \
               "${ASSETS[@]}" \
