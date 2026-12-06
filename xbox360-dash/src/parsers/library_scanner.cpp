@@ -596,47 +596,47 @@ struct AsyncLibraryScanner::Impl {
         pthread_mutex_destroy(&lock);
 #endif
     }
-};
 
 #if defined(_XBOX) || defined(_WIN32)
-static DWORD WINAPI ScannerThreadProc(LPVOID param) {
-    AsyncLibraryScanner::Impl* impl = reinterpret_cast<AsyncLibraryScanner::Impl*>(param);
-    std::vector<LibraryItem> found;
-    ScanProgress local_prog;
-    ScanAllMountedDrives(
-        impl->drives, impl->txbm, impl->consoles, found, &local_prog,
-        impl->custom_scan_paths.empty() ? NULL : &impl->custom_scan_paths
-    );
+    static DWORD WINAPI ThreadProc(LPVOID param) {
+        Impl* impl = reinterpret_cast<Impl*>(param);
+        std::vector<LibraryItem> found;
+        ScanProgress local_prog;
+        ScanAllMountedDrives(
+            impl->drives, impl->txbm, impl->consoles, found, &local_prog,
+            impl->custom_scan_paths.empty() ? NULL : &impl->custom_scan_paths
+        );
 
-    EnterCriticalSection(&impl->lock);
-    impl->results.swap(found);
-    impl->progress = local_prog;
-    impl->progress.running = false;
-    impl->progress.completed = true;
-    impl->has_results = true;
-    LeaveCriticalSection(&impl->lock);
-    return 0;
-}
+        EnterCriticalSection(&impl->lock);
+        impl->results.swap(found);
+        impl->progress = local_prog;
+        impl->progress.running = false;
+        impl->progress.completed = true;
+        impl->has_results = true;
+        LeaveCriticalSection(&impl->lock);
+        return 0;
+    }
 #elif defined(__XSDK__)
-static void* ScannerThreadProc(void* param) {
-    AsyncLibraryScanner::Impl* impl = reinterpret_cast<AsyncLibraryScanner::Impl*>(param);
-    std::vector<LibraryItem> found;
-    ScanProgress local_prog;
-    ScanAllMountedDrives(
-        impl->drives, impl->txbm, impl->consoles, found, &local_prog,
-        impl->custom_scan_paths.empty() ? NULL : &impl->custom_scan_paths
-    );
+    static void* ThreadProc(void* param) {
+        Impl* impl = reinterpret_cast<Impl*>(param);
+        std::vector<LibraryItem> found;
+        ScanProgress local_prog;
+        ScanAllMountedDrives(
+            impl->drives, impl->txbm, impl->consoles, found, &local_prog,
+            impl->custom_scan_paths.empty() ? NULL : &impl->custom_scan_paths
+        );
 
-    pthread_mutex_lock(&impl->lock);
-    impl->results.swap(found);
-    impl->progress = local_prog;
-    impl->progress.running = false;
-    impl->progress.completed = true;
-    impl->has_results = true;
-    pthread_mutex_unlock(&impl->lock);
-    return NULL;
-}
+        pthread_mutex_lock(&impl->lock);
+        impl->results.swap(found);
+        impl->progress = local_prog;
+        impl->progress.running = false;
+        impl->progress.completed = true;
+        impl->has_results = true;
+        pthread_mutex_unlock(&impl->lock);
+        return NULL;
+    }
 #endif
+};
 
 AsyncLibraryScanner::AsyncLibraryScanner() : impl_(new Impl()) {}
 
@@ -673,7 +673,7 @@ void AsyncLibraryScanner::Start(
     LeaveCriticalSection(&impl_->lock);
 
     DWORD thread_id = 0;
-    impl_->thread_handle = CreateThread(NULL, 128 * 1024, ScannerThreadProc, impl_, 0, &thread_id);
+    impl_->thread_handle = CreateThread(NULL, 128 * 1024, Impl::ThreadProc, impl_, 0, &thread_id);
 #ifdef _XBOX
     if (impl_->thread_handle) {
         // Pin scanner to CPU hardware thread 4 so main UI thread (thread 0) stays locked at 60fps
@@ -700,7 +700,7 @@ void AsyncLibraryScanner::Start(
     impl_->progress.current_stage = "Starting library scan...";
     pthread_mutex_unlock(&impl_->lock);
 
-    if (pthread_create(&impl_->thread_handle, NULL, ScannerThreadProc, impl_) == 0) {
+    if (pthread_create(&impl_->thread_handle, NULL, Impl::ThreadProc, impl_) == 0) {
         impl_->has_thread = true;
         // Pin scanner to CPU hardware thread 4 so main UI thread (thread 0) stays locked at 60fps
         HANDLE th = xsdk_pthread_handle(impl_->thread_handle);
