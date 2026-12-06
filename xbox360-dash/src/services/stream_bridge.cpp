@@ -262,7 +262,7 @@ bool RemotePadReceiver::Start(int udp_port) {
     int s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, 0));
 #ifdef __XSDK__
     if (s == C360_ST_INVALID) {
-        EnsureXsdkInsecureSocketsReady(true);
+        EnsureXsdkInsecureSocketsReady(false);
         s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, 0));
     }
 #endif
@@ -342,6 +342,104 @@ RemotePadState RemotePadReceiver::Poll() {
 }
 
 #ifdef __XSDK__
+static bool SendVideoFrameIsolated(
+    int& sock,
+    u64& next_retry_unix,
+    const std::string& target_ip,
+    int video_port,
+    u8 codec,
+    u16 width,
+    u16 height,
+    const u8* payload,
+    u32 payload_bytes
+) {
+    if (target_ip.empty() || !payload || payload_bytes == 0 || payload_bytes > 2 * 1024 * 1024) {
+        return false;
+    }
+    if (sock == C360_ST_INVALID) {
+        u64 now_u = CurrentUnixTimestamp();
+        if (next_retry_unix != 0 && now_u < next_retry_unix) return false;
+
+        int s = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
+        if (s == C360_ST_INVALID) {
+            EnsureXsdkInsecureSocketsReady(false);
+            s = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
+        }
+        if (s == C360_ST_INVALID) {
+            next_retry_unix = now_u + 3ULL;
+            return false;
+        }
+        struct timeval tv;
+        tv.tv_sec = 1;
+        tv.tv_usec = 200000;
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        struct sockaddr_in dst;
+        std::memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(static_cast<unsigned short>(video_port > 0 ? video_port : kStreamDefaultVideoTcpPort));
+        if (inet_pton(AF_INET, target_ip.c_str(), &dst.sin_addr) != 1) {
+            C360_ST_CLOSE(s);
+            next_retry_unix = now_u + 3ULL;
+            return false;
+        }
+        int orig_fl = fcntl(s, F_GETFL, 0);
+        if (orig_fl < 0) orig_fl = 0;
+        fcntl(s, F_SETFL, orig_fl | O_NONBLOCK);
+        int crc = connect(s, reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst));
+        bool ok_conn = (crc == 0);
+        if (!ok_conn && (errno == EINPROGRESS || errno == EWOULDBLOCK)) {
+            struct pollfd pfd;
+            pfd.fd = s;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 350) > 0 && (pfd.revents & POLLOUT)) {
+                int so_err = 0;
+                socklen_t elen = sizeof(so_err);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &elen) == 0 && so_err == 0) {
+                    ok_conn = true;
+                }
+            }
+        }
+        if (!ok_conn) {
+            C360_ST_CLOSE(s);
+            next_retry_unix = now_u + 3ULL;
+            return false;
+        }
+        fcntl(s, F_SETFL, orig_fl & ~O_NONBLOCK);
+        sock = s;
+        next_retry_unix = 0;
+    }
+
+    u8 hdr[16];
+    std::memcpy(hdr, "C360V1", 6);
+    hdr[6] = codec;
+    hdr[7] = 0;
+    WriteU16LE(&hdr[8], width);
+    WriteU16LE(&hdr[10], height);
+    WriteU32LE(&hdr[12], payload_bytes);
+
+    int h_sent = send(sock, reinterpret_cast<const char*>(hdr), 16, 0);
+    if (h_sent != 16) {
+        C360_ST_CLOSE(sock);
+        sock = C360_ST_INVALID;
+        return false;
+    }
+    u32 offset = 0;
+    while (offset < payload_bytes) {
+        u32 remain = payload_bytes - offset;
+        int chunk = (remain > 32768) ? 32768 : static_cast<int>(remain);
+        int n = send(sock, reinterpret_cast<const char*>(payload + offset), chunk, 0);
+        if (n <= 0) {
+            C360_ST_CLOSE(sock);
+            sock = C360_ST_INVALID;
+            return false;
+        }
+        offset += static_cast<u32>(n);
+    }
+    return true;
+}
+
 struct StreamBridgeClient::AsyncVideoImpl {
     pthread_mutex_t lock;
     pthread_t thread_handle;
@@ -352,16 +450,19 @@ struct StreamBridgeClient::AsyncVideoImpl {
     u16 width;
     u16 height;
     std::vector<u8> payload;
-    StreamBridgeClient* owner;
+    std::string target_ip;
+    int video_port;
+    volatile u32 frames_sent;
 
-    AsyncVideoImpl(StreamBridgeClient* o)
+    AsyncVideoImpl()
         : has_thread(false),
           stop_requested(false),
           has_frame(false),
           codec(0),
           width(0),
           height(0),
-          owner(o) {
+          video_port(kStreamDefaultVideoTcpPort),
+          frames_sent(0) {
         pthread_mutex_init(&lock, NULL);
     }
 
@@ -398,15 +499,24 @@ struct StreamBridgeClient::AsyncVideoImpl {
     static void* ThreadProc(void* param) {
         AsyncVideoImpl* self = reinterpret_cast<AsyncVideoImpl*>(param);
         std::vector<u8> local_buf;
+        int sock = C360_ST_INVALID;
+        u64 next_retry = 0;
+        std::string cur_ip;
+        int cur_port = 0;
+
         while (!self->stop_requested) {
             u8 c = 0;
             u16 w = 0, h = 0;
+            std::string ip_snap;
+            int port_snap = kStreamDefaultVideoTcpPort;
             bool got = false;
             pthread_mutex_lock(&self->lock);
             if (self->has_frame) {
                 c = self->codec;
                 w = self->width;
                 h = self->height;
+                ip_snap = self->target_ip;
+                port_snap = self->video_port;
                 local_buf.swap(self->payload);
                 self->has_frame = false;
                 got = true;
@@ -417,9 +527,24 @@ struct StreamBridgeClient::AsyncVideoImpl {
                 xsdk_thread_sleep(10);
                 continue;
             }
-            if (!local_buf.empty() && self->owner) {
-                self->owner->SendVideoFrame(c, w, h, &local_buf[0], static_cast<u32>(local_buf.size()));
+            if (ip_snap != cur_ip || port_snap != cur_port) {
+                if (sock != C360_ST_INVALID) {
+                    C360_ST_CLOSE(sock);
+                    sock = C360_ST_INVALID;
+                }
+                cur_ip = ip_snap;
+                cur_port = port_snap;
+                next_retry = 0;
             }
+            if (!local_buf.empty() && !cur_ip.empty()) {
+                if (SendVideoFrameIsolated(sock, next_retry, cur_ip, cur_port, c, w, h,
+                                           &local_buf[0], static_cast<u32>(local_buf.size()))) {
+                    ++self->frames_sent;
+                }
+            }
+        }
+        if (sock != C360_ST_INVALID) {
+            C360_ST_CLOSE(sock);
         }
         return NULL;
     }
@@ -458,7 +583,22 @@ void StreamBridgeClient::Configure(const StreamBridgeConfig& cfg) {
     }
 }
 
+u32 StreamBridgeClient::VideoFramesSent() const {
+    u32 total = video_frames_sent_;
+#ifdef __XSDK__
+    if (async_video_) total += async_video_->frames_sent;
+#endif
+    return total;
+}
+
 void StreamBridgeClient::CloseSockets() {
+#ifdef __XSDK__
+    if (async_video_) {
+        video_frames_sent_ += async_video_->frames_sent;
+        delete async_video_;
+        async_video_ = NULL;
+    }
+#endif
     if (audio_sock_ != C360_ST_INVALID) {
         C360_ST_CLOSE(audio_sock_);
         audio_sock_ = C360_ST_INVALID;
@@ -485,8 +625,7 @@ bool StreamBridgeClient::EnsureAudioSocket() {
     if (xam_audio_handle_ != -1) return true;
     int s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, 0));
     if (s == C360_ST_INVALID) {
-        // Re-initialize XNet with XNET_STARTUP_BYPASS_SECURITY (0x01) and retry!
-        EnsureXsdkInsecureSocketsReady(true);
+        EnsureXsdkInsecureSocketsReady(false);
         s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, 0));
     }
     if (s != C360_ST_INVALID) {
@@ -544,7 +683,7 @@ bool StreamBridgeClient::EnsureVideoSocket() {
     int s = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
 #ifdef __XSDK__
     if (s == C360_ST_INVALID) {
-        EnsureXsdkInsecureSocketsReady(true);
+        EnsureXsdkInsecureSocketsReady(false);
         s = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
     }
 #endif
@@ -875,13 +1014,15 @@ void StreamBridgeClient::QueueVideoFrame(
     if (!payload || payload_bytes == 0 || payload_bytes > 2 * 1024 * 1024) return;
 #ifdef __XSDK__
     if (!async_video_) {
-        async_video_ = new AsyncVideoImpl(this);
+        async_video_ = new AsyncVideoImpl();
         async_video_->Start();
     }
     pthread_mutex_lock(&async_video_->lock);
     async_video_->codec = codec;
     async_video_->width = width;
     async_video_->height = height;
+    async_video_->target_ip = cfg_.target_ip;
+    async_video_->video_port = cfg_.video_port;
     async_video_->payload.assign(payload, payload + payload_bytes);
     async_video_->has_frame = true;
     pthread_mutex_unlock(&async_video_->lock);

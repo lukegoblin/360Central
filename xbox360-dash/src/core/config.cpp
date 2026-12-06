@@ -39,6 +39,7 @@ static void MountSymbolicLink(const char* drive_link, const char* device_path) {
 #include <direct.h>
 #elif defined(__XSDK__)
 #include <dirent.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -517,6 +518,11 @@ bool ListDirectoryFast(const std::string& dir_path, std::vector<DirEntry>& out_e
 
 bool EnsureXsdkInsecureSocketsReady(bool force_reinit) {
 #ifdef __XSDK__
+    static pthread_mutex_t s_xnet_lock = PTHREAD_MUTEX_INITIALIZER;
+    static bool s_bypass_ready = false;
+
+    pthread_mutex_lock(&s_xnet_lock);
+
     uint32_t dummy_link = 0;
     (void)xsdk_net_link(&dummy_link);
 
@@ -526,38 +532,58 @@ bool EnsureXsdkInsecureSocketsReady(bool force_reinit) {
     bool has_bypass = (NetDll_XNetGetOpt(XNCALLER_TITLE, 1, cur_params, &opt_sz) == 0 &&
                        opt_sz >= 2u && (cur_params[1] & 0x01u) != 0);
 
-    if (!force_reinit && has_bypass) {
+    // Once XNet is running with XNET_STARTUP_BYPASS_SECURITY, NEVER tear it down
+    // with WSACleanup/XNetCleanup mid-session, as that kills every live socket
+    // across FTP, StreamBridge, Companion, and RemotePad.
+    if (has_bypass) {
+        s_bypass_ready = true;
         int probe_fd = socket(AF_INET, SOCK_DGRAM, 0);
         if (probe_fd >= 0) {
             close(probe_fd);
+            pthread_mutex_unlock(&s_xnet_lock);
             return true;
+        }
+        if (!force_reinit) {
+            pthread_mutex_unlock(&s_xnet_lock);
+            return false;
         }
     }
 
-    // Restart XNet with XNET_STARTUP_BYPASS_SECURITY (0x01) so SO_MARKINSECURE (0x5801)
-    // succeeds on ABadAvatar/retail and RGH consoles even without DashLaunch sockpatch!
-    (void)NetDll_WSACleanup(XNCALLER_TITLE);
-    (void)NetDll_XNetCleanup(XNCALLER_TITLE, NULL);
+    if (s_bypass_ready && !force_reinit) {
+        pthread_mutex_unlock(&s_xnet_lock);
+        return true;
+    }
 
-    uint8_t params[13];
-    std::memset(params, 0, sizeof(params));
-    params[0] = 13;                                                                   // cfgSizeOfStruct
-    params[1] = 0x01;                                                                 // XNET_STARTUP_BYPASS_SECURITY
-    params[2] = xsdk_network_limits.datagram_sockets ? xsdk_network_limits.datagram_sockets : 16;
-    params[3] = xsdk_network_limits.stream_sockets   ? xsdk_network_limits.stream_sockets   : 64;
-    params[4] = xsdk_network_limits.receive_kb       ? xsdk_network_limits.receive_kb       : 63;
-    params[5] = xsdk_network_limits.send_kb          ? xsdk_network_limits.send_kb          : 63;
-    (void)NetDll_XNetStartup(XNCALLER_TITLE, params);
+    // Initialize (or one-time upgrade) XNet with XNET_STARTUP_BYPASS_SECURITY (0x01)
+    // so SO_MARKINSECURE (0x5801) succeeds on ABadAvatar/retail and RGH consoles
+    // even without DashLaunch sockpatch.
+    if (!has_bypass) {
+        (void)NetDll_WSACleanup(XNCALLER_TITLE);
+        (void)NetDll_XNetCleanup(XNCALLER_TITLE, NULL);
 
-    static uint8_t wsadata[400];
-    std::memset(wsadata, 0, sizeof(wsadata));
-    (void)NetDll_WSAStartup(XNCALLER_TITLE, 0x0202, wsadata);
+        uint8_t params[13];
+        std::memset(params, 0, sizeof(params));
+        params[0] = 13;                                                                   // cfgSizeOfStruct
+        params[1] = 0x01;                                                                 // XNET_STARTUP_BYPASS_SECURITY
+        params[2] = xsdk_network_limits.datagram_sockets ? xsdk_network_limits.datagram_sockets : 16;
+        params[3] = xsdk_network_limits.stream_sockets   ? xsdk_network_limits.stream_sockets   : 64;
+        params[4] = xsdk_network_limits.receive_kb       ? xsdk_network_limits.receive_kb       : 63;
+        params[5] = xsdk_network_limits.send_kb          ? xsdk_network_limits.send_kb          : 63;
+        (void)NetDll_XNetStartup(XNCALLER_TITLE, params);
+
+        static uint8_t wsadata[400];
+        std::memset(wsadata, 0, sizeof(wsadata));
+        (void)NetDll_WSAStartup(XNCALLER_TITLE, 0x0202, wsadata);
+    }
 
     int verify_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (verify_fd >= 0) {
         close(verify_fd);
+        s_bypass_ready = true;
+        pthread_mutex_unlock(&s_xnet_lock);
         return true;
     }
+    pthread_mutex_unlock(&s_xnet_lock);
     return false;
 #else
     (void)force_reinit;
@@ -864,8 +890,7 @@ bool LoadDashboardSettings(const std::string& dash_dir, DashboardSettings& out_s
 bool SaveDashboardSettings(const std::string& dash_dir, const DashboardSettings& s) {
     EnsureDir(dash_dir);
     std::string cfg_path = JoinPath(dash_dir, "dashboard.json");
-    std::ofstream ofs(cfg_path.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) return false;
+    std::ostringstream ofs;
 
     ofs << "{\n";
     ofs << "  \"schema_version\": " << s.schema_version << ",\n";
@@ -907,7 +932,7 @@ bool SaveDashboardSettings(const std::string& dash_dir, const DashboardSettings&
     ofs << "    \"pair_token\": \"" << EscapeJsonString(s.companion_token) << "\"\n";
     ofs << "  }\n";
     ofs << "}\n";
-    return ofs.good();
+    return AtomicWriteTextFile(cfg_path, ofs.str());
 }
 
 static size_t FindMatchingBrace(const std::string& text, size_t open_pos) {

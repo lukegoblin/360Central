@@ -495,7 +495,7 @@ bool CompanionClient::DiscoverHostsOnLan(
     c360_csock_t sock = socket(AF_INET, SOCK_DGRAM, 0);
 #ifdef __XSDK__
     if (sock == C360_CSOCK_INVALID) {
-        EnsureXsdkInsecureSocketsReady(true);
+        EnsureXsdkInsecureSocketsReady(false);
         sock = socket(AF_INET, SOCK_DGRAM, 0);
     }
 #endif
@@ -698,7 +698,7 @@ bool CompanionClient::SendJsonRequest(
     c360_csock_t sock = socket(AF_INET, SOCK_STREAM, 0);
 #ifdef __XSDK__
     if (sock == C360_CSOCK_INVALID) {
-        EnsureXsdkInsecureSocketsReady(true);
+        EnsureXsdkInsecureSocketsReady(false);
         sock = socket(AF_INET, SOCK_STREAM, 0);
     }
 #endif

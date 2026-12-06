@@ -534,7 +534,9 @@ bool HttpDownloadToFile(
     std::string parent = DirName(norm);
     if (!parent.empty()) EnsureDir(parent);
 
-    std::string tmp_path = norm + ".part";
+    std::string tmp_base = BaseName(norm);
+    if (tmp_base.size() > 36) tmp_base = tmp_base.substr(0, 36);
+    std::string tmp_path = parent.empty() ? (tmp_base + ".part") : JoinPath(parent, tmp_base + ".part");
     {
         std::ofstream ofs(tmp_path.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
@@ -718,6 +720,9 @@ bool QueryXboxUnityTitleUpdates(
     int status = 0;
     if (!HttpGetBytes(url, body, &status, &out_error, 2 * 1024 * 1024, 10000)) {
         return false;
+    }
+    if (body.empty()) {
+        return true; // Valid empty response (no TUs available for this Title ID)
     }
 
     std::string json_text(reinterpret_cast<const char*>(&body[0]), body.size());

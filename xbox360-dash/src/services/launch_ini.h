@@ -60,7 +60,7 @@ public:
 
     // Anti-Ban & System Safety
     bool LiveBlock() const   { return GetBool("Settings", "liveblock", true); }
-    bool LiveStrong() const  { return GetBool("Settings", "livestrong", true); }
+    bool LiveStrong() const  { return GetBool("Settings", "livestrong", false); }
     bool NoUpdater() const   { return GetBool("Settings", "noupdater", true); }
     bool SignNotice() const  { return GetBool("Settings", "signnotice", true); }
     bool XHttp() const       { return GetBool("Settings", "xhttp", true); }

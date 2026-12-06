@@ -1044,7 +1044,7 @@ def login():
 @app.route('/auth', methods=['POST'])
 def auth():
     wants_json = request.is_json or 'application/json' in request.headers.get('Accept', '')
-    data = request.get_json(silent=True) if request.is_json else request.form
+    data = (request.get_json(silent=True) or {}) if request.is_json else request.form
     email = (data.get('username') or data.get('email') or '').strip()
     password = (data.get('password') or '').strip()
 
@@ -2551,6 +2551,8 @@ def api_queue_resume():
                 it['status'] = 'queued'
                 it['stage'] = 'Queued'
                 it['_pause_requested'] = False
+            elif it['status'] == 'downloading':
+                it['_pause_requested'] = False
         _ensure_queue_worker_started_unlocked()
         queue_wake_event.set()
     return jsonify({'success': True, 'paused': False, **get_queue_snapshot()})
@@ -3497,7 +3499,7 @@ def set_download_folder_api(key):
 
     data = request.get_json(silent=True) or {}
     try:
-        saved = set_download_folder(key, str(data.get('folder', '')))
+        saved = set_download_folder(key, str(data.get('folder') or ''))
         return jsonify({'success': True, 'folder': saved})
     except (FileNotFoundError, ValueError) as e:
         return jsonify({'error': str(e)}), 400
@@ -3511,11 +3513,12 @@ def api_map_drive_paths():
     if auth_err:
         return auth_err
     data = request.get_json(silent=True) or {}
-    drive_root = str(data.get('drive_root', '')).strip()
+    drive_root = str(data.get('drive_root') or '').strip()
     if not drive_root:
         return jsonify({'error': 'Select a drive root path first.'}), 400
     try:
         folders, target_cfg = map_all_paths_to_drive(drive_root)
+        invalidate_library_cache()
         return jsonify({'success': True, 'folders': folders, 'target': target_cfg})
     except Exception as e:
         return jsonify({'error': str(e)}), 400
@@ -3840,7 +3843,7 @@ def api_import_deploy():
             try:
                 inspected = x360.inspect_local_input(path)
                 handled_salvia = False
-                if inspected.get('input_type') == 'unknown_file' and os.path.isfile(path):
+                if inspected.get('input_type') in ('unknown_file', 'archive') and os.path.isfile(path):
                     det_key, _ = x360.detect_console_deep(path, CONSOLE_CONFIG, cancel_event=ev)
                     if det_key and det_key in CONSOLE_CONFIG and CONSOLE_CONFIG[det_key].get('group') == 'salvia':
                         handled_salvia = True
@@ -3872,6 +3875,8 @@ def api_import_deploy():
             job['status'] = 'cancelled' if cancelled else 'completed'
             job['stage'] = 'Cancelled' if cancelled else 'Completed'
             job['current_item'] = ''
+        if job['deployed']:
+            invalidate_library_cache()
 
     threading.Thread(target=_worker, daemon=True).start()
     return jsonify({'job_id': job_id, 'status': 'started'})
@@ -3949,7 +3954,10 @@ def api_drive_inspect():
         return jsonify({'error': 'Select an existing USB/HDD drive or folder.'}), 400
 
     safe, target_info = x360.is_safe_formattable_drive(drive_path)
-    usage = shutil.disk_usage(drive_path)
+    try:
+        usage = shutil.disk_usage(drive_path)
+    except OSError as exc:
+        return jsonify({'error': f'Drive is not readable or has no media inserted: {exc}'}), 400
     fs = x360.detect_volume_filesystem(drive_path)
     return jsonify({
         'path': os.path.abspath(drive_path),
@@ -4447,9 +4455,9 @@ DEFAULT_BIOS_IA_IDENTIFIERS = [
 ]
 
 DEFAULT_BIOS_IA_QUERIES = [
-    'title:(retroarch AND bios)',
-    'title:(libretro AND bios)',
-    'title:(retroarch AND system)',
+    'retroarch bios',
+    'libretro bios',
+    'retroarch system',
 ]
 
 
@@ -4678,7 +4686,7 @@ def run_salvia_bios_updater_job(
                     _check_cancel()
                     if not missing_canon:
                         break
-                    inner = str(entry.get('name') or '')
+                    inner = str(entry.get('inner_path') or entry.get('name') or '')
                     if not inner or inner.endswith('/'):
                         continue
                     base_lo = os.path.basename(inner.replace('\\', '/')).lower()
@@ -4817,10 +4825,6 @@ def api_salvia_bios_updater():
     auth_err = require_session()
     if auth_err:
         return auth_err
-    with bios_updater_lock:
-        if bios_updater_state['running']:
-            return jsonify({'ok': False, 'error': 'BIOS Updater is already running.'}), 409
-
     data = request.get_json(silent=True) or {}
     drive_path = data.get('drive_path', '')
     custom_query = str(data.get('query') or '').strip()
@@ -4829,6 +4833,12 @@ def api_salvia_bios_updater():
         target = _resolve_bios_target(drive_path)
     except Exception as exc:
         return jsonify({'ok': False, 'error': str(exc)}), 400
+
+    with bios_updater_lock:
+        if bios_updater_state['running']:
+            return jsonify({'ok': False, 'error': 'BIOS Updater is already running.'}), 409
+        bios_updater_state['running'] = True
+        bios_updater_state['stage'] = 'Starting BIOS Updater...'
 
     ia_sess = get_current_ia_session()
     threading.Thread(
@@ -4881,9 +4891,9 @@ def api_dashboard_build():
     xedk_override = clean_user_path(data.get('xedk_dir', ''))
 
     tc = x360.detect_xdk_toolchain(BASE_DIR, pkg_cache_dir=PKG_CACHE_DIR)
-    if tc['platform'] != 'Windows':
+    if not tc['can_build_locally'] and tc['platform'] != 'Windows':
         return jsonify({
-            'error': 'Local XDK compilation is only supported on Windows with Visual Studio 2010 and the Xbox 360 SDK.',
+            'error': 'Local compilation requires either xenosworks/xsdk (Linux/WSL) or Visual Studio 2010 + Xbox 360 SDK (Windows).',
             'toolchain': tc,
         }), 400
     if not tc['has_source']:
@@ -5118,7 +5128,7 @@ def _companion_status_summary():
 
 COMPANION_MGR = comp_mod.CompanionManager(
     state_file=os.path.join(DATA_DIR, 'companion.json'),
-    app_version='0.0.11-beta',
+    app_version='0.0.12',
     status_provider=_companion_status_summary,
 )
 
@@ -5498,6 +5508,8 @@ def api_companion_queue_add():
 
     downloads = []
     for it in items:
+        if not isinstance(it, dict):
+            continue
         ident = str(it.get('identifier') or '').strip()
         fname = str(it.get('filename') or '').strip()
         if not ident or not fname:
@@ -5554,6 +5566,8 @@ def api_companion_queue_resume():
             if it['status'] == 'paused':
                 it['status'] = 'queued'
                 it['stage'] = 'Queued'
+                it['_pause_requested'] = False
+            elif it['status'] == 'downloading':
                 it['_pause_requested'] = False
         _ensure_queue_worker_started_unlocked()
         queue_wake_event.set()
@@ -5732,20 +5746,21 @@ def install_xboxunity_title_update(title_id, tuid, filename='', download_url='',
     tmp_dir = _create_staging_dir()
     try:
         local_tmp = os.path.join(tmp_dir, safe_name)
-        resp = requests.get(url, headers={'User-Agent': '360Central/1.0'}, stream=True, timeout=(15, 120))
-        resp.raise_for_status()
         total = 0
-        with open(local_tmp, 'wb') as f:
-            for chunk in resp.iter_content(chunk_size=65536):
-                if chunk:
-                    f.write(chunk)
-                    total += len(chunk)
+        with requests.get(url, headers={'User-Agent': '360Central/1.0'}, stream=True, timeout=(15, 120)) as resp:
+            resp.raise_for_status()
+            with open(local_tmp, 'wb') as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+                        total += len(chunk)
         if total < 256:
             raise ValueError('Downloaded Title Update appears empty or invalid.')
 
         content_rel = target.config.get('content_path', 'Content/0000000000000000').strip('/')
         dest_rel = f'{content_rel}/{tid}/000B0000/{safe_name}'
         target.copy_file(local_tmp, dest_rel)
+        invalidate_library_cache()
         return {
             'ok': True,
             'title_id': tid,
@@ -5942,7 +5957,7 @@ def obs_browser_source_page():
     if not _obs_access_allowed():
         return Response(
             '<html><body style="margin:0;background:#0d1117;color:#c9d1d9;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;">'
-            '<div>Enable <b>OBS Source</b> in 360Central Desktop App &rarr; PC Bridge &amp; Streaming.</div></body></html>',
+            '<div>Enable <b>OBS Studio</b> in 360Central Desktop App &rarr; Stream &amp; Link.</div></body></html>',
             status=403,
             mimetype='text/html',
         )
@@ -6172,9 +6187,9 @@ def api_companion_asset_boxart():
     if not token or not COMPANION_MGR.validate_token(token):
         return jsonify({'error': 'Unauthorized companion token'}), 401
 
-    console_key = str(request.args.get('console') or '').strip().lower()
+    console_key = re.sub(r'[^a-z0-9_-]', '', str(request.args.get('console') or '').strip().lower())[:32]
     title_name = str(request.args.get('title') or '').strip()
-    title_id = str(request.args.get('title_id') or '').strip().upper()
+    title_id = re.sub(r'[^0-9A-F]', '', str(request.args.get('title_id') or '').strip().upper())[:8]
     if not console_key:
         return jsonify({'error': 'console parameter required'}), 400
 
@@ -6188,7 +6203,7 @@ def api_companion_asset_boxart():
         cache_dir=ASSETS_CACHE_DIR,
         title_name=title_name,
     )
-    if asset_path and os.path.isfile(asset_path):
+    if asset_path and os.path.isfile(asset_path) and x360.is_within_dir(asset_path, ASSETS_CACHE_DIR):
         return send_file(asset_path)
     return jsonify({'error': 'Boxart not found'}), 404
 
@@ -7207,7 +7222,7 @@ def _build_ai_tool_handlers(auth_config):
         if console != 'all' and console not in CONSOLE_CONFIG:
             return {'error': f'Unknown console key "{console}". Call list_supported_consoles first.'}
         search_type = str(args.get('search_type') or 'all').strip().lower()
-        if search_type not in ('all', 'games', 'packs'):
+        if search_type not in ('all', 'games', 'packs', 'dlc', 'compat', 'tu', 'addons'):
             search_type = 'all'
         page = max(1, safe_int(args.get('page', 1), 1))
         limit = min(25, max(1, safe_int(args.get('limit', 15), 15)))
@@ -9206,6 +9221,19 @@ def start_background_services():
 
 
 if __name__ == '__main__':
+    import signal as _signal
+
+    def _on_sigterm(_signum, _frame):
+        try:
+            cancel_all_background_work()
+        except Exception:
+            pass
+        sys.exit(0)
+
+    try:
+        _signal.signal(_signal.SIGTERM, _on_sigterm)
+    except Exception:
+        pass
     _start_parent_watchdog()
     debug_mode = False if IS_FROZEN else (os.environ.get('FLASK_DEBUG', '').lower() in ('1', 'true', 'yes'))
     port = _pick_listen_port()

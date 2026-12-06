@@ -223,7 +223,7 @@ LaunchResult LaunchLibraryItem(
 
     if (item.launch_kind == LAUNCH_STFS_GOD || item.launch_kind == LAUNCH_STFS_XBLA) {
         std::string kernel_path = MapDrivePathToKernelDevice(target);
-        std::string mount_dir = DirName(kernel_path);
+        std::string mount_dir = NormalizeXboxSlashes(DirName(kernel_path));
         res.resolved_target = kernel_path;
         res.ok = true;
         res.message = std::string("Launching STFS ") +

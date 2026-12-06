@@ -621,6 +621,13 @@ void DashboardUI::RebuildFilteredList(const LibraryDb& db, const std::string& pr
     }
 
     db.GetPopulatedConsoles(console_options_);
+    if (console_options_.empty()) {
+        filter_drawer_index_ = 0;
+    } else if (filter_drawer_index_ >= static_cast<int>(console_options_.size())) {
+        filter_drawer_index_ = static_cast<int>(console_options_.size()) - 1;
+    } else if (filter_drawer_index_ < 0) {
+        filter_drawer_index_ = 0;
+    }
     RebuildQuickSlots(db);
     db.QueryIndicesWithFilters(
         enabled_consoles_,
@@ -803,7 +810,13 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
         if (in.btn_start) {
             const LibraryItem* it = FocusedItem(db);
             if (it) {
-                db.ToggleFavorite(it->id);
+                std::string prev_id = it->id;
+                db.ToggleFavorite(prev_id);
+                if (filter_favorites_only_ || ActiveTabKey() == "favorites") {
+                    RebuildFilteredList(db, prev_id);
+                    const LibraryItem* after = FocusedItem(db);
+                    if (!after || after->id != prev_id) overlay_ = OVERLAY_NONE;
+                }
                 act.type = ACTION_SAVE_SETTINGS;
             }
             return act;
@@ -814,8 +827,13 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
                 act.type = ACTION_LAUNCH_ITEM;
                 act.item_id = it->id;
             } else if (detail_btn_index_ == 1 && it) {
-                db.ToggleFavorite(it->id);
-                if (ActiveTabKey() == "favorites") RebuildFilteredList(db);
+                std::string prev_id = it->id;
+                db.ToggleFavorite(prev_id);
+                if (filter_favorites_only_ || ActiveTabKey() == "favorites") {
+                    RebuildFilteredList(db, prev_id);
+                    const LibraryItem* after = FocusedItem(db);
+                    if (!after || after->id != prev_id) overlay_ = OVERLAY_NONE;
+                }
                 act.type = ACTION_SAVE_SETTINGS;
             } else if (detail_btn_index_ == 2 && it) {
                 if (it->title_id != 0 && (it->category == CAT_XBOX360 || it->category == CAT_XBLA)) {
@@ -946,7 +964,7 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
             return act;
         }
         // [X]: Toggle between "Show Only Focused Console" / "Check All Consoles"
-        if (in.btn_x && n > 0) {
+        if (in.btn_x && n > 0 && filter_drawer_index_ >= 0 && filter_drawer_index_ < n) {
             if (enabled_consoles_.empty()) {
                 // Quick-isolate the currently highlighted console!
                 const std::string& key = console_options_[static_cast<size_t>(filter_drawer_index_)].key;
@@ -1509,7 +1527,7 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
         if (launch_ini_ && in.btn_y) {
             launch_ini_->ApplyHardenedAntiBanDefaults();
             act.type = ACTION_SAVE_LAUNCH_INI;
-            act.message = "Hardened Xbox Live Anti-Ban defaults (liveblock + livestrong + noupdater = true)!";
+            act.message = "Hardened Anti-Ban defaults applied (liveblock + noupdater = true, livestrong = false)!";
             return act;
         }
         if (launch_ini_ && (in.btn_a || in.nav_left || in.nav_right)) {
@@ -1541,7 +1559,7 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
                 if (!launch_ini_->LiveBlock()) act.message = "WARNING: Disabling liveblock risks an immediate Xbox Live ban!";
             } else if (launch_ini_index_ == 3) {
                 launch_ini_->SetLiveStrong(!launch_ini_->LiveStrong());
-                if (!launch_ini_->LiveStrong()) act.message = "WARNING: Disabling livestrong exposes Xbox Live telemetry endpoints!";
+                if (launch_ini_->LiveStrong()) act.message = "Note: livestrong=true blocks extra HTTP hosts and may block covers/XboxUnity (liveblock already blocks Live).";
             } else if (launch_ini_index_ == 4) {
                 launch_ini_->SetNoUpdater(!launch_ini_->NoUpdater());
                 if (!launch_ini_->NoUpdater()) act.message = "WARNING: Disabling noupdater allows retail updates that can break RGH/BadUpdate!";
@@ -2632,13 +2650,40 @@ void DashboardUI::RenderFilterBar() {
     DrawRect(0.0f, 98.0f, 1280.0f, 1.0f, WithAlphaArgb(kColBorder, 0xAAu));
 
     float tx = 42.0f;
+    // Right: Search chip (if active) + [Y] Filter Consoles callout + Sort badge (draw first so left carousel never overlaps)
+    float rx = 1238.0f;
+    bool has_custom_filter = (!enabled_consoles_.empty() || filter_favorites_only_ || filter_recent_only_ || !search_query_.empty());
+    std::string flt_btn = "[Y] Filter Consoles";
+    float fw = BitmapFont::MeasureWidth(flt_btn, 1.32f) + 18.0f;
+    rx -= fw;
+    DrawPill(rx, 66.0f, flt_btn, 1.32f,
+             has_custom_filter ? kColAccentSoft : kColBgElevated,
+             has_custom_filter ? kColAccent : kColTextPrimary);
+    rx -= 10.0f;
+
+    std::string sort_lbl = "Sort: " + sort_mode_;
+    float sw = BitmapFont::MeasureWidth(sort_lbl, 1.28f) + 16.0f;
+    rx -= sw;
+    DrawPill(rx, 66.0f, sort_lbl, 1.28f, kColBgElevated, kColTextMuted);
+
+    if (!search_query_.empty()) {
+        rx -= 10.0f;
+        std::string sq = "\"" + BitmapFont::Truncate(search_query_, 140.0f, 1.28f) + "\"";
+        float qw = BitmapFont::MeasureWidth(sq, 1.28f) + 16.0f;
+        rx -= qw;
+        DrawPill(rx, 66.0f, sq, 1.28f, 0xFF3A2D12, kColWarning);
+    }
+
+    const float max_right = (rx - 18.0f > 420.0f) ? (rx - 18.0f) : 420.0f;
+
     // Left LB/RB quick-console carousel pills (shows All Games, Favorites, Recent, + each individual console)
     if (active_quick_slot_ < 0 || (!enabled_consoles_.empty() && enabled_consoles_.size() > 1)) {
         std::string custom_lbl = "Filtered: " + ActiveFilterSummary();
+        float max_w = (max_right - tx > 160.0f) ? (max_right - tx) : 160.0f;
         float cw = BitmapFont::MeasureWidth(custom_lbl, 1.4f) + 24.0f;
-        if (cw > 640.0f) {
-            custom_lbl = BitmapFont::Truncate(custom_lbl, 616.0f, 1.4f);
-            cw = 640.0f;
+        if (cw > max_w) {
+            custom_lbl = BitmapFont::Truncate(custom_lbl, max_w - 24.0f, 1.4f);
+            cw = max_w;
         }
         DrawRect(tx, 64.0f, cw, 28.0f, kColAccentSoft);
         DrawRect(tx, 90.0f, cw, 3.0f, kColAccent);
@@ -2648,7 +2693,6 @@ void DashboardUI::RenderFilterBar() {
         int total = static_cast<int>(quick_slots_.size());
         int start = active_quick_slot_ - 2;
         if (start < 0) start = 0;
-        const float max_right = 885.0f;
         if (start > 0) {
             DrawText(tx, 73.0f, "<", 1.4f, kColTextMuted);
             tx += 18.0f;
@@ -2675,30 +2719,6 @@ void DashboardUI::RenderFilterBar() {
             DrawText(tx + 11.0f, 72.0f, lbl, 1.38f, active ? kColTextPrimary : kColTextMuted);
             tx += w + 8.0f;
         }
-    }
-
-    // Right: Search chip (if active) + [Y] Filter Consoles callout + Sort badge
-    float rx = 1238.0f;
-    bool has_custom_filter = (!enabled_consoles_.empty() || filter_favorites_only_ || filter_recent_only_ || !search_query_.empty());
-    std::string flt_btn = "[Y] Filter Consoles";
-    float fw = BitmapFont::MeasureWidth(flt_btn, 1.32f) + 18.0f;
-    rx -= fw;
-    DrawPill(rx, 66.0f, flt_btn, 1.32f,
-             has_custom_filter ? kColAccentSoft : kColBgElevated,
-             has_custom_filter ? kColAccent : kColTextPrimary);
-    rx -= 10.0f;
-
-    std::string sort_lbl = "Sort: " + sort_mode_;
-    float sw = BitmapFont::MeasureWidth(sort_lbl, 1.28f) + 16.0f;
-    rx -= sw;
-    DrawPill(rx, 66.0f, sort_lbl, 1.28f, kColBgElevated, kColTextMuted);
-
-    if (!search_query_.empty()) {
-        rx -= 10.0f;
-        std::string sq = "\"" + BitmapFont::Truncate(search_query_, 140.0f, 1.28f) + "\"";
-        float qw = BitmapFont::MeasureWidth(sq, 1.28f) + 16.0f;
-        rx -= qw;
-        DrawPill(rx, 66.0f, sq, 1.28f, 0xFF3A2D12, kColWarning);
     }
 }
 
@@ -2844,7 +2864,7 @@ void DashboardUI::RenderGrid(
 
     for (int row = first_row; row <= last_row; ++row) {
         float y = kStartY + (static_cast<float>(row) - scroll_row_visual_) * (kCardH + kGapY);
-        if (y < 100.0f || y + kCardH > 670.0f) continue;
+        if (y + kCardH < 100.0f || y > 672.0f) continue;
 
         for (int col = 0; col < kGridCols; ++col) {
             int idx = row * kGridCols + col;
@@ -3964,8 +3984,8 @@ void DashboardUI::RenderWelcomeGuide(const LibraryDb& db, const std::vector<Moun
     } else {
         title = "Where to Find More";
         line1 = "Press [Start] for Layouts, Themes, FTP & Fan stats.";
-        line2 = "[Start] -> Online & PC: LiNK multiplayer & PC pairing.";
-        line3 = "[Start] -> System: File Manager & launch.ini safety.";
+        line2 = "[Start] -> Audio, Video & PC: Streaming & PC pairing.";
+        line3 = "[Start] -> System & Network: File Manager & launch.ini.";
         highlight = "Replay this guide anytime in [Start] -> View & Filters.";
     }
 
@@ -4006,8 +4026,12 @@ void DashboardUI::RenderThemePicker() {
 
     if (!theme_mgr_) return;
     const std::vector<ThemeDefinition>& list = theme_mgr_->Themes();
-    for (size_t i = 0; i < list.size() && i < 8; ++i) {
-        float iy = my + 86.0f + static_cast<float>(i) * 46.0f;
+    const int kVisThemes = 8;
+    int t_start = 0;
+    if (theme_pick_index_ >= kVisThemes) t_start = theme_pick_index_ - kVisThemes + 1;
+    for (int row = 0; row < kVisThemes && (t_start + row) < static_cast<int>(list.size()); ++row) {
+        size_t i = static_cast<size_t>(t_start + row);
+        float iy = my + 86.0f + static_cast<float>(row) * 46.0f;
         bool sel = (static_cast<int>(i) == theme_pick_index_);
         DrawRect(mx + 20.0f, iy, mw - 40.0f, 40.0f, sel ? kColAccentSoft : kColBgElevated);
         if (sel) DrawRect(mx + 20.0f, iy, 4.0f, 40.0f, kColAccent);
@@ -4046,13 +4070,16 @@ void DashboardUI::RenderTitleUpdatesDlc() {
     }
 
     const float list_y = my + 106.0f;
+    const int kVisTuRows = 9;
+    int tu_start = (tu_dlc_index_ >= kVisTuRows) ? (tu_dlc_index_ - kVisTuRows + 1) : 0;
     if (tu_dlc_section_ == 0) {
         if (tu_installed_.empty()) {
             DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 140.0f, "No installed Title Updates found. Press [X] to query XboxUnity.", mw - 64.0f, 1.52f, kColTextMuted);
         } else {
-            for (size_t i = 0; i < tu_installed_.size() && i < 9; ++i) {
+            for (int row = 0; row < kVisTuRows && (tu_start + row) < static_cast<int>(tu_installed_.size()); ++row) {
+                size_t i = static_cast<size_t>(tu_start + row);
                 const InstalledTitleUpdate& tu = tu_installed_[i];
-                float ry = list_y + static_cast<float>(i) * 42.0f;
+                float ry = list_y + static_cast<float>(row) * 42.0f;
                 bool sel = (static_cast<int>(i) == tu_dlc_index_);
                 DrawRect(mx + 24.0f, ry, mw - 48.0f, 36.0f, sel ? kColAccentSoft : kColBgElevated);
                 DrawPillFitted(mx + 34.0f, ry + 6.0f, tu.enabled ? "ACTIVE" : "OFF", 80.0f, 1.2f,
@@ -4065,9 +4092,10 @@ void DashboardUI::RenderTitleUpdatesDlc() {
         if (tu_remote_.empty()) {
             DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 140.0f, "Press [X] to fetch available Title Updates from XboxUnity.", mw - 64.0f, 1.52f, kColTextMuted);
         } else {
-            for (size_t i = 0; i < tu_remote_.size() && i < 9; ++i) {
+            for (int row = 0; row < kVisTuRows && (tu_start + row) < static_cast<int>(tu_remote_.size()); ++row) {
+                size_t i = static_cast<size_t>(tu_start + row);
                 const RemoteTitleUpdate& rtu = tu_remote_[i];
-                float ry = list_y + static_cast<float>(i) * 42.0f;
+                float ry = list_y + static_cast<float>(row) * 42.0f;
                 bool sel = (static_cast<int>(i) == tu_dlc_index_);
                 DrawRect(mx + 24.0f, ry, mw - 48.0f, 36.0f, sel ? kColAccentSoft : kColBgElevated);
                 DrawPillFitted(mx + 34.0f, ry + 6.0f, rtu.media_id_match ? "MATCH" : "OTHER", 80.0f, 1.2f,
@@ -4080,9 +4108,10 @@ void DashboardUI::RenderTitleUpdatesDlc() {
         if (dlc_installed_.empty()) {
             DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 140.0f, "No installed DLC packages found in 00000002.", mw - 64.0f, 1.52f, kColTextMuted);
         } else {
-            for (size_t i = 0; i < dlc_installed_.size() && i < 9; ++i) {
+            for (int row = 0; row < kVisTuRows && (tu_start + row) < static_cast<int>(dlc_installed_.size()); ++row) {
+                size_t i = static_cast<size_t>(tu_start + row);
                 const InstalledDlcItem& dlc = dlc_installed_[i];
-                float ry = list_y + static_cast<float>(i) * 42.0f;
+                float ry = list_y + static_cast<float>(row) * 42.0f;
                 bool sel = (static_cast<int>(i) == tu_dlc_index_);
                 DrawRect(mx + 24.0f, ry, mw - 48.0f, 36.0f, sel ? kColAccentSoft : kColBgElevated);
                 std::string label = dlc.display_name + "   (" + FormatSizeHuman(dlc.size_bytes) + ")";
@@ -4159,9 +4188,12 @@ void DashboardUI::RenderCompanionOverlay() {
                                "Then press [A] and enter the 6-digit PIN shown in 360Central on your PC/Mac.",
                                mw - 84.0f, 1.34f, kColAccent);
     } else {
-        for (size_t i = 0; i < discovered_hosts_.size() && i < 6; ++i) {
+        const int kVisHosts = 6;
+        int h_start = (companion_host_index_ >= kVisHosts) ? (companion_host_index_ - kVisHosts + 1) : 0;
+        for (int row = 0; row < kVisHosts && (h_start + row) < static_cast<int>(discovered_hosts_.size()); ++row) {
+            size_t i = static_cast<size_t>(h_start + row);
             const DiscoveredCompanionHost& h = discovered_hosts_[i];
-            float ry = list_y + static_cast<float>(i) * 44.0f;
+            float ry = list_y + static_cast<float>(row) * 44.0f;
             bool sel = (static_cast<int>(i) == companion_host_index_);
             DrawRect(mx + 24.0f, ry, mw - 48.0f, 38.0f, sel ? kColAccentSoft : kColBgElevated);
             if (sel) DrawRect(mx + 24.0f, ry, 4.0f, 38.0f, kColAccent);
@@ -4598,9 +4630,9 @@ void DashboardUI::RenderStreamingOverlay() {
     DrawTextFitted(mx + 36.0f, my + 75.0f, sinfo, mw - 72.0f, 1.32f,
                    (!stream_cfg_.target_ip.empty() && network_online_) ? kColXboxGreen : kColWarning);
 
-    const char* qual_label = "Fast (480p, 15 fps)";
-    if (stream_cfg_.video_width >= 640) qual_label = "Sharp (640p, 15 fps)";
-    else if (stream_cfg_.video_fps >= 20) qual_label = "Smooth (480p, 20 fps)";
+    const char* qual_label = "Fast (480x270, 15 fps)";
+    if (stream_cfg_.video_width >= 640) qual_label = "Sharp (640x360, 15 fps)";
+    else if (stream_cfg_.video_fps >= 20) qual_label = "Smooth (480x270, 20 fps)";
 
     std::string rows[7];
     rows[0] = std::string("Send Audio to PC / Headphones : ") + (stream_cfg_.audio_enabled ? "ON  (Playing on PC / OBS)" : "OFF");
@@ -4609,7 +4641,12 @@ void DashboardUI::RenderStreamingOverlay() {
     rows[3] = std::string("PC Address                    : ") + (stream_cfg_.target_ip.empty() ? std::string("Not set  ([Y] Auto-Find  |  [A] Type IP)") : (stream_cfg_.target_ip + "  ([A] Edit  |  [Y] Auto-Find)"));
     rows[4] = "Test Audio Chime Now  [A or X]  (Sends a stereo chime to PC)";
     rows[5] = std::string("Xbox Guide Button Name        : ") + (stream_cfg_.guide_home_branding ? "360Central Home (ON)" : "Stock Xbox Home (OFF)");
-    rows[6] = std::string("In-Game Audio & Guide Plugin  : ") + (stream_plugin2_registered_ ? "Enabled (active inside games)" : "Disabled (press A to enable in launch.ini)");
+    rows[6] = std::string("In-Game Audio & Guide Plugin  : ") +
+              (stream_plugin2_registered_
+                   ? "Enabled (active inside games)"
+                   : (stream_plugin_present_
+                          ? "Disabled (press A to enable in launch.ini)"
+                          : "Not installed (copy 360CentralPlugin.xex to Apps/360Central)"));
 
     for (int i = 0; i < 7; ++i) {
         float iy = my + 126.0f + i * 50.0f;

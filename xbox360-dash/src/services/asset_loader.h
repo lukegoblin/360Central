@@ -54,6 +54,7 @@ public:
     ~AsyncAssetScraper();
 
     void Start(const AssetScraperConfig& cfg);
+    void UpdateConfig(const AssetScraperConfig& cfg);
     void Stop();
 
     // Enqueues a cover fetch if not already cached or previously queued this session

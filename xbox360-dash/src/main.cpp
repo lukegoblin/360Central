@@ -275,7 +275,7 @@ static bool EnsureFirstBootConsoleBackup(
     std::ostringstream os;
     os << "# 360Central Seamless First-Boot Console Snapshot\n";
     os << "# Generated automatically without interrupting dashboard launch.\n";
-    os << "dashboard_version = 1.0.0\n";
+    os << "dashboard_version = 0.0.12\n";
     os << "cpu_temp_c = " << telemetry.cpu_temp_c << "\n";
     os << "gpu_temp_c = " << telemetry.gpu_temp_c << "\n";
     os << "edram_temp_c = " << telemetry.edram_temp_c << "\n";
@@ -815,6 +815,14 @@ int main(int argc, char** argv) {
                         stream_client.Configure(stream_cfg);
                         ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg);
                     }
+                    scraper_cfg.companion_host = bg_ip;
+                    scraper_cfg.companion_port = bg_port;
+                    scraper_cfg.companion_token = settings.companion_token;
+                    if (scraper_cfg.enabled) {
+                        asset_scraper.UpdateConfig(scraper_cfg);
+                        asset_scraper.ResetFailed();
+                        asset_scraper.EnqueueMissingCovers(library.Items(), 64);
+                    }
                     ui.SetCompanionState(companion_status, settings.companion_host, settings.companion_port,
                                          static_cast<int>(pending_wishlist.size()),
                                          "Connected to " + companion_status.badge_text);
@@ -1294,7 +1302,8 @@ int main(int argc, char** argv) {
                         scraper_cfg.companion_port = companion.HttpPort();
                         scraper_cfg.companion_token = companion.Token();
                         if (scraper_cfg.enabled) {
-                            asset_scraper.Start(scraper_cfg);
+                            asset_scraper.UpdateConfig(scraper_cfg);
+                            asset_scraper.ResetFailed();
                             asset_scraper.EnqueueMissingCovers(library.Items(), 64);
                         }
                         companion.FetchStatus(companion_status, perr);
@@ -1593,6 +1602,8 @@ int main(int argc, char** argv) {
                 launch_ini.SetPlugin(2, "");
                 stream_plugin2_reg = false;
                 toast_msg = "Removed 360CentralPlugin.xex from launch.ini plugin2.";
+            } else if (!stream_plugin_present) {
+                toast_msg = "360CentralPlugin.xex not found in Apps/360Central — copy it first before enabling plugin2.";
             } else {
                 std::string prefix = (c360::ToLowerAscii(txbm_cfg.source_drive).find("hdd") == 0) ? "Hdd:" : "Usb:";
                 std::string p2_val = prefix + "\\Apps\\360Central\\360CentralPlugin.xex";
@@ -1738,6 +1749,9 @@ int main(int argc, char** argv) {
                         c360::LoadXbox360TrainerModule(active_trainer, tr_msg, false);
                     }
                 }
+                asset_scraper.Stop();
+                remote_pad.Stop();
+                stream_client.CloseSockets();
                 ftp_server.Stop();
                 c360::LaunchResult lr = c360::LaunchLibraryItem(
                     item_copy, txbm_cfg, self_xex, consoles,
@@ -1745,18 +1759,24 @@ int main(int argc, char** argv) {
                 );
                 if (!lr.ok) {
                     if (settings.ftp_enabled) ftp_server.Start(ftp_cfg);
+                    if (c360::IsNetworkOnline()) remote_pad.Start(c360::kStreamDefaultPadUdpPort);
+                    if (scraper_cfg.enabled) asset_scraper.Start(scraper_cfg);
                     toast_msg = lr.message;
                     toast_timer = 300;
                 }
             }
         }
 
-        // Auto-discover desktop server the first time user opens the PC Companion overlay
+        // Auto-discover desktop server the first time user opens the PC Companion overlay (non-blocking!)
         c360::OverlayMode cur_ov = ui.CurrentOverlay();
         if (cur_ov == c360::OVERLAY_COMPANION && prev_overlay != c360::OVERLAY_COMPANION &&
             !companion_status.connected && discovered_hosts.empty() && c360::IsNetworkOnline()) {
             std::string hint_ip = !settings.companion_host.empty() ? settings.companion_host : stream_cfg.target_ip;
             int hint_port = settings.companion_port > 0 ? settings.companion_port : c360::kCompanionDefaultHttpPort;
+#ifdef __XSDK__
+            boot_comp_probe.Start(hint_ip, hint_port, settings.companion_token, true);
+            ui.SetDiscoveredHosts(discovered_hosts, "Scanning LAN for 360Central Desktop Server...");
+#else
             if (c360::CompanionClient::DiscoverHostsOnLan(
                     discovered_hosts, c360::kCompanionUdpPort, 900, "255.255.255.255", hint_ip, hint_port, true) &&
                 !discovered_hosts.empty()) {
@@ -1771,6 +1791,7 @@ int main(int argc, char** argv) {
                               discovered_hosts[0].name.c_str(), discovered_hosts[0].host_ip.c_str());
                 ui.SetDiscoveredHosts(discovered_hosts, fbuf);
             }
+#endif
         }
         prev_overlay = cur_ov;
 
@@ -1778,7 +1799,7 @@ int main(int argc, char** argv) {
 #ifdef __XSDK__
         if (stream_cfg.video_enabled && !stream_cfg.target_ip.empty()) {
             unsigned int frame_div = static_cast<unsigned int>(stream_cfg.video_fps > 0 ? (60 / stream_cfg.video_fps) : 4);
-            if (frame_div < 4) frame_div = 4;
+            if (frame_div < 3) frame_div = 3;
             if ((loop_frame % frame_div) == 0) {
                 xsdk_vid_cap = &stream_client;
             }

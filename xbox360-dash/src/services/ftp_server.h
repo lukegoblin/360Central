@@ -74,6 +74,8 @@ private:
 
     s64 listen_sock_;
     void* accept_thread_;
+    void* state_mutex_;
+    std::vector<s64> active_client_socks_;
 
     void AcceptLoop();
     void HandleClient(s64 client_sock);

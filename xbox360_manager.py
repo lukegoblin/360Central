@@ -402,11 +402,35 @@ def find_7z_extractor():
 
 
 def _run_cancellable_cmd(cmd, cancel_event=None, timeout=3600):
-    """Run an external command while honoring `cancel_event` and `timeout`."""
+    """Run an external command while honoring `cancel_event` and `timeout`, draining stdout/stderr
+    concurrently so child processes producing >4 KB output never deadlock on full OS pipe buffers.
+    """
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         **_win_no_window_kwargs()
     )
+    out_chunks = []
+    err_chunks = []
+
+    def _drain(stream, sink):
+        if stream is None:
+            return
+        try:
+            for chunk in iter(lambda: stream.read(8192), ''):
+                sink.append(chunk)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
     deadline = time.monotonic() + timeout if timeout else None
     try:
         while True:
@@ -417,23 +441,30 @@ def _run_cancellable_cmd(cmd, cancel_event=None, timeout=3600):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
                 raise InterruptedError('Cancelled by user')
 
             ret = proc.poll()
             if ret is not None:
-                stdout, stderr = proc.communicate()
-                return subprocess.CompletedProcess(cmd, ret, stdout, stderr)
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+                return subprocess.CompletedProcess(cmd, ret, ''.join(out_chunks), ''.join(err_chunks))
 
             if deadline is not None and time.monotonic() > deadline:
                 proc.kill()
-                stdout, stderr = proc.communicate()
-                raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr)
+                proc.wait()
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                raise subprocess.TimeoutExpired(cmd, timeout, output=''.join(out_chunks), stderr=''.join(err_chunks))
 
-            time.sleep(0.25)
+            time.sleep(0.15)
     except BaseException:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
         raise
 
 def sanitize_folder_name(name):
@@ -1901,8 +1932,10 @@ def process_downloaded_file(
                     os.makedirs(dest_folder, exist_ok=True)
                     h_name = os.path.basename(c)
                     dest_header = os.path.join(dest_folder, h_name)
-                    shutil.copy2(c, dest_header)
-                    shutil.copytree(c + '.data', dest_header + '.data', dirs_exist_ok=True)
+                    if os.path.abspath(c) != os.path.abspath(dest_header):
+                        shutil.copy2(c, dest_header)
+                    if os.path.abspath(c + '.data') != os.path.abspath(dest_header + '.data'):
+                        shutil.copytree(c + '.data', dest_header + '.data', dirs_exist_ok=True)
                     result['kept_paths'].append(dest_header)
                     valid_found = True
 
@@ -1912,7 +1945,8 @@ def process_downloaded_file(
                         dest_folder = os.path.join(xbox_content_dir, stfs['title_id'], stfs['content_type_folder'])
                         os.makedirs(dest_folder, exist_ok=True)
                         dest_file = os.path.join(dest_folder, os.path.basename(c))
-                        shutil.copy2(c, dest_file)
+                        if os.path.abspath(c) != os.path.abspath(dest_file):
+                            shutil.copy2(c, dest_file)
                         result['kept_paths'].append(dest_file)
                         valid_found = True
                     else:
@@ -2110,15 +2144,17 @@ def process_downloaded_file(
                         temp_stage = tempfile.mkdtemp(prefix='c360_arc_')
                         try:
                             extracted = extract_input_archive(downloaded_path, temp_stage, cancel_event=cancel_event)
-                            try:
-                                os.remove(downloaded_path)
-                            except OSError:
-                                pass
                             for f in extracted:
                                 if f.lower().endswith('.zip'):
                                     target_f = os.path.join(dest_dir, sanitize_folder_name(os.path.basename(f)))
                                     _move_out(f, target_f)
                                     result['kept_paths'].append(target_f)
+                            kept_abs_n = {os.path.abspath(p) for p in result['kept_paths']}
+                            if os.path.isfile(downloaded_path) and os.path.abspath(downloaded_path) not in kept_abs_n:
+                                try:
+                                    os.remove(downloaded_path)
+                                except OSError:
+                                    pass
                             result['action'] = 'extracted'
                             return result
                         finally:
@@ -2163,17 +2199,18 @@ def process_downloaded_file(
                         if any(os.path.basename(f).lower().endswith(ext) for ext in allowed_extracted)
                     ]
                     if valid_files:
-                        if os.path.isfile(downloaded_path):
-                            try:
-                                os.remove(downloaded_path)
-                            except OSError:
-                                pass
                         for vf in valid_files:
                             target_f = os.path.join(dest_dir, sanitize_folder_name(os.path.basename(vf)))
                             _move_out(vf, target_f)
                             if target_f.lower().endswith('.cue'):
                                 _fix_cue_paths(target_f)
                             result['kept_paths'].append(target_f)
+                        kept_abs_v = {os.path.abspath(p) for p in result['kept_paths']}
+                        if os.path.isfile(downloaded_path) and os.path.abspath(downloaded_path) not in kept_abs_v:
+                            try:
+                                os.remove(downloaded_path)
+                            except OSError:
+                                pass
                         result['action'] = 'extracted'
                         return result
                     if extracted and '.zip' in native_archives:
@@ -2312,12 +2349,6 @@ def process_downloaded_file(
                     return result
 
                 if valid_files:
-                    if os.path.isfile(downloaded_path):
-                        try:
-                            os.remove(downloaded_path)
-                        except OSError:
-                            pass
-
                     # Always place extracted Salvia ROMs FLAT directly inside dest_dir (never create extra game subfolders)
                     placed = _flatten_files_to_dir(
                         valid_files,
@@ -2327,6 +2358,12 @@ def process_downloaded_file(
                         move_fn=_move_out,
                     )
                     result['kept_paths'].extend(placed)
+                    kept_abs_f = {os.path.abspath(p) for p in result['kept_paths']}
+                    if os.path.isfile(downloaded_path) and os.path.abspath(downloaded_path) not in kept_abs_f:
+                        try:
+                            os.remove(downloaded_path)
+                        except OSError:
+                            pass
 
                     result['action'] = 'extracted'
                     if invalid_files:
@@ -3530,6 +3567,45 @@ class FTPTarget:
         ftp = self._connect()
         try:
             return self._list_names(ftp, self._remote_path(rel_dir))
+        finally:
+            try:
+                ftp.quit()
+            except Exception:
+                ftp.close()
+
+    def list_dir(self, rel_dir=''):
+        """Return structured entries [{'name', 'is_dir', 'size'}] for a remote FTP folder."""
+        ftp = self._connect()
+        remote = self._remote_path(rel_dir)
+        entries = []
+        try:
+            lines = []
+            try:
+                ftp.retrlines(f'LIST {remote}', lines.append)
+            except Exception:
+                lines = []
+            for line in lines:
+                parts = line.split(None, 8)
+                if len(parts) >= 9:
+                    name = parts[8].strip()
+                    if not name or name in ('.', '..'):
+                        continue
+                    is_dir = parts[0].startswith('d')
+                    try:
+                        size = int(parts[4]) if not is_dir else 0
+                    except ValueError:
+                        size = 0
+                    entries.append({'name': name, 'is_dir': is_dir, 'size': size})
+            if not entries:
+                for nm in self._list_names(ftp, remote):
+                    if nm and nm not in ('.', '..'):
+                        sz = 0
+                        try:
+                            sz = int(ftp.size(f'{remote.rstrip("/")}/{nm}') or 0)
+                        except Exception:
+                            sz = 1
+                        entries.append({'name': nm, 'is_dir': False, 'size': sz})
+            return entries
         finally:
             try:
                 ftp.quit()
@@ -5332,7 +5408,8 @@ def _format_windows_large_fat32(drive_letter, volume_label='XBOX360', progress_c
         boot[0:3] = b'\xEB\x58\x90'
         boot[3:11] = b'MSDOS5.0'
         struct.pack_into('<HBHBHHBHHHII', boot, 11, bps, spc, reserved, num_fats, 0, 0, 0xF8, 0, 63, 255, 0, total_sectors)
-        struct.pack_into('<IHHIIHH', boot, 36, fat_sectors, 0, 0, 2, 1, 6, 0)
+        # FAT32 Extended BPB (offsets 36..51): FATSz32(4), ExtFlags(2), FSVer(2), RootClus(4), FSInfo(2), BkBootSec(2); bytes 52..63 remain zero
+        struct.pack_into('<IHHIHH', boot, 36, fat_sectors, 0, 0, 2, 1, 6)
         boot[64], boot[66] = 0x80, 0x29
         struct.pack_into('<I', boot, 67, int(time.time()) & 0xFFFFFFFF)
         boot[71:82] = volume_label.ljust(11)[:11].encode('ascii')
@@ -6707,9 +6784,9 @@ def download_latest_dashboard_package(cache_dir, cancel_event=None, progress_cb=
     os.makedirs(cache_dir, exist_ok=True)
     direct_fallback = [
         (
-            'https://github.com/lukegoblin/360Central/releases/download/0.0.11-beta/360Central-Xbox360.zip',
+            'https://github.com/lukegoblin/360Central/releases/download/0.0.12/360Central-Xbox360.zip',
             '360Central-Xbox360.zip',
-            '0.0.11-beta',
+            '0.0.12',
         ),
         (
             'https://github.com/lukegoblin/360Central/releases/latest/download/360Central-Xbox360.zip',
@@ -6718,7 +6795,7 @@ def download_latest_dashboard_package(cache_dir, cancel_event=None, progress_cb=
         ),
     ]
     d_url, d_name, d_tag = _fetch_latest_github_asset(
-        ['lukegoblin/360Central@0.0.11-beta', 'lukegoblin/360Central'],
+        ['lukegoblin/360Central@0.0.12', 'lukegoblin/360Central'],
         asset_hint='360central-xbox360',
         direct_urls=direct_fallback,
         require_hint=True,
@@ -6808,7 +6885,7 @@ def _package_compiled_dashboard_zip(
     dash_cfg = {
         'schema_version': 1,
         'dashboard_name': '360Central',
-        'dashboard_version': '0.0.11-beta',
+        'dashboard_version': '0.0.12',
         'title_id': xex_meta.get('title_id') or '360C0001',
         'built_at_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         'theme': '360central-dark',
@@ -7563,7 +7640,20 @@ def sync_covers_to_target(target, assets_cache_dir, progress_cb=None, cancel_eve
                             full_rom = os.path.join(rroot, rfn)
                             md5_key = 'rom_' + hashlib.md5(full_rom.encode('utf-8')).hexdigest()[:10]
                             title_stem = os.path.splitext(rfn)[0].replace('_', ' ').strip()
-                            for ckey_cand in (sub_folder.lower(),):
+                            sub_lo = sub_folder.lower()
+                            _folder_alias_map = {
+                                'psx': 'ps1', 'megacd': 'sega_cd', 'segacd': 'sega_cd',
+                                'fbneo': 'arcade', 'mame': 'arcade', 'mame2003plus': 'arcade',
+                                'md': 'genesis', 'megadrive': 'genesis', 'sms': 'master_system',
+                                'gg': 'game_gear', 'pce': 'pc_engine', 'ngp': 'neo_geo_pocket',
+                                'neocd': 'neo_geo_cd', 'ws': 'wonderswan', 'wsc': 'wonderswan',
+                                'a2600': 'atari2600', 'a5200': 'atari5200', 'a7800': 'atari7800',
+                            }
+                            ckey_cands = [sub_lo]
+                            mapped_ck = _folder_alias_map.get(sub_lo)
+                            if mapped_ck and mapped_ck not in ckey_cands:
+                                ckey_cands.append(mapped_ck)
+                            for ckey_cand in ckey_cands:
                                 legacy = get_cached_asset_path(ckey_cand, md5_key, 'boxart', assets_cache_dir)
                                 if legacy:
                                     _mirror_console_cover_alias(legacy, ckey_cand, title_stem, 'boxart', assets_cache_dir)

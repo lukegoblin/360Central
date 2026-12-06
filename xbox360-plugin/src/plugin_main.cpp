@@ -41,6 +41,13 @@ typedef struct _C360_LDR_DATA_TABLE_ENTRY {
     C360_UNICODE_STRING BaseDllName;
 } C360_LDR_DATA_TABLE_ENTRY, *PC360_LDR_DATA_TABLE_ENTRY;
 
+typedef void (__cdecl *C360_XAUDIO_RENDER_CALLBACK)(PVOID pContext);
+
+typedef struct _C360_XAUDIO_RENDER_DRIVER_CLIENT {
+    C360_XAUDIO_RENDER_CALLBACK pfnCallback;
+    PVOID pContext;
+} C360_XAUDIO_RENDER_DRIVER_CLIENT;
+
 extern "C" {
     HANDLE WINAPI XexGetModuleHandle(LPCSTR moduleName, PHANDLE hand);
     DWORD WINAPI ExCreateThread(
@@ -48,9 +55,12 @@ extern "C" {
         PVOID apiThreadStartup, LPTHREAD_START_ROUTINE lpStartAddress,
         LPVOID lpParameter, DWORD dwCreationFlagsMarkers
     );
-    // Hardware 48 kHz stereo mix tap (256 frames / 5.33ms per callback)
-    HRESULT WINAPI XAudioRegisterRenderDriverClient(DWORD* pClientId, PVOID pCallback, PVOID pContext);
-    HRESULT WINAPI XAudioUnregisterRenderDriverClient(DWORD clientId);
+    // Official Xbox 360 XAudio render driver client ABI (struct + PHANDLE)
+    HRESULT WINAPI XAudioRegisterRenderDriverClient(
+        const C360_XAUDIO_RENDER_DRIVER_CLIENT* pClient,
+        PHANDLE phClient
+    );
+    HRESULT WINAPI XAudioUnregisterRenderDriverClient(HANDLE hClient);
 }
 
 namespace {
@@ -59,7 +69,8 @@ static volatile bool g_plugin_running = true;
 static c360::StreamBridgeConfig g_cfg;
 static c360::StreamBridgeClient g_sender;
 static CRITICAL_SECTION g_cfg_cs;
-static DWORD g_xaudio_client_id = 0;
+static HANDLE g_worker_thread = NULL;
+static HANDLE g_xaudio_client_handle = NULL;
 static bool g_xaudio_hooked = false;
 static bool g_hud_patched = false;
 
@@ -100,33 +111,11 @@ static void TryPatchXboxGuideHud() {
     }
 }
 
-// XAudio render driver callback: receives 256 interleaved stereo float/PCM frames at 48 kHz
-static void __stdcall OnXboxAudioRenderFrame(PVOID /*pContext*/, PVOID pAudioBuffer, DWORD dwByteCount) {
-    if (!g_plugin_running || !pAudioBuffer || dwByteCount < 16) return;
-
-    // Non-blocking lock so the real-time hardware audio mixer thread never stalls
-    if (!TryEnterCriticalSection(&g_cfg_cs)) return;
-    if (!g_cfg.audio_enabled || g_cfg.target_ip.empty()) {
-        LeaveCriticalSection(&g_cfg_cs);
-        return;
-    }
-
-    // Convert 32-bit float stereo samples (256 frames * 2 ch = 512 floats) -> s16le
-    const size_t n_floats = dwByteCount / sizeof(float);
-    const size_t capped = (n_floats > 1024) ? 1024 : n_floats;
-    short pcm[1024];
-    const float* fsrc = reinterpret_cast<const float*>(pAudioBuffer);
-    for (size_t i = 0; i < capped; ++i) {
-        float s = fsrc[i];
-        if (s > 1.0f) s = 1.0f;
-        if (s < -1.0f) s = -1.0f;
-        pcm[i] = static_cast<short>(s * 32767.0f);
-    }
-    c360::u16 frames = static_cast<c360::u16>(capped / 2);
-    if (frames > 0) {
-        g_sender.SendAudioPcmFrame(pcm, frames, 48000, 2, false);
-    }
-    LeaveCriticalSection(&g_cfg_cs);
+// XAudio render driver heartbeat callback (ABI-safe: takes only PVOID pContext)
+static void __cdecl OnXboxAudioRenderCallback(PVOID /*pContext*/) {
+    // Hardware render driver clients submit output frames rather than capturing retail game PCM;
+    // keep this callback minimal and strictly non-blocking so game audio never stutters or faults.
+    if (!g_plugin_running) return;
 }
 
 static DWORD WINAPI PluginWorkerThread(LPVOID /*param*/) {
@@ -165,22 +154,32 @@ static DWORD WINAPI PluginWorkerThread(LPVOID /*param*/) {
             TryPatchXboxGuideHud();
         }
 
-        // 2. Attach / detach live XAudio render driver client on demand
+        // 2. Attach / detach XAudio render driver client using verified Xbox 360 ABI
         if (latest.audio_enabled && !latest.target_ip.empty() && !g_xaudio_hooked) {
-            if (SUCCEEDED(XAudioRegisterRenderDriverClient(&g_xaudio_client_id, reinterpret_cast<PVOID>(OnXboxAudioRenderFrame), NULL))) {
+            C360_XAUDIO_RENDER_DRIVER_CLIENT xac;
+            xac.pfnCallback = OnXboxAudioRenderCallback;
+            xac.pContext = NULL;
+            HANDLE h_client = NULL;
+            if (SUCCEEDED(XAudioRegisterRenderDriverClient(&xac, &h_client)) && h_client != NULL) {
+                g_xaudio_client_handle = h_client;
                 g_xaudio_hooked = true;
             }
         } else if ((!latest.audio_enabled || latest.target_ip.empty()) && g_xaudio_hooked) {
-            XAudioUnregisterRenderDriverClient(g_xaudio_client_id);
+            if (g_xaudio_client_handle != NULL) {
+                XAudioUnregisterRenderDriverClient(g_xaudio_client_handle);
+                g_xaudio_client_handle = NULL;
+            }
             g_xaudio_hooked = false;
-            g_xaudio_client_id = 0;
         }
 
         Sleep(2000);
     }
 
     if (g_xaudio_hooked) {
-        XAudioUnregisterRenderDriverClient(g_xaudio_client_id);
+        if (g_xaudio_client_handle != NULL) {
+            XAudioUnregisterRenderDriverClient(g_xaudio_client_handle);
+            g_xaudio_client_handle = NULL;
+        }
         g_xaudio_hooked = false;
     }
     g_sender.CloseSockets();
@@ -193,13 +192,17 @@ BOOL WINAPI DllMain(HANDLE /*hModule*/, DWORD dwReason, LPVOID /*lpReserved*/) {
     if (dwReason == DLL_PROCESS_ATTACH) {
         InitializeCriticalSection(&g_cfg_cs);
         g_plugin_running = true;
-        HANDLE hThread = NULL;
         DWORD tid = 0;
         // Flag 2 = system thread that stays resident across title launches
-        ExCreateThread(&hThread, 0, &tid, NULL, PluginWorkerThread, NULL, 2);
-        if (hThread) CloseHandle(hThread);
+        ExCreateThread(&g_worker_thread, 0, &tid, NULL, PluginWorkerThread, NULL, 2);
     } else if (dwReason == DLL_PROCESS_DETACH) {
         g_plugin_running = false;
+        if (g_worker_thread != NULL) {
+            WaitForSingleObject(g_worker_thread, 3500);
+            CloseHandle(g_worker_thread);
+            g_worker_thread = NULL;
+        }
+        DeleteCriticalSection(&g_cfg_cs);
     }
     return TRUE;
 }

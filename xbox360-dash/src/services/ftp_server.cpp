@@ -31,11 +31,13 @@ static inline void CloseFtpSocket(FtpSocket s) { if (s != INVALID_SOCKET) closes
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 #ifdef __XSDK__
 #include "xsdk/log.h"
 #include "xsdk/net.h"
+#include "xsdk/thread.h"
 #endif
 typedef int       FtpSocket;
 typedef socklen_t FtpSockLen;
@@ -162,6 +164,53 @@ static bool ParsePortCommand(const std::string& arg, u32& out_ip_net_order, u16&
     return out_port_host > 0;
 }
 
+static u64 ParseU64Decimal(const std::string& s) {
+    u64 val = 0ULL;
+    size_t i = 0;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+        u64 d = static_cast<u64>(s[i] - '0');
+        if (val > (18446744073709551615ULL - d) / 10ULL) break;
+        val = val * 10ULL + d;
+        ++i;
+    }
+    return val;
+}
+
+class FtpMutexGuard {
+public:
+    explicit FtpMutexGuard(void* m) : m_(m) {
+        if (!m_) return;
+#if defined(_XBOX) || defined(_WIN32)
+        EnterCriticalSection(static_cast<CRITICAL_SECTION*>(m_));
+#else
+        pthread_mutex_lock(static_cast<pthread_mutex_t*>(m_));
+#endif
+    }
+    ~FtpMutexGuard() {
+        if (!m_) return;
+#if defined(_XBOX) || defined(_WIN32)
+        LeaveCriticalSection(static_cast<CRITICAL_SECTION*>(m_));
+#else
+        pthread_mutex_unlock(static_cast<pthread_mutex_t*>(m_));
+#endif
+    }
+private:
+    void* m_;
+    FtpMutexGuard(const FtpMutexGuard&);
+    FtpMutexGuard& operator=(const FtpMutexGuard&);
+};
+
+static void FtpSleepMs(int ms) {
+#if defined(_XBOX) || defined(_WIN32)
+    Sleep(static_cast<DWORD>(ms));
+#elif defined(__XSDK__)
+    xsdk_thread_sleep(static_cast<uint32_t>(ms));
+#else
+    usleep(static_cast<useconds_t>(ms * 1000));
+#endif
+}
+
 } // namespace
 
 FtpServer::FtpServer()
@@ -171,13 +220,37 @@ FtpServer::FtpServer()
       active_clients_(0),
       total_bytes_(0),
       listen_sock_(static_cast<s64>(kInvalidSock)),
-      accept_thread_(NULL) {}
+      accept_thread_(NULL),
+      state_mutex_(NULL) {
+#if defined(_XBOX) || defined(_WIN32)
+    CRITICAL_SECTION* cs = new CRITICAL_SECTION;
+    InitializeCriticalSection(cs);
+    state_mutex_ = cs;
+#else
+    pthread_mutex_t* pm = new pthread_mutex_t;
+    pthread_mutex_init(pm, NULL);
+    state_mutex_ = pm;
+#endif
+}
 
 FtpServer::~FtpServer() {
     Stop();
+    if (state_mutex_) {
+#if defined(_XBOX) || defined(_WIN32)
+        CRITICAL_SECTION* cs = static_cast<CRITICAL_SECTION*>(state_mutex_);
+        DeleteCriticalSection(cs);
+        delete cs;
+#else
+        pthread_mutex_t* pm = static_cast<pthread_mutex_t*>(state_mutex_);
+        pthread_mutex_destroy(pm);
+        delete pm;
+#endif
+        state_mutex_ = NULL;
+    }
 }
 
 void FtpServer::SetMountsFromDrives(const std::vector<MountedDriveInfo>& drives) {
+    FtpMutexGuard g(state_mutex_);
     mounts_.clear();
     for (size_t i = 0; i < drives.size(); ++i) {
         if (!drives[i].available) continue;
@@ -195,6 +268,7 @@ void FtpServer::SetMountsFromDrives(const std::vector<MountedDriveInfo>& drives)
 }
 
 void FtpServer::SetVirtualMounts(const std::vector<FtpVirtualMount>& mounts) {
+    FtpMutexGuard g(state_mutex_);
     mounts_ = mounts;
 }
 
@@ -261,6 +335,7 @@ bool FtpServer::ResolveVirtualPath(
     std::string rel_seg = (slash2 == std::string::npos) ? "" : norm.substr(slash2 + 1);
 
     std::string dev_lo = ToLowerAscii(dev_seg);
+    FtpMutexGuard g(state_mutex_);
     for (size_t i = 0; i < mounts_.size(); ++i) {
         if (ToLowerAscii(mounts_[i].name) == dev_lo) {
             out_read_only = mounts_[i].read_only;
@@ -311,7 +386,7 @@ bool FtpServer::Start(const FtpServerConfig& cfg) {
         FtpSocket cand = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 #ifdef __XSDK__
         if (cand == kInvalidSock) {
-            EnsureXsdkInsecureSocketsReady(true);
+            EnsureXsdkInsecureSocketsReady(false);
             cand = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         }
 #endif
@@ -459,6 +534,31 @@ void FtpServer::Stop() {
 #endif
         accept_thread_ = NULL;
     }
+
+    // Wake and close any active client control sockets so client threads exit cleanly before teardown
+    {
+        FtpMutexGuard g(state_mutex_);
+        for (size_t i = 0; i < active_client_socks_.size(); ++i) {
+            FtpSocket cs = static_cast<FtpSocket>(active_client_socks_[i]);
+            if (cs != kInvalidSock) {
+#if !defined(_XBOX) && !defined(_WIN32)
+                shutdown(cs, SHUT_RDWR);
+#else
+                shutdown(cs, SD_BOTH);
+#endif
+            }
+        }
+    }
+    for (int wait_i = 0; wait_i < 150; ++wait_i) {
+        int remaining = 0;
+        {
+            FtpMutexGuard g(state_mutex_);
+            remaining = active_clients_;
+        }
+        if (remaining <= 0) break;
+        FtpSleepMs(10);
+    }
+
     running_ = false;
     bound_port_ = 0;
 }
@@ -510,7 +610,12 @@ void FtpServer::AcceptLoop() {
         }
 
         // Cap simultaneous FTP clients to protect Xbox 360 memory budget
-        if (active_clients_ >= 4) {
+        int cur_clients = 0;
+        {
+            FtpMutexGuard g(state_mutex_);
+            cur_clients = active_clients_;
+        }
+        if (cur_clients >= 4) {
             SendLine(cli, "421 Too many simultaneous connections; try again shortly.");
             CloseFtpSocket(cli);
             continue;
@@ -543,7 +648,11 @@ void FtpServer::AcceptLoop() {
 
 void FtpServer::HandleClient(s64 client_sock_raw) {
     FtpSocket ctrl = static_cast<FtpSocket>(client_sock_raw);
-    ++active_clients_;
+    {
+        FtpMutexGuard g(state_mutex_);
+        ++active_clients_;
+        active_client_socks_.push_back(client_sock_raw);
+    }
 
     bool authed = false;
     std::string pending_user;
@@ -578,7 +687,8 @@ void FtpServer::HandleClient(s64 client_sock_raw) {
             SendLine(ctrl, "215 UNIX Type: L8");
             continue;
         } else if (cmd == "FEAT") {
-            SendAll(ctrl, "211-Features:\r\n SIZE\r\n REST STREAM\r\n UTF8\r\n PASV\r\n211 End\r\n", 64);
+            static const char kFeat[] = "211-Features:\r\n SIZE\r\n REST STREAM\r\n UTF8\r\n PASV\r\n211 End\r\n";
+            SendAll(ctrl, kFeat, sizeof(kFeat) - 1);
             continue;
         } else if (cmd == "OPTS") {
             SendLine(ctrl, "200 OK.");
@@ -629,7 +739,7 @@ void FtpServer::HandleClient(s64 client_sock_raw) {
             cwd = NormalizeVirtualPath(cwd, "..");
             SendLine(ctrl, "250 Directory changed to " + cwd);
         } else if (cmd == "REST") {
-            rest_offset = static_cast<u64>(std::strtoul(arg.c_str(), NULL, 10));
+            rest_offset = ParseU64Decimal(arg);
             SendLine(ctrl, "350 Restart position accepted.");
         } else if (cmd == "SIZE") {
             std::string vpath = NormalizeVirtualPath(cwd, arg);
@@ -637,7 +747,8 @@ void FtpServer::HandleClient(s64 client_sock_raw) {
             bool is_vr = false, ro = false;
             if (ResolveVirtualPath(vpath, local_p, is_vr, ro) && !is_vr && FileExists(local_p)) {
                 std::ifstream ifs(local_p.c_str(), std::ios::in | std::ios::binary | std::ios::ate);
-                u64 sz = ifs.is_open() ? static_cast<u64>(ifs.tellg()) : 0ULL;
+                std::streampos pos = ifs.is_open() ? ifs.tellg() : static_cast<std::streampos>(0);
+                u64 sz = (ifs.is_open() && pos > 0) ? static_cast<u64>(pos) : 0ULL;
                 char buf[64];
                 C360_SNPRINTF(buf, sizeof(buf), "213 " C360_PRIu64, static_cast<u64>(sz));
                 SendLine(ctrl, buf);
@@ -814,6 +925,15 @@ void FtpServer::HandleClient(s64 client_sock_raw) {
             FtpSocket data_sock = kInvalidSock;
             if (pasv_listen != kInvalidSock) {
                 SendLine(ctrl, "150 Opening binary mode data connection.");
+#if defined(_XBOX) || defined(_WIN32)
+                DWORD accept_ms = 10000;
+                setsockopt(pasv_listen, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&accept_ms), sizeof(accept_ms));
+#else
+                struct timeval accept_tv;
+                accept_tv.tv_sec = 10;
+                accept_tv.tv_usec = 0;
+                setsockopt(pasv_listen, SOL_SOCKET, SO_RCVTIMEO, &accept_tv, sizeof(accept_tv));
+#endif
                 sockaddr_in daddr;
                 FtpSockLen dlen = sizeof(daddr);
                 data_sock = accept(pasv_listen, reinterpret_cast<sockaddr*>(&daddr), &dlen);
@@ -848,11 +968,16 @@ void FtpServer::HandleClient(s64 client_sock_raw) {
             if (cmd == "NLST" || cmd == "LIST") {
                 std::ostringstream payload;
                 if (is_vr) {
-                    for (size_t i = 0; i < mounts_.size(); ++i) {
+                    std::vector<FtpVirtualMount> mounts_snap;
+                    {
+                        FtpMutexGuard g(state_mutex_);
+                        mounts_snap = mounts_;
+                    }
+                    for (size_t i = 0; i < mounts_snap.size(); ++i) {
                         if (cmd == "NLST") {
-                            payload << mounts_[i].name << "\r\n";
+                            payload << mounts_snap[i].name << "\r\n";
                         } else {
-                            payload << FormatUnixListLine(mounts_[i].name, true, 0);
+                            payload << FormatUnixListLine(mounts_snap[i].name, true, 0);
                         }
                     }
                 } else if (DirExists(local_p)) {
@@ -867,7 +992,8 @@ void FtpServer::HandleClient(s64 client_sock_raw) {
                     }
                 } else if (FileExists(local_p)) {
                     std::ifstream ifs(local_p.c_str(), std::ios::in | std::ios::binary | std::ios::ate);
-                    u64 sz = ifs.is_open() ? static_cast<u64>(ifs.tellg()) : 0ULL;
+                    std::streampos pos = ifs.is_open() ? ifs.tellg() : static_cast<std::streampos>(0);
+                    u64 sz = (ifs.is_open() && pos > 0) ? static_cast<u64>(pos) : 0ULL;
                     if (cmd == "NLST") {
                         payload << BaseName(local_p) << "\r\n";
                     } else {
@@ -887,6 +1013,7 @@ void FtpServer::HandleClient(s64 client_sock_raw) {
                         ifs.seekg(static_cast<std::streamoff>(rest_offset), std::ios::beg);
                     }
                     std::vector<char> buf(65536);
+                    u64 local_bytes = 0ULL;
                     while (ifs.good()) {
                         ifs.read(&buf[0], static_cast<std::streamsize>(buf.size()));
                         std::streamsize got = ifs.gcount();
@@ -895,19 +1022,32 @@ void FtpServer::HandleClient(s64 client_sock_raw) {
                                 xfer_ok = false;
                                 break;
                             }
-                            total_bytes_ += static_cast<u64>(got);
+                            local_bytes += static_cast<u64>(got);
                         }
+                    }
+                    if (local_bytes > 0) {
+                        FtpMutexGuard g(state_mutex_);
+                        total_bytes_ += local_bytes;
                     }
                 }
                 rest_offset = 0;
             } else if (cmd == "STOR") {
                 std::string parent = DirName(local_p);
                 if (!parent.empty()) EnsureDir(parent);
-                std::ofstream ofs(local_p.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+                std::fstream ofs;
+                if (rest_offset > 0 && FileExists(local_p)) {
+                    ofs.open(local_p.c_str(), std::ios::in | std::ios::out | std::ios::binary);
+                    if (ofs.is_open()) {
+                        ofs.seekp(static_cast<std::streamoff>(rest_offset), std::ios::beg);
+                    }
+                } else {
+                    ofs.open(local_p.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+                }
                 if (!ofs.is_open()) {
                     xfer_ok = false;
                 } else {
                     std::vector<char> buf(65536);
+                    u64 local_bytes = 0ULL;
                     for (;;) {
                         int n = static_cast<int>(recv(data_sock, &buf[0], static_cast<int>(buf.size()), 0));
                         if (n < 0) {
@@ -920,10 +1060,14 @@ void FtpServer::HandleClient(s64 client_sock_raw) {
                             xfer_ok = false;
                             break;
                         }
-                        total_bytes_ += static_cast<u64>(n);
+                        local_bytes += static_cast<u64>(n);
                     }
                     ofs.flush();
                     if (!ofs.good()) xfer_ok = false;
+                    if (local_bytes > 0) {
+                        FtpMutexGuard g(state_mutex_);
+                        total_bytes_ += local_bytes;
+                    }
                 }
                 rest_offset = 0;
             }
@@ -950,7 +1094,17 @@ void FtpServer::HandleClient(s64 client_sock_raw) {
         CloseFtpSocket(pasv_listen);
     }
     CloseFtpSocket(ctrl);
-    --active_clients_;
+    {
+        FtpMutexGuard g(state_mutex_);
+        for (size_t i = 0; i < active_client_socks_.size(); ++i) {
+            if (active_client_socks_[i] == client_sock_raw) {
+                active_client_socks_[i] = active_client_socks_.back();
+                active_client_socks_.pop_back();
+                break;
+            }
+        }
+        --active_clients_;
+    }
 }
 
 } // namespace c360

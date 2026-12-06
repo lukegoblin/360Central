@@ -682,6 +682,15 @@ void AsyncAssetScraper::Start(const AssetScraperConfig& cfg) {
 #endif
 }
 
+void AsyncAssetScraper::UpdateConfig(const AssetScraperConfig& cfg) {
+    impl_->Lock();
+    impl_->cfg = cfg;
+    impl_->Unlock();
+    if (cfg.enabled && !impl_->running) {
+        Start(cfg);
+    }
+}
+
 void AsyncAssetScraper::Stop() {
     impl_->stop_requested = true;
 #if defined(_XBOX) || defined(_WIN32)

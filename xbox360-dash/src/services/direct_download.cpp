@@ -1,4 +1,8 @@
 #include "direct_download.h"
+#ifdef C360_HAS_CURL
+#include "services/title_updates.h"
+#include <curl/curl.h>
+#endif
 
 #include <cctype>
 #include <cstdio>
@@ -82,6 +86,7 @@ static std::string UrlEncodePathSegment(const std::string& s) {
     return out;
 }
 
+#ifndef C360_HAS_CURL
 static bool ParseUrl(
     const std::string& url,
     bool& out_https,
@@ -219,6 +224,55 @@ static bool ExtractHeaderValue(const std::string& headers, const std::string& ke
     }
     return false;
 }
+#endif // !C360_HAS_CURL
+
+#ifdef C360_HAS_CURL
+struct DirectCurlStreamCtx {
+    std::ofstream* ofs;
+    DirectDownloadProgress* prog;
+    DirectDownloadProgressFn progress_cb;
+    void* user_ctx;
+    const volatile bool* cancel_flag;
+    u64 max_bytes;
+    bool overflow;
+    bool cancelled;
+    bool write_failed;
+    u64 last_cb_bytes;
+};
+
+static size_t DirectCurlWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    DirectCurlStreamCtx* ctx = reinterpret_cast<DirectCurlStreamCtx*>(userdata);
+    size_t n = size * nmemb;
+    if (!ctx || !ctx->ofs || !ctx->prog) return 0;
+    if (ctx->cancel_flag && *ctx->cancel_flag) {
+        ctx->cancelled = true;
+        return 0;
+    }
+    if (ctx->prog->bytes_done + static_cast<u64>(n) > ctx->max_bytes) {
+        ctx->overflow = true;
+        return 0;
+    }
+    ctx->ofs->write(ptr, static_cast<std::streamsize>(n));
+    if (!ctx->ofs->good()) {
+        ctx->write_failed = true;
+        return 0;
+    }
+    ctx->prog->bytes_done += static_cast<u64>(n);
+    if (ctx->progress_cb && (ctx->prog->bytes_done - ctx->last_cb_bytes >= 65536ULL)) {
+        ctx->last_cb_bytes = ctx->prog->bytes_done;
+        ctx->progress_cb(*ctx->prog, ctx->user_ctx);
+    }
+    return n;
+}
+
+static int DirectCurlSockOptCb(void* userdata, curl_socket_t fd, curlsocktype purpose) {
+    (void)userdata;
+    (void)purpose;
+    const int rcv = 255 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+    return CURL_SOCKOPT_OK;
+}
+#endif
 
 } // namespace
 
@@ -331,7 +385,7 @@ std::string BuildArchiveDownloadUrl(
 DirectRetroDownloader::DirectRetroDownloader() : cancel_requested_(false) {}
 
 bool DirectRetroDownloader::HasNativeTlsSupport() {
-#ifdef C360_USE_MBEDTLS
+#if defined(C360_USE_MBEDTLS) || defined(C360_HAS_CURL)
     return true;
 #else
     return false;
@@ -347,6 +401,98 @@ bool DirectRetroDownloader::StreamHttpUrlToFile(
     void* user_ctx,
     int redirect_depth
 ) {
+#ifdef C360_HAS_CURL
+    (void)redirect_depth;
+    InitHttpSubsystem();
+    std::string parent_dir = DirName(part_path);
+    if (!parent_dir.empty()) EnsureDir(parent_dir);
+
+    std::ofstream ofs(part_path.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        prog.error = "Cannot create destination file: " + part_path;
+        return false;
+    }
+
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        ofs.close();
+        DeleteFilePath(part_path);
+        prog.error = "curl_easy_init() failed";
+        return false;
+    }
+
+    DirectCurlStreamCtx ctx;
+    ctx.ofs = &ofs;
+    ctx.prog = &prog;
+    ctx.progress_cb = progress_cb;
+    ctx.user_ctx = user_ctx;
+    ctx.cancel_flag = &cancel_requested_;
+    ctx.max_bytes = max_bytes;
+    ctx.overflow = false;
+    ctx.cancelled = false;
+    ctx.write_failed = false;
+    ctx.last_cb_bytes = 0ULL;
+
+    char err_buf[CURL_ERROR_SIZE];
+    err_buf[0] = '\0';
+
+    prog.bytes_done = 0;
+    prog.stage = "Downloading...";
+    if (progress_cb) progress_cb(prog, user_ctx);
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "360Central-Xbox360/0.12");
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 15000L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 25L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, DirectCurlWriteCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+    curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, DirectCurlSockOptCb);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, err_buf);
+
+    CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_easy_cleanup(curl);
+
+    ofs.flush();
+    ofs.close();
+
+    if (ctx.cancelled) {
+        DeleteFilePath(part_path);
+        prog.error = "Download cancelled.";
+        return false;
+    }
+    if (ctx.overflow) {
+        DeleteFilePath(part_path);
+        prog.error = "File exceeds standalone 150 MB safety limit; save to PC Wishlist instead.";
+        return false;
+    }
+    if (ctx.write_failed) {
+        DeleteFilePath(part_path);
+        prog.error = "Disk write failed (check free space on destination drive).";
+        return false;
+    }
+    if (res != CURLE_OK) {
+        DeleteFilePath(part_path);
+        prog.error = err_buf[0] ? std::string(err_buf) : std::string(curl_easy_strerror(res));
+        return false;
+    }
+    if (http_code < 200 || http_code >= 300 || prog.bytes_done == 0) {
+        DeleteFilePath(part_path);
+        char code_buf[64];
+        C360_SNPRINTF(code_buf, sizeof(code_buf), "Download failed (HTTP %ld).", http_code);
+        prog.error = code_buf;
+        return false;
+    }
+    return true;
+#else
     if (redirect_depth > 4) {
         prog.error = "Too many HTTP redirects while downloading ROM.";
         return false;
@@ -648,6 +794,7 @@ bool DirectRetroDownloader::StreamHttpUrlToFile(
         return false;
     }
     return true;
+#endif // C360_HAS_CURL
 }
 
 bool DirectRetroDownloader::DownloadRom(
@@ -689,7 +836,13 @@ bool DirectRetroDownloader::DownloadRom(
 
     std::string dest_drive = !req.dest_drive.empty() ? req.dest_drive : txbm.source_drive;
     std::string final_path = BuildStandaloneRomDestination(dest_drive, txbm, req.console_key, req.filename, consoles);
-    std::string part_path = final_path + ".part";
+    // Keep temp .part filename within FATX 42-char limit on internal Hdd*: drives
+    std::string final_parent = DirName(final_path);
+    std::string final_base = BaseName(final_path);
+    if (ToLowerAscii(dest_drive).compare(0, 3, "hdd") == 0 && final_base.size() > 36) {
+        final_base = final_base.substr(0, 36);
+    }
+    std::string part_path = JoinPath(final_parent, final_base + ".part");
     out_result.dest_path = final_path;
 
     // 3. Stream directly to disk with atomic rename on completion
@@ -700,8 +853,8 @@ bool DirectRetroDownloader::DownloadRom(
         return false;
     }
 
-#if defined(_XBOX) || defined(_WIN32)
     if (FileExists(final_path)) DeleteFilePath(final_path);
+#if defined(_XBOX) || defined(_WIN32)
     bool moved = (MoveFileA(part_path.c_str(), final_path.c_str()) != 0);
 #else
     bool moved = (std::rename(part_path.c_str(), final_path.c_str()) == 0);

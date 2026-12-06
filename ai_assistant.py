@@ -101,10 +101,13 @@ def _build_headers(api_key=''):
 def list_available_models(base_url, api_key='', timeout=15):
     """Query `GET <base_url>/models` to test connectivity and return available model IDs."""
     norm_url = normalize_base_url(base_url)
-    resp = requests.get(f'{norm_url}/models', headers=_build_headers(api_key), timeout=timeout)
-    if not resp.ok:
-        raise RuntimeError(_extract_http_error(resp))
-    payload = resp.json()
+    with requests.get(f'{norm_url}/models', headers=_build_headers(api_key), timeout=timeout) as resp:
+        if not resp.ok:
+            raise RuntimeError(_extract_http_error(resp))
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise RuntimeError(f'AI server returned invalid JSON from /models: {exc}')
 
     models = []
     raw_list = payload.get('data') if isinstance(payload, dict) else payload
@@ -780,10 +783,14 @@ def _stream_chat_completion(chat_url, headers, payload, timeout, cancel_event=No
         resp.close()
         non_stream = dict(stream_payload)
         non_stream['stream'] = False
-        resp = requests.post(chat_url, headers=headers, json=non_stream, timeout=timeout)
-        if not resp.ok:
-            raise RuntimeError(_extract_http_error(resp))
-        return _parse_non_stream_choice(resp.json(), on_stream=on_stream)
+        with requests.post(chat_url, headers=headers, json=non_stream, timeout=timeout) as ns_resp:
+            if not ns_resp.ok:
+                raise RuntimeError(_extract_http_error(ns_resp))
+            try:
+                ns_data = ns_resp.json()
+            except ValueError as exc:
+                raise RuntimeError(f'AI server returned invalid JSON: {exc}')
+            return _parse_non_stream_choice(ns_data, on_stream=on_stream)
 
     if not resp.ok:
         err_msg = _extract_http_error(resp)
@@ -846,7 +853,15 @@ def _stream_chat_completion(chat_url, headers, payload, timeout, cancel_event=No
                 for tcd in tc_deltas:
                     if not isinstance(tcd, dict):
                         continue
-                    idx = tcd.get('index', len(tool_calls_by_idx))
+                    raw_idx = tcd.get('index')
+                    if isinstance(raw_idx, int):
+                        idx = raw_idx
+                    elif tcd.get('id'):
+                        idx = len(tool_calls_by_idx)
+                    elif tool_calls_by_idx:
+                        idx = max(tool_calls_by_idx.keys())
+                    else:
+                        idx = 0
                     slot = tool_calls_by_idx.setdefault(idx, {
                         'id': '',
                         'type': 'function',
@@ -860,8 +875,12 @@ def _stream_chat_completion(chat_url, headers, payload, timeout, cancel_event=No
                     if isinstance(fn, dict):
                         if fn.get('name'):
                             slot['function']['name'] += str(fn['name'])
-                        if fn.get('arguments'):
-                            slot['function']['arguments'] += str(fn['arguments'])
+                        if fn.get('arguments') is not None:
+                            arg_chunk = fn['arguments']
+                            if isinstance(arg_chunk, (dict, list)):
+                                slot['function']['arguments'] += json.dumps(arg_chunk, ensure_ascii=False)
+                            else:
+                                slot['function']['arguments'] += str(arg_chunk)
 
             if changed and on_stream:
                 now = time.monotonic()
@@ -1036,14 +1055,17 @@ def run_ai_agent(
             fn_obj = tc.get('function') or {}
             fn_name = str(fn_obj.get('name') or '').strip()
             raw_args = fn_obj.get('arguments')
+            arg_parse_err = ''
             if isinstance(raw_args, str):
                 try:
                     parsed_args = json.loads(raw_args) if raw_args.strip() else {}
                     if isinstance(parsed_args, str):
                         parsed_args = json.loads(parsed_args)
                     if not isinstance(parsed_args, dict):
+                        arg_parse_err = f'Tool `{fn_name}` arguments must be a JSON object.'
                         parsed_args = {}
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as exc:
+                    arg_parse_err = f'Invalid JSON arguments for tool `{fn_name}`: {exc}'
                     parsed_args = {}
             elif isinstance(raw_args, dict):
                 parsed_args = raw_args
@@ -1054,7 +1076,9 @@ def run_ai_agent(
             t0 = time.monotonic()
 
             handler = tool_handlers.get(fn_name)
-            if not handler:
+            if arg_parse_err:
+                tool_result = {'error': arg_parse_err}
+            elif not handler:
                 tool_result = {'error': f'Unknown tool: {fn_name}'}
             else:
                 try:
@@ -1132,7 +1156,7 @@ def _summarize_tool_result(fn_name, res):
     if 'error' in res:
         return f"{fn_name} failed: {res['error']}"
     if fn_name == 'search_archive':
-        return f"Found {res.get('total', 0):,} IA results (showing {len(res.get('items', []))})"
+        return f"Found {int(res.get('total') or 0):,} IA results (showing {len(res.get('items') or [])})"
     if fn_name == 'inspect_archive_files':
         inner_note = f" (+{res.get('inner_pack_matches', 0)} inside pack(s))" if res.get('inner_pack_matches') else ''
         return f"Inspected {res.get('identifier', '')}: {res.get('matched_count', 0)} playable files{inner_note}"

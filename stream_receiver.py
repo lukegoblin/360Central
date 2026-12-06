@@ -174,6 +174,7 @@ class StreamReceiverManager:
         self._video_thread = None
         self._video_bound_port = 0
         self._video_error = ""
+        self._video_clients = set()
 
         # Live telemetry
         self._audio_packets = 0
@@ -217,7 +218,9 @@ class StreamReceiverManager:
                 self._audio_port = int(audio_port)
             if video_port is not None:
                 self._video_port = int(video_port)
-            self._stop.clear()
+            # Fresh per-generation stop event so rapid stop()/start() cannot resurrect old client threads
+            self._stop = threading.Event()
+            stop_ev = self._stop
             self._audio_error = ""
             self._video_error = ""
 
@@ -266,22 +269,24 @@ class StreamReceiverManager:
             self._running = True
             if self._audio_sock is not None:
                 self._audio_thread = threading.Thread(
-                    target=self._audio_loop, name="Xbox360AudioRx", daemon=True
+                    target=self._audio_loop, args=(stop_ev,), name="Xbox360AudioRx", daemon=True
                 )
                 self._audio_thread.start()
             if self._video_sock is not None:
                 self._video_thread = threading.Thread(
-                    target=self._video_accept_loop, name="Xbox360VideoRx", daemon=True
+                    target=self._video_accept_loop, args=(stop_ev,), name="Xbox360VideoRx", daemon=True
                 )
                 self._video_thread.start()
             return self.get_status()
 
     def stop(self):
-        self._stop.set()
         with self._lock:
+            self._stop.set()
             self._running = False
             asock = self._audio_sock
             vsock = self._video_sock
+            clients = list(self._video_clients)
+            self._video_clients.clear()
             self._audio_sock = None
             self._video_sock = None
             self._audio_bound_port = 0
@@ -298,7 +303,7 @@ class StreamReceiverManager:
                     pass
             self._video_cond.notify_all()
 
-        for s in (asock, vsock):
+        for s in [asock, vsock] + clients:
             if s is not None:
                 try:
                     s.close()
@@ -309,8 +314,9 @@ class StreamReceiverManager:
                 t.join(timeout=2.0)
         return self.get_status()
 
-    def _audio_loop(self):
-        while not self._stop.is_set():
+    def _audio_loop(self, stop_ev=None):
+        ev = stop_ev or self._stop
+        while not ev.is_set():
             sock = self._audio_sock
             if sock is None:
                 break
@@ -377,8 +383,9 @@ class StreamReceiverManager:
                     except queue.Full:
                         pass
 
-    def _video_accept_loop(self):
-        while not self._stop.is_set():
+    def _video_accept_loop(self, stop_ev=None):
+        ev = stop_ev or self._stop
+        while not ev.is_set():
             sock = self._video_sock
             if sock is None:
                 break
@@ -388,18 +395,21 @@ class StreamReceiverManager:
                 continue
             except OSError:
                 break
+            with self._lock:
+                self._video_clients.add(conn)
             threading.Thread(
                 target=self._video_client_loop,
-                args=(conn, addr),
+                args=(conn, addr, ev),
                 name=f"Xbox360VideoClient-{addr[0]}",
                 daemon=True,
             ).start()
 
-    def _video_client_loop(self, conn, addr):
+    def _video_client_loop(self, conn, addr, stop_ev=None):
+        ev = stop_ev or self._stop
         conn.settimeout(0.5)
         try:
-            while not self._stop.is_set():
-                hdr = _recv_exact(conn, 16, self._stop)
+            while not ev.is_set():
+                hdr = _recv_exact(conn, 16, ev)
                 if len(hdr) < 16:
                     break
                 if hdr[:6] != VIDEO_MAGIC:
@@ -407,7 +417,7 @@ class StreamReceiverManager:
                 codec, _flags, width, height, payload_len = struct.unpack_from("<BBHHI", hdr, 6)
                 if payload_len == 0 or payload_len > 2 * 1024 * 1024:
                     break
-                payload = _recv_exact(conn, payload_len, self._stop)
+                payload = _recv_exact(conn, payload_len, ev)
                 if len(payload) < payload_len:
                     break
 
@@ -438,6 +448,8 @@ class StreamReceiverManager:
                     self._latest_frame_seq += 1
                     self._video_cond.notify_all()
         finally:
+            with self._lock:
+                self._video_clients.discard(conn)
             try:
                 conn.close()
             except OSError:
@@ -475,16 +487,17 @@ class StreamReceiverManager:
             sr = int(self._audio_sample_rate or 48000)
             ch = int(self._audio_channels or 2)
             self._audio_subscribers.add(q)
-        silence_20ms = b"\x00" * (max(1, sr // 50) * ch * 2)
+        silence_idle = b"\x00" * (max(1, sr // 10) * ch * 2)
+        stop_ev = self._stop
         try:
             yield build_streaming_wav_header(sample_rate=sr, channels=ch, bits_per_sample=16)
-            while not self._stop.is_set():
+            while not stop_ev.is_set():
                 try:
-                    chunk = q.get(timeout=0.02)
+                    chunk = q.get(timeout=0.12)
                 except queue.Empty:
                     if not self.is_running():
                         break
-                    yield silence_20ms
+                    yield silence_idle
                     continue
                 if chunk is None:
                     break

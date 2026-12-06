@@ -246,6 +246,13 @@ bool DiscoverXlinkKaiEngine(
     int bcast = 1;
     setsockopt(sock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
 
+    struct sockaddr_in local_addr;
+    std::memset(&local_addr, 0, sizeof(local_addr));
+    local_addr.sin_family = AF_INET;
+    local_addr.sin_port = 0;
+    local_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    bind(sock, reinterpret_cast<struct sockaddr*>(&local_addr), sizeof(local_addr));
+
     struct sockaddr_in dst;
     std::memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;

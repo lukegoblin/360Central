@@ -29,7 +29,7 @@ import urllib.request
 import webbrowser
 
 APP_NAME = '360Central'
-APP_VERSION = '0.0.11-beta'
+APP_VERSION = '0.0.12'
 APP_USER_MODEL_ID = '360Central.Desktop.App'
 
 IS_FROZEN = bool(getattr(sys, 'frozen', False))
@@ -143,6 +143,9 @@ def _find_icon_path():
     return None
 
 
+_CACHED_WINDOW_ICONS = {}
+
+
 def _apply_dark_window_chrome(hwnd, icon_path=None):
     """Force Windows 10/11 dark title bar (#0d1117) and crisp small/large 360Central icons on an HWND."""
     if sys.platform != 'win32' or not hwnd:
@@ -182,8 +185,14 @@ def _apply_dark_window_chrome(hwnd, icon_path=None):
             WM_SETICON = 0x0080
             IMAGE_ICON = 1
             LR_LOADFROMFILE = 0x0010
-            h_small = user32.LoadImageW(None, icon_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
-            h_big = user32.LoadImageW(None, icon_path, IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+            cached = _CACHED_WINDOW_ICONS.get(icon_path)
+            if cached is None:
+                h_small = user32.LoadImageW(None, icon_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+                h_big = user32.LoadImageW(None, icon_path, IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+                cached = (h_small, h_big)
+                _CACHED_WINDOW_ICONS[icon_path] = cached
+            else:
+                h_small, h_big = cached
             if h_small:
                 user32.SendMessageW(wintypes.HWND(hwnd), WM_SETICON, 0, h_small)
             if h_big:
@@ -782,6 +791,17 @@ class Win32TrayHost:
         if not self.hwnd:
             raise RuntimeError('Failed to create Win32 tray message window.')
 
+        # Allow non-elevated secondary launches to restore an elevated (Admin) instance across Windows UIPI
+        try:
+            MSGFLT_ALLOW = 1
+            user32.ChangeWindowMessageFilterEx.argtypes = [
+                wintypes.HWND, wintypes.UINT, wintypes.DWORD, ctypes.c_void_p
+            ]
+            user32.ChangeWindowMessageFilterEx.restype = wintypes.BOOL
+            user32.ChangeWindowMessageFilterEx(wintypes.HWND(self.hwnd), self.WM_RESTORE_WINDOW, MSGFLT_ALLOW, None)
+        except Exception:
+            pass
+
         self.hicon = self._load_icon(user32, shell32)
         self._add_tray_icon(shell32)
         if self.on_ready:
@@ -892,9 +912,14 @@ def main(argv=None):
                 webbrowser.open(existing_url)
             else:
                 try:
-                    ctypes.windll.user32.PostMessageW(
+                    u32 = ctypes.windll.user32
+                    u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+                    u32.PostMessageW.restype = wintypes.BOOL
+                    posted = u32.PostMessageW(
                         wintypes.HWND(tray_hwnd), Win32TrayHost.WM_RESTORE_WINDOW, 0, 0
                     )
+                    if not posted:
+                        webbrowser.open(existing_url)
                 except Exception:
                     webbrowser.open(existing_url)
         return 0
@@ -1058,10 +1083,16 @@ def main(argv=None):
             fwd_args = [os.path.abspath(__file__)] + fwd_args
         fwd_args.extend(['--wait-pid', str(os.getpid())])
         param_str = subprocess.list2cmdline(fwd_args)
-        rc = ctypes.windll.shell32.ShellExecuteW(
+        shell32 = ctypes.windll.shell32
+        shell32.ShellExecuteW.argtypes = [
+            wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+            wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int,
+        ]
+        shell32.ShellExecuteW.restype = ctypes.c_void_p
+        rc = shell32.ShellExecuteW(
             None, 'runas', sys.executable, param_str, EXE_DIR, 1
         )
-        if rc > 32:
+        if int(rc or 0) > 32:
             quit_from_tray()
 
     def on_tray_ready(tray_hwnd):

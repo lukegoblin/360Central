@@ -83,6 +83,26 @@ class Central360 {
         this.init();
     }
 
+    async _parseJson(res) {
+        if (res.status === 401) {
+            window.location.href = '/login';
+            throw new Error('Session expired — redirecting to login...');
+        }
+        const text = await res.text();
+        if (!text || !text.trim()) {
+            if (!res.ok) throw new Error(`Server error (HTTP ${res.status})`);
+            return {};
+        }
+        try {
+            return JSON.parse(text);
+        } catch (_) {
+            const snippet = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+            throw new Error(
+                `Server returned non-JSON response (HTTP ${res.status})${snippet ? ': ' + snippet : ''}`
+            );
+        }
+    }
+
     async init() {
         if (Object.keys(this.consoleConfig).length === 0) {
             await this.loadConsoleConfig();
@@ -101,7 +121,7 @@ class Central360 {
         try {
             const res = await fetch('/api/console-config');
             if (res.ok) {
-                const data = await res.json();
+                const data = await this._parseJson(res);
                 this.consoleConfig = data.consoles || {};
             }
         } catch (err) {
@@ -644,11 +664,7 @@ class Central360 {
                 body: JSON.stringify({ query, console: consoleVal, search_type: this.searchType, page, limit: 25 })
             });
             if (reqSeq !== this._searchRequestSeq) return;
-            if (response.status === 401) {
-                window.location.href = '/login';
-                return;
-            }
-            const data = await response.json();
+            const data = await this._parseJson(response);
             if (reqSeq !== this._searchRequestSeq) return;
             if (!response.ok) throw new Error(data.error || 'Search failed');
             this.renderResults(data);
@@ -687,7 +703,7 @@ class Central360 {
                                 ${item.is_pack ? '<span class="badge badge-pack">PACK</span>' : ''}
                                 <span id="fc-${idAttr}">${fcText} files</span>
                                 <span>${this.formatSize(item.size)}</span>
-                                <span>${item.downloads.toLocaleString()} DLs</span>
+                                <span>${Number(item.downloads || 0).toLocaleString()} DLs</span>
                                 <span class="meta-creator">${this.escapeHtml(item.creator)}</span>
                             </div>
                         </div>
@@ -729,11 +745,7 @@ class Central360 {
         const consoleVal = showAll ? 'all' : this.getActiveSearchConsole();
         const params = new URLSearchParams({ console: consoleVal, game_only: showAll ? 'false' : 'true', q: filter, limit: '500' });
         const response = await fetch(`/api/item/${encodeURIComponent(identifier)}/files?${params}`);
-        if (response.status === 401) {
-            window.location.href = '/login';
-            return null;
-        }
-        const data = await response.json();
+        const data = await this._parseJson(response);
         if (!response.ok) throw new Error(data.error || 'Failed to load files');
 
         const fcEl = document.getElementById(`fc-${identifier}`);
@@ -816,7 +828,7 @@ class Central360 {
         if (filter) params.set('q', filter);
 
         const res = await fetch(`/api/item/${encodeURIComponent(identifier)}/archive-contents?${params.toString()}`);
-        const data = await res.json();
+        const data = await this._parseJson(res);
         if (!res.ok && res.status !== 403) {
             throw new Error(data.error || 'Failed to browse archive contents');
         }
@@ -1517,10 +1529,15 @@ class Central360 {
             search_console: (targetMode === 'auto' || targetMode === 'downloads') ? 'all' : targetMode,
         }));
         const fromModal = this.pendingDownloadFromModal;
+        const clearModalId = this._pendingModalClearId;
         this.pendingDownloadList = null;
         this.pendingDownloadFromModal = false;
+        this._pendingModalClearId = null;
         this.closeModal('downloadConfirmModal');
-        if (!fromModal) {
+        if (fromModal && clearModalId) {
+            this.selectedItems.delete(clearModalId);
+            this.updateSelectionBar();
+        } else if (!fromModal) {
             this.deselectAll();
         }
         await this.startDownload(list);
@@ -1549,7 +1566,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ downloads, auto_sort_all: autoSortAll })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Download failed to queue');
             if (!overrideList) {
                 this.deselectAll();
@@ -1579,14 +1596,10 @@ class Central360 {
                 item_title: itemTitle,
                 console: meta.console,
                 search_console: meta.searchConsole,
+                size: meta.size || 0,
             });
         });
-        this.selectedItems.delete(modalId);
-        const parentCb = this.findResultCheckbox(modalId);
-        if (parentCb) parentCb.checked = false;
-        document.getElementById(`files-${modalId}`)?.querySelectorAll('.file-checkbox').forEach(cb => { cb.checked = false; });
-        this.updateDownloadButton();
-        this.updateModalDownloadButton();
+        this._pendingModalClearId = modalId;
         this.closeModal('itemModal');
         this.openDownloadConfirmModal(list, true);
     }
@@ -1594,10 +1607,22 @@ class Central360 {
     async cancelCurrentDownload() {
         if (!this.currentDownloadTask) return;
         const btn = document.getElementById('cancelDownloadBtn');
-        btn.disabled = true;
-        btn.textContent = 'Stopping...';
-        await fetch(`/api/download-cancel/${encodeURIComponent(this.currentDownloadTask)}`, { method: 'POST' });
-        await this.loadQueue();
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = 'Stopping...';
+        }
+        try {
+            const res = await fetch(`/api/download-cancel/${encodeURIComponent(this.currentDownloadTask)}`, { method: 'POST' });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            await this.loadQueue();
+        } catch (err) {
+            console.error('Cancel download error:', err);
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.textContent = 'Cancel';
+            }
+        }
     }
 
     /** Attach the live Discover progress strip & Queue poller to a task_id (e.g. started by the AI Assistant). */
@@ -1629,7 +1654,7 @@ class Central360 {
         try {
             const res = await fetch('/api/queue');
             if (!res.ok) return;
-            const data = await res.json();
+            const data = await this._parseJson(res);
             this._applyQueueSnapshot(data);
         } catch (err) {
             console.error('Queue poll error:', err);
@@ -1938,7 +1963,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ title_name: titleName, title_id: titleId, media_id: mediaId }),
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Failed to look up add-ons');
 
             const tus = data.title_updates || [];
@@ -2008,7 +2033,7 @@ class Central360 {
                                 download_url: b.dataset.url,
                             }),
                         });
-                        const out = await r.json();
+                        const out = await this._parseJson(r);
                         if (!r.ok || !out.ok) throw new Error(out.error || 'TU install failed');
                         b.textContent = 'Installed';
                         stEl.textContent = `Installed Title Update -> ${out.destination}`;
@@ -2046,38 +2071,38 @@ class Central360 {
     async toggleGlobalQueuePause() {
         const endpoint = this.queuePaused ? '/api/queue/resume' : '/api/queue/pause';
         const res = await fetch(endpoint, { method: 'POST' });
-        if (res.ok) this._applyQueueSnapshot(await res.json());
+        if (res.ok) this._applyQueueSnapshot(await this._parseJson(res));
     }
 
     async pauseQueueItem(itemId) {
         const res = await fetch(`/api/queue/${encodeURIComponent(itemId)}/pause`, { method: 'POST' });
-        if (res.ok) this._applyQueueSnapshot(await res.json());
+        if (res.ok) this._applyQueueSnapshot(await this._parseJson(res));
     }
 
     async resumeQueueItem(itemId) {
         const res = await fetch(`/api/queue/${encodeURIComponent(itemId)}/resume`, { method: 'POST' });
-        if (res.ok) this._applyQueueSnapshot(await res.json());
+        if (res.ok) this._applyQueueSnapshot(await this._parseJson(res));
     }
 
     async retryQueueItem(itemId) {
         const res = await fetch(`/api/queue/${encodeURIComponent(itemId)}/retry`, { method: 'POST' });
-        if (res.ok) this._applyQueueSnapshot(await res.json());
+        if (res.ok) this._applyQueueSnapshot(await this._parseJson(res));
     }
 
     async removeQueueItem(itemId) {
         const res = await fetch(`/api/queue/${encodeURIComponent(itemId)}`, { method: 'DELETE' });
-        if (res.ok) this._applyQueueSnapshot(await res.json());
+        if (res.ok) this._applyQueueSnapshot(await this._parseJson(res));
     }
 
     async clearFinishedQueue() {
         const res = await fetch('/api/queue/clear-finished', { method: 'POST' });
-        if (res.ok) this._applyQueueSnapshot(await res.json());
+        if (res.ok) this._applyQueueSnapshot(await this._parseJson(res));
     }
 
     async clearAllQueue() {
         if (!confirm('Cancel active downloads and clear the entire queue?')) return;
         const res = await fetch('/api/queue/clear-all', { method: 'POST' });
-        if (res.ok) this._applyQueueSnapshot(await res.json());
+        if (res.ok) this._applyQueueSnapshot(await this._parseJson(res));
     }
 
     // ============ UNIFIED LIBRARY VIEWER (WITH ALL RELATED ASSETS) ============
@@ -2154,7 +2179,7 @@ class Central360 {
             try {
                 const res = await fetch('/api/library/status');
                 if (!res.ok) { this.stopLibraryScanPoll(); return; }
-                const st = await res.json();
+                const st = await this._parseJson(res);
                 this.updateScanStatusChip(Boolean(st.scanning), st.stage, st.found_count || 0);
                 // Stream newly found games live into the Library while the scan is still running!
                 if ((st.scan_version || 0) !== this._libraryScanVersion) {
@@ -2232,7 +2257,7 @@ class Central360 {
             const url = wantForce ? '/api/library?refresh=1' : '/api/library';
             const res = await fetch(url);
             if (!res.ok) return;
-            const data = await res.json();
+            const data = await this._parseJson(res);
 
             const nextVersion = data.scan_version || 0;
             const versionChanged = nextVersion !== this._libraryScanVersion || this.libraryItems.length !== (data.items || []).length;
@@ -2318,7 +2343,7 @@ class Central360 {
                 body: JSON.stringify({ items: missing })
             });
             if (!res.ok) return;
-            const st = await res.json();
+            const st = await this._parseJson(res);
             this._applyAssetStatus(st);
             if (st.pending > 0) this.startAssetPoll();
         } catch (err) {
@@ -2336,7 +2361,7 @@ class Central360 {
             try {
                 const res = await fetch('/api/library/assets/status');
                 if (!res.ok) { this.stopAssetPoll(); return; }
-                const st = await res.json();
+                const st = await this._parseJson(res);
                 this._applyAssetStatus(st);
                 if (st.pending <= 0) {
                     this.stopAssetPoll();
@@ -2433,8 +2458,8 @@ class Central360 {
                     </div>
                     <div class="lib-badges">
                         ${badges}
-                        ${item.dlcs.length > 0 ? `<span class="badge badge-guest">${item.dlcs.length} DLC</span>` : ''}
-                        ${item.tus.length > 0 ? `<span class="badge badge-guest">${item.tus.length} TU</span>` : ''}
+                        ${(item.dlcs || []).length > 0 ? `<span class="badge badge-guest">${item.dlcs.length} DLC</span>` : ''}
+                        ${(item.tus || []).length > 0 ? `<span class="badge badge-guest">${item.tus.length} TU</span>` : ''}
                     </div>
                 </div>
             </div>
@@ -2646,7 +2671,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ source, paths })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Delete failed');
             await this.loadLibrary();
             const stillThere = this.libraryItems.find(x => x.id === this.selectedLibraryItem?.id);
@@ -2693,7 +2718,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ paths })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             const errs = [];
             for (const entry of (data.items || [])) {
                 if (!entry.ok) { errs.push(`${entry.path}: ${entry.error}`); continue; }
@@ -2787,7 +2812,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ items: this.importQueue.map(q => ({ path: q.path, title: q.title })) })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Deploy failed');
             this.importJobId = data.job_id;
             this.pollImportDeploy();
@@ -2807,11 +2832,28 @@ class Central360 {
 
     pollImportDeploy() {
         if (this.importPoll) clearInterval(this.importPoll);
+        let consecutiveErrors = 0;
+        let inFlight = false;
+        const _abortPoll = (msg) => {
+            clearInterval(this.importPoll);
+            this.importPoll = null;
+            const cBtn = document.getElementById('importCancelBtn');
+            const clBtn = document.getElementById('importClearBtn');
+            const dBtn = document.getElementById('importDeployBtn');
+            if (cBtn) cBtn.style.display = 'none';
+            if (clBtn) clBtn.disabled = false;
+            if (dBtn) dBtn.disabled = this.importQueue.length === 0;
+            const st = document.getElementById('importStatusText');
+            if (st && msg) st.textContent = msg;
+        };
         const poll = async () => {
+            if (inFlight) return;
+            inFlight = true;
             try {
             const res = await fetch(`/api/import/status/${encodeURIComponent(this.importJobId)}`);
-            if (!res.ok) { clearInterval(this.importPoll); this.importPoll = null; return; }
-            const data = await res.json();
+            if (!res.ok) { _abortPoll(`Import status stopped (HTTP ${res.status}).`); return; }
+            const data = await this._parseJson(res);
+            consecutiveErrors = 0;
 
             let eff = data.progress;
             if (data.status === 'running' && data.stage_total > 0) eff += Math.min(0.99, data.stage_bytes / data.stage_total);
@@ -2848,7 +2890,13 @@ class Central360 {
                 this.loadLibrary();
             }
             } catch (err) {
+                consecutiveErrors += 1;
                 console.error('Import status poll error:', err);
+                if (consecutiveErrors >= 5) {
+                    _abortPoll('Lost connection to import job.');
+                }
+            } finally {
+                inFlight = false;
             }
         };
         poll();
@@ -2890,7 +2938,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ drive_path: path })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Inspect failed');
 
             this.driveEnvInfo = {
@@ -2915,7 +2963,7 @@ class Central360 {
         try {
             const res = await fetch('/api/drive/build/active');
             if (!res.ok) return;
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (data.active && data.job && data.job.job_id) {
                 this.driveBuildJobId = data.job.job_id;
                 const buildBtn = document.getElementById('drvBuildBtn');
@@ -3010,7 +3058,7 @@ class Central360 {
                     return;
                 }
                 consecutiveErrors = 0;
-                const job = await res.json();
+                const job = await this._parseJson(res);
 
                 if (job.status === 'running' || job.status === 'cancelling') {
                     this.renderDriveBuildProgress(job);
@@ -3064,6 +3112,13 @@ class Central360 {
                 }
             } catch (_) {
                 consecutiveErrors += 1;
+                if (consecutiveErrors >= 5) {
+                    clearInterval(this.driveBuildPoll);
+                    this.driveBuildPoll = null;
+                    if (btn) btn.disabled = false;
+                    if (cancelBtn) cancelBtn.style.display = 'none';
+                    if (out) out.innerHTML = '<div class="error-inline">Lost connection to Drive Builder status.</div>';
+                }
             }
         };
 
@@ -3178,7 +3233,7 @@ class Central360 {
         box.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Inspecting target for HddX partition...</div>';
         try {
             const res = await fetch('/api/og/compat-status');
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Status check failed');
 
             const pill = data.compat_files_present
@@ -3190,7 +3245,7 @@ class Central360 {
             box.innerHTML = `
                 <div class="list-row-top" style="margin-bottom: 6px;">
                     ${pill}
-                    <span class="file-console">${this.escapeHtml(data.target_type.toUpperCase())}</span>
+                    <span class="file-console">${this.escapeHtml((data.target_type || 'local').toUpperCase())}</span>
                     ${data.filesystem ? `<span class="badge badge-guest">${this.escapeHtml(data.filesystem)}</span>` : ''}
                 </div>
                 <p class="subtitle">${this.escapeHtml(data.note)}</p>
@@ -3217,7 +3272,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ compat_zip: compatZip, fixer_zip: fixerZip })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Install failed');
             out.innerHTML = `<div class="success-box"><ul>${(data.steps || []).map(s => `<li>${this.escapeHtml(s)}</li>`).join('')}</ul></div>`;
             this.checkOgCompatStatus();
@@ -3240,7 +3295,7 @@ class Central360 {
         badge.className = 'dash-toolchain-badge';
         try {
             const res = await fetch('/api/dashboard/toolchain');
-            const tc = await res.json();
+            const tc = await this._parseJson(res);
             if (!res.ok) throw new Error(tc.error || 'Toolchain check failed');
             this.dashToolchain = tc;
 
@@ -3314,11 +3369,10 @@ class Central360 {
                 body: 'All installed Xbox 360, Original Xbox, and retro games show up here with auto-fetched cover art, file details, and Title Update / DLC lookups.',
             },
             {
-                view: 'builder',
-                builderTab: 'companion',
-                selector: '#viewBuilder [data-builder-pane="companion"]',
-                title: '5. Wireless Bluetooth Audio & Companion',
-                body: 'Pair your Xbox 360 over Wi-Fi/LAN for on-TV downloads, optional live video viewing, and playing Xbox 360 sound straight through your PC/Mac Bluetooth headphones.',
+                view: 'stream',
+                selector: '#viewStream .dash-build-panel',
+                title: '5. Audio, Video, OBS & PC Link',
+                body: 'Play Xbox 360 audio on your PC or Bluetooth headphones, watch live video, set up OBS Studio, or pair your Xbox 360 over Wi-Fi/Ethernet right here.',
             },
             {
                 view: 'builder',
@@ -3517,9 +3571,6 @@ class Central360 {
         });
         if (this.activeBuilderTab === 'advanced') {
             this.loadDashboardToolchain();
-        } else if (this.activeBuilderTab === 'companion') {
-            this.loadCompanionServerConfig();
-            this.loadStreamReceiverStatus();
         }
     }
 
@@ -3530,7 +3581,8 @@ class Central360 {
         );
         const navDot = document.getElementById('streamNavDot');
         if (navDot) {
-            navDot.classList.toggle('ready', live);
+            navDot.classList.toggle('on', live);
+            navDot.title = live ? 'PC Companion & Streaming active' : 'PC Companion & Streaming idle';
         }
     }
 
@@ -3541,7 +3593,7 @@ class Central360 {
             const drivePath = document.getElementById('drvPath')?.value.trim() || '';
             const qs = drivePath ? `?drive_path=${encodeURIComponent(drivePath)}` : '';
             const res = await fetch(`/api/salvia/bridge-status${qs}`);
-            const st = await res.json();
+            const st = await this._parseJson(res);
             if (!res.ok) throw new Error(st.error || 'Salvia bridge check failed');
 
             const modePill = st.mode === 'direct_boot'
@@ -3586,7 +3638,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ configuration })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Failed to start XDK build');
 
             this.dashBuildJobId = data.job_id;
@@ -3605,11 +3657,25 @@ class Central360 {
         const jobId = this.dashBuildJobId;
         if (!jobId) return;
 
+        let errCount = 0;
+        let inFlight = false;
         const tick = async () => {
+            if (inFlight) return;
+            inFlight = true;
             try {
                 const res = await fetch(`/api/dashboard/build/${encodeURIComponent(jobId)}`);
-                if (!res.ok) return;
-                const job = await res.json();
+                if (!res.ok) {
+                    errCount += 1;
+                    if (errCount >= 4 || res.status === 404) {
+                        clearInterval(this.dashBuildPoll);
+                        this.dashBuildPoll = null;
+                        const bBtn = document.getElementById('dashBuildXexBtn');
+                        if (bBtn) bBtn.disabled = false;
+                    }
+                    return;
+                }
+                errCount = 0;
+                const job = await this._parseJson(res);
                 const logBox = document.getElementById('dashBuildLogBox');
                 const out = document.getElementById('dashDeployOutput');
                 const buildBtn = document.getElementById('dashBuildXexBtn');
@@ -3638,6 +3704,15 @@ class Central360 {
                 }
             } catch (err) {
                 console.error('Dashboard build poll error:', err);
+                errCount += 1;
+                if (errCount >= 5) {
+                    clearInterval(this.dashBuildPoll);
+                    this.dashBuildPoll = null;
+                    const bBtn = document.getElementById('dashBuildXexBtn');
+                    if (bBtn) bBtn.disabled = false;
+                }
+            } finally {
+                inFlight = false;
             }
         };
 
@@ -3666,7 +3741,7 @@ class Central360 {
                     backup_launch_ini: true,
                 })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Dashboard deploy failed');
 
             if (out) {
@@ -3694,7 +3769,7 @@ class Central360 {
         try {
             const qs = driveRoot ? `?drive_root=${encodeURIComponent(driveRoot)}` : '';
             const res = await fetch(`/api/dashboard/migration-inspect${qs}`);
-            const info = await res.json();
+            const info = await this._parseJson(res);
             if (!res.ok) throw new Error(info.error || 'Migration inspect failed');
 
             const pills = [
@@ -3738,7 +3813,7 @@ class Central360 {
                     sync_covers: false,
                 })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Replace Aurora migration failed');
 
             const warnHtml = data.warnings && data.warnings.length
@@ -3777,7 +3852,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ drive_root: driveRoot })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Restore Aurora failed');
 
             if (out) {
@@ -3806,7 +3881,7 @@ class Central360 {
         if (!badge || !box) return;
         try {
             const res = await fetch('/api/companion/server/config');
-            const cfg = await res.json();
+            const cfg = await this._parseJson(res);
             if (!res.ok) throw new Error(cfg.error || 'Companion config failed');
             this.companionConfig = cfg;
             this._updateBuilderCompanionDot();
@@ -3830,7 +3905,7 @@ class Central360 {
                 </div>
                 <div style="margin-top: 6px; font-size: 0.95rem;">
                     Pairing PIN: <strong style="font-size: 1.25rem; letter-spacing: 3px; color: var(--accent);">${this.escapeHtml(cfg.pin || '------')}</strong>
-                    <span class="subtitle" style="margin-left: 10px;">Enter this PIN on Xbox 360 &rarr; Quick Menu &rarr; PC Companion</span>
+                    <span class="subtitle" style="margin-left: 10px;">Enter this PIN on Xbox 360 &rarr; [Start] &rarr; Audio, Video &amp; PC &rarr; PC Companion Pairing</span>
                 </div>
             `;
 
@@ -3867,7 +3942,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ enabled: nextEnabled })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Toggle failed');
             await this.loadCompanionServerConfig();
             if (out) out.innerHTML = `<div class="success-box">Console Companion Server ${data.enabled ? 'enabled on LAN' : 'stopped'}.</div>`;
@@ -3884,7 +3959,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ action: 'regenerate_pin' })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'PIN update failed');
             await this.loadCompanionServerConfig();
             if (out) out.innerHTML = `<div class="success-box">Generated new 6-digit pairing PIN: <strong>${this.escapeHtml(data.pin || '')}</strong></div>`;
@@ -3911,12 +3986,16 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ pull_from_target: true, auto_start: true })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Wishlist sync failed');
             if (out) {
                 out.innerHTML = data.synced_count > 0
                     ? `<div class="success-box">Queued <strong>${data.synced_count}</strong> wishlist game(s) from Xbox 360 (Batch ${this.escapeHtml(data.batch_id || '')})!</div>`
                     : '<div class="success-box">No pending offline wishlist items found on target drive.</div>';
+            }
+            if (data.synced_count > 0) {
+                if (data.batch_id) this.attachToDownloadTask(data.batch_id);
+                await this.loadQueue();
             }
         } catch (err) {
             if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
@@ -3934,7 +4013,7 @@ class Central360 {
         if (!badge || !box) return;
         try {
             const res = await fetch('/api/stream/status');
-            const st = await res.json();
+            const st = await this._parseJson(res);
             if (!res.ok) throw new Error(st.error || 'Stream status failed');
             this.streamRxState = st;
             this._obsStreamEnabled = Boolean(st.obs_enabled);
@@ -3990,7 +4069,7 @@ class Central360 {
             }
             if ((st.running || this._audioPlayActive || this._videoFeedActive || this._obsStreamEnabled) && !this._streamStatusTimer) {
                 this._streamStatusTimer = setInterval(() => {
-                    if (this.activeView === 'builder') this.loadStreamReceiverStatus();
+                    if (this.activeView === 'stream') this.loadStreamReceiverStatus();
                 }, 1000);
             } else if (!st.running && !this._audioPlayActive && !this._videoFeedActive && !this._obsStreamEnabled && this._streamStatusTimer) {
                 clearInterval(this._streamStatusTimer);
@@ -4029,7 +4108,7 @@ class Central360 {
 
         try {
             const res = await fetch('/api/target/discover', { method: 'POST' });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Network scan failed');
             const devices = data.devices || [];
             if (devices.length === 0) {
@@ -4085,6 +4164,10 @@ class Central360 {
         if (this._btPadTimer) {
             clearInterval(this._btPadTimer);
             this._btPadTimer = null;
+            if (this._btPadPageHide) {
+                window.removeEventListener('pagehide', this._btPadPageHide);
+                this._btPadPageHide = null;
+            }
             const targetIp = (ipEl?.value || '').trim();
             if (targetIp) {
                 fetch('/api/stream/controller/input', {
@@ -4108,6 +4191,15 @@ class Central360 {
 
         this._btPadLastKey = '';
         this._btPadLastSend = 0;
+        this._btPadInFlight = false;
+        this._btPadPageHide = () => {
+            const ip = (document.getElementById('btPadXboxIp')?.value || '').trim();
+            if (ip && navigator.sendBeacon) {
+                const blob = new Blob([JSON.stringify({ target_ip: ip, buttons: 0, lt: 0, rt: 0, lx: 0, ly: 0, active: false })], { type: 'application/json' });
+                navigator.sendBeacon('/api/stream/controller/input', blob);
+            }
+        };
+        window.addEventListener('pagehide', this._btPadPageHide);
         this._btPadTimer = setInterval(() => {
             const pads = navigator.getGamepads ? navigator.getGamepads() : [];
             let gp = null;
@@ -4143,21 +4235,20 @@ class Central360 {
 
             const key = `${mask}:${lt}:${rt}:${lx}:${ly}`;
             const now = Date.now();
-            if (key !== this._btPadLastKey || (now - this._btPadLastSend) >= 350) {
+            const ip = (document.getElementById('btPadXboxIp')?.value || '').trim();
+            if (!this._btPadInFlight && ip && ((key !== this._btPadLastKey && (now - this._btPadLastSend) >= 45) || (now - this._btPadLastSend) >= 350)) {
                 this._btPadLastKey = key;
                 this._btPadLastSend = now;
-                const ip = (document.getElementById('btPadXboxIp')?.value || '').trim();
-                if (ip) {
-                    fetch('/api/stream/controller/input', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ target_ip: ip, buttons: mask, lt, rt, lx, ly, active: true }),
-                    }).catch(() => {});
-                }
+                this._btPadInFlight = true;
+                fetch('/api/stream/controller/input', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ target_ip: ip, buttons: mask, lt, rt, lx, ly, active: true }),
+                }).catch(() => {}).finally(() => { this._btPadInFlight = false; });
             }
             if (statusEl) {
                 const name = (gp.id || 'Bluetooth Controller').slice(0, 34);
-                statusEl.textContent = `Active: ${name} -> ${targetIp}:36012`;
+                statusEl.textContent = `Active: ${name} -> ${ip || targetIp}:36012`;
             }
         }, 33);
     }
@@ -4174,7 +4265,7 @@ class Central360 {
                     stop_receiver_if_idle: !nextEnabled && !this._audioPlayActive && !this._videoFeedActive,
                 }),
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'OBS source toggle failed');
             this._obsStreamEnabled = Boolean(data.obs_enabled);
             await this.loadStreamReceiverStatus();
@@ -4189,14 +4280,16 @@ class Central360 {
     }
 
     async toggleWebAudioPlayback() {
-        if (this._audioPlayActive) {
+        if (this._audioPlayActive || this._audioStarting) {
             this.stopWebAudioPlayback();
             await this._maybeStopStreamReceiverIfIdle();
             return;
         }
+        this._audioStarting = true;
         const btn = document.getElementById('streamListenAudioBtn');
         const muteBtn = document.getElementById('streamMuteAudioBtn');
         const out = document.getElementById('streamRxOutput');
+        if (btn) btn.disabled = true;
         try {
             if (!this.streamRxState || !this.streamRxState.running) {
                 await fetch('/api/stream/toggle', {
@@ -4206,6 +4299,8 @@ class Central360 {
                 });
                 await this.loadStreamReceiverStatus();
             }
+            if (!this._audioStarting) return;
+            try { this._audioCtx?.close(); } catch (_) {}
             const AudioCtx = window.AudioContext || window.webkitAudioContext;
             try {
                 this._audioCtx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
@@ -4214,6 +4309,7 @@ class Central360 {
                 this._audioCtx = new AudioCtx();
             }
             await this._audioCtx.resume();
+            if (!this._audioStarting || !this._audioCtx) return;
             this._audioGain = this._audioCtx.createGain();
             const vol = Number(document.getElementById('streamVolumeSlider')?.value ?? 90) / 100;
             this._audioGain.gain.value = this._audioMuted ? 0 : vol;
@@ -4221,7 +4317,9 @@ class Central360 {
 
             this._audioAbort = new AbortController();
             this._audioPlayActive = true;
+            this._audioStarting = false;
             if (btn) {
+                btn.disabled = false;
                 btn.textContent = 'Listen to Audio: ON';
                 btn.className = 'btn btn-sm btn-outline';
             }
@@ -4237,9 +4335,9 @@ class Central360 {
             let carry = new Uint8Array(0);
             const frameBytes = ch * 2;
 
-            while (this._audioPlayActive) {
+            while (this._audioPlayActive && this._audioCtx) {
                 const { value, done } = await reader.read();
-                if (done || !value) break;
+                if (done || !value || !this._audioPlayActive || !this._audioCtx) break;
                 let merged = new Uint8Array(carry.length + value.length);
                 merged.set(carry, 0);
                 merged.set(value, carry.length);
@@ -4267,15 +4365,18 @@ class Central360 {
                 nextPlayTime += audioBuf.duration;
             }
         } catch (err) {
-            if (err.name !== 'AbortError' && out) {
+            if (err.name !== 'AbortError' && this._audioPlayActive && out) {
                 out.innerHTML = `<div class="error-inline">Audio playback stopped: ${this.escapeHtml(err.message)}</div>`;
             }
         } finally {
+            this._audioStarting = false;
+            if (btn) btn.disabled = false;
             this.stopWebAudioPlayback();
         }
     }
 
     stopWebAudioPlayback() {
+        this._audioStarting = false;
         this._audioPlayActive = false;
         try { this._audioAbort?.abort(); } catch (_) {}
         this._audioAbort = null;
@@ -4332,6 +4433,15 @@ class Central360 {
             }
             this._videoFeedActive = true;
             wrap.style.display = 'block';
+            img.onerror = () => {
+                if (!this._videoFeedActive) return;
+                clearTimeout(this._videoRetryTimer);
+                this._videoRetryTimer = setTimeout(() => {
+                    if (this._videoFeedActive && img) {
+                        img.src = `/api/stream/video.mjpg?t=${Date.now()}`;
+                    }
+                }, 1500);
+            };
             img.src = `/api/stream/video.mjpg?t=${Date.now()}`;
             if (btn) {
                 btn.textContent = 'Watch Video: ON';
@@ -4344,12 +4454,18 @@ class Central360 {
 
     hideStreamVideoFeed() {
         this._videoFeedActive = false;
+        clearTimeout(this._videoRetryTimer);
+        this._videoRetryTimer = null;
         const wrap = document.getElementById('streamVideoWrap');
         const img = document.getElementById('streamVideoImg');
         const btn = document.getElementById('streamToggleVideoBtn');
         const fsBtn = document.getElementById('streamFullscreenVideoBtn');
         if (wrap) wrap.style.display = 'none';
-        if (img) img.removeAttribute('src');
+        if (img) {
+            img.onerror = null;
+            img.src = '';
+            img.removeAttribute('src');
+        }
         if (btn) {
             btn.textContent = 'Watch Video: OFF';
             btn.className = 'btn btn-sm btn-primary';
@@ -4362,7 +4478,7 @@ class Central360 {
         out.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Cleaning $SystemUpdate folders...</div>';
         try {
             const res = await fetch('/api/drive/clean-system-updates', { method: 'POST' });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Cleanup failed');
             out.innerHTML = data.count > 0
                 ? `<div class="success-box">Removed ${data.count} <code>$SystemUpdate</code> folder(s).</div>`
@@ -4384,7 +4500,7 @@ class Central360 {
         try {
             const res = await fetch('/api/download-history');
             if (!res.ok) return;
-            const data = await res.json();
+            const data = await this._parseJson(res);
             this.downloadHistory = data.history || [];
 
             const badge = document.getElementById('historyCountBadge');
@@ -4494,7 +4610,7 @@ class Central360 {
         try {
             const res = await fetch('/api/drives');
             if (!res.ok) return;
-            const data = await res.json();
+            const data = await this._parseJson(res);
             const drives = data.drives || [];
             const html = drives.length === 0 ? '' : (
                 '<span class="detected-volumes-label">Detected USB/HDD:</span>' +
@@ -4533,7 +4649,7 @@ class Central360 {
         try {
             const res = await fetch('/api/download-folders');
             if (!res.ok) return;
-            const data = await res.json();
+            const data = await this._parseJson(res);
             this.downloadFolders = data.folders || {};
             this.targetSettings = data.target || {};
 
@@ -4614,7 +4730,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(this.collectTargetPayload())
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok || !data.connected) throw new Error(data.error || 'Connection failed');
             fb.textContent = data.target_type === 'ftp'
                 ? `Connected via FTP (${data.devices?.join(', ') || 'ready'})`
@@ -4638,7 +4754,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ ...this.collectTargetPayload(), write_txbm: true })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Save failed');
             fb.textContent = data.txbm_warning ? `Saved (${data.txbm_warning})` : 'Target options saved!';
             fb.className = 'hint-line success';
@@ -4667,7 +4783,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ drive_root: driveRoot })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Auto-map failed');
             if (data.folders) this.downloadFolders = data.folders;
             if (data.target) this.targetSettings = data.target;
@@ -4774,7 +4890,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ folder: folderPath })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Failed to save');
             if (data.folder) this.downloadFolders[key] = data.folder;
             else delete this.downloadFolders[key];
@@ -4796,7 +4912,7 @@ class Central360 {
         try {
             const res = await fetch('/api/ai/settings');
             if (!res.ok) return;
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (data.ai) {
                 this.aiSettings = data.ai;
                 this.applyAiUiState();
@@ -4938,7 +5054,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ base_url: baseUrl, api_key: apiKey })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok || !data.connected) throw new Error(data.error || 'Could not reach AI server');
 
             if (data.base_url) document.getElementById('aiBaseUrl').value = data.base_url;
@@ -4986,7 +5102,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Failed to save AI settings');
             this.aiSettings = data.ai;
             this.applyAiUiState();
@@ -5021,7 +5137,7 @@ class Central360 {
                     use_ai_tiebreaker: Boolean(this.aiSettings?.enabled && this.aiSettings?.model),
                 })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'Sort failed');
 
             const parts = [];
@@ -5428,7 +5544,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ prompt, history: this.aiChatHistory })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!res.ok) throw new Error(data.error || 'AI request failed');
             this.aiRunId = data.run_id;
             this._lastAiPrompt = prompt;
@@ -5553,7 +5669,11 @@ class Central360 {
     pollAiRun() {
         if (!this.aiRunId) return;
         const targetMsgId = this._activeAiMsgId;
+        let errCount = 0;
+        let inFlight = false;
         const poll = async () => {
+            if (inFlight) return;
+            inFlight = true;
             try {
                 if (!this.aiRunId) {
                     this._stopAiListeners();
@@ -5577,10 +5697,30 @@ class Central360 {
                     }
                     return;
                 }
-                const data = await res.json();
+                errCount = 0;
+                const data = await this._parseJson(res);
                 this._applyAiRunSnapshot(targetMsgId, data);
             } catch (err) {
                 console.error('AI status poll error:', err);
+                errCount += 1;
+                if (errCount >= 5) {
+                    this._stopAiListeners();
+                    this.aiRunId = null;
+                    const runBtn = document.getElementById('aiRunBtn');
+                    const cancelBtn = document.getElementById('aiCancelBtn');
+                    const statusEl = document.getElementById('aiComposerStatus');
+                    if (runBtn) runBtn.disabled = false;
+                    if (cancelBtn) cancelBtn.style.display = 'none';
+                    if (statusEl) statusEl.textContent = '';
+                    const lostMsg = this.aiChatMessages.find(m => m.id === targetMsgId);
+                    if (lostMsg && (lostMsg.status === 'running' || lostMsg.status === 'cancelling')) {
+                        lostMsg.status = 'error';
+                        lostMsg.error = 'Lost connection to AI run.';
+                        this._updateAiMessageInDom(lostMsg);
+                    }
+                }
+            } finally {
+                inFlight = false;
             }
         };
         poll();
@@ -5599,7 +5739,7 @@ class Central360 {
                     prefer_volumes: Boolean(opts && opts.prefer_volumes)
                 })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!data.supported) {
                 this.showNoticePopup('Folder Picker Unavailable', [data.error || 'Paste the folder path directly.']);
                 inputEl?.focus();
@@ -5623,7 +5763,7 @@ class Central360 {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ mode })
             });
-            const data = await res.json();
+            const data = await this._parseJson(res);
             if (!data.supported) {
                 this.showNoticePopup('File Picker Unavailable', [data.error || 'Paste the path manually.']);
                 return [];

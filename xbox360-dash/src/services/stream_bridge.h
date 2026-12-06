@@ -105,7 +105,7 @@ public:
     const StreamBridgeConfig& Config() const { return cfg_; }
     const std::string& LastError() const { return last_error_; }
     u32 AudioPacketsSent() const { return audio_seq_; }
-    u32 VideoFramesSent() const { return video_frames_sent_; }
+    u32 VideoFramesSent() const;
 
     // Sends a single C360A1 UDP audio packet (16-bit signed little-endian stereo PCM)
     bool SendAudioPcmFrame(

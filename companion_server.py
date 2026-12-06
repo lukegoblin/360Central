@@ -85,6 +85,29 @@ def generate_pairing_pin():
     return f"{secrets.randbelow(900000) + 100000:06d}"
 
 
+def _make_lan_scoped_wsgi(flask_app):
+    """Restrict the LAN HTTP listener (0.0.0.0:36001) strictly to Xbox 360 Companion & OBS routes
+    so desktop-only management routes (drive formatting, file deletion, AI keys, pairing PIN)
+    remain reachable ONLY on the local loopback server (127.0.0.1).
+    """
+    def _wsgi(environ, start_response):
+        path = str(environ.get("PATH_INFO") or "/")
+        allowed = (
+            (path.startswith("/api/companion/") and not path.startswith("/api/companion/server/"))
+            or path.startswith("/obs/")
+        )
+        if not allowed:
+            body = b'{"error": "Endpoint restricted to local desktop session."}\n'
+            start_response(
+                "403 Forbidden",
+                [("Content-Type", "application/json"), ("Content-Length", str(len(body)))],
+            )
+            return [body]
+        return flask_app(environ, start_response)
+
+    return _wsgi
+
+
 class CompanionManager:
     """Manages opt-in LAN Companion state, UDP discovery responder, PIN pairing,
     paired Xbox 360 device tokens, and background LAN HTTP listener.
@@ -291,7 +314,8 @@ class CompanionManager:
             self._http_error = ""
             try:
                 from werkzeug.serving import make_server
-                srv = make_server(bind_host, target_port, flask_app, threaded=True)
+                scoped_app = _make_lan_scoped_wsgi(flask_app)
+                srv = make_server(bind_host, target_port, scoped_app, threaded=True)
                 self._http_server = srv
                 self._http_bound_port = srv.server_port
                 self._http_thread = threading.Thread(
@@ -329,14 +353,24 @@ class CompanionManager:
         with self._lock:
             self._state["enabled"] = bool(enabled)
             self._state["user_disabled"] = not bool(enabled)
-            if http_port is not None and int(http_port) > 0:
-                if self._http_bound_port and int(http_port) != self._http_bound_port:
-                    need_http_rebind = True
-                self._state["http_port"] = int(http_port)
-            if udp_port is not None and int(udp_port) > 0:
-                if self._udp_bound_port and int(udp_port) != self._udp_bound_port:
-                    need_udp_rebind = True
-                self._state["udp_port"] = int(udp_port)
+            if http_port is not None:
+                try:
+                    hp = int(http_port)
+                except (TypeError, ValueError):
+                    hp = 0
+                if 1 <= hp <= 65535:
+                    if self._http_bound_port and hp != self._http_bound_port:
+                        need_http_rebind = True
+                    self._state["http_port"] = hp
+            if udp_port is not None:
+                try:
+                    up = int(udp_port)
+                except (TypeError, ValueError):
+                    up = 0
+                if 1 <= up <= 65535:
+                    if self._udp_bound_port and up != self._udp_bound_port:
+                        need_udp_rebind = True
+                    self._state["udp_port"] = up
             self._save_state()
 
         if enabled:
