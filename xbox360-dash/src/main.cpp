@@ -413,7 +413,7 @@ int main(int argc, char** argv) {
     c360::SalviaCheatDocument active_cheat_doc;
     c360::SystemLinkReadiness sl_readiness = c360::EvaluateSystemLinkReadiness(&launch_ini);
     std::vector<c360::SystemLinkRoom> sl_rooms;
-    u32 sl_active_tid = 0;
+    c360::u32 sl_active_tid = 0;
     std::string sl_active_title;
     std::string sl_joined_room;
 
@@ -809,7 +809,7 @@ int main(int argc, char** argv) {
                 if (ok) {
                     c360::ScanInstalledTitleUpdates(drives, txbm_cfg, it->title_id, active_tus);
                     c360::LibraryItem* mut = library.FindById(it->id);
-                    if (mut) mut->tu_count = static_cast<u16>(active_tus.size());
+                    if (mut) mut->tu_count = static_cast<c360::u16>(active_tus.size());
                     library.Save(db_path);
                 }
                 ui.SetTuDlcData(it->id, it->title, it->title_id, it->media_id,
