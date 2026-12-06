@@ -29,7 +29,7 @@ import urllib.request
 import webbrowser
 
 APP_NAME = '360Central'
-APP_VERSION = '0.0.5'
+APP_VERSION = '0.0.10-beta'
 APP_USER_MODEL_ID = '360Central.Desktop.App'
 
 IS_FROZEN = bool(getattr(sys, 'frozen', False))
@@ -929,6 +929,10 @@ def main(argv=None):
             import app as c360_app
             from werkzeug.serving import make_server
             state['app_mod'] = c360_app
+            # Start background library scan, automatic LAN PC Companion Server (UDP 36000 + HTTP 36001),
+            # and Audio/Video Stream Receiver (UDP 36002 + TCP 36003) immediately on Windows launch!
+            if hasattr(c360_app, 'start_background_services'):
+                c360_app.start_background_services()
             srv = make_server('127.0.0.1', port, c360_app.app, threaded=True)
             state['server'] = srv
             threading.Thread(target=srv.serve_forever, name='c360-http', daemon=True).start()

@@ -17,6 +17,7 @@ import platform
 import secrets
 import socket
 import threading
+import time
 
 DISCOVER_MAGIC = b"360CENTRAL_DISCOVER_V1"
 DEFAULT_UDP_PORT = 36000
@@ -26,20 +27,28 @@ COMPANION_PROTOCOL = "360CENTRAL_COMPANION_V1"
 
 def detect_lan_ipv4():
     """Best-effort detection of the host's primary LAN IPv4 address (Windows & macOS)."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        # No packets are sent on UDP connect; OS picks the outbound LAN interface
-        sock.connect(("8.8.8.8", 80))
-        ip = sock.getsockname()[0]
-        if ip and not ip.startswith("127."):
-            return ip
-    except OSError:
-        pass
-    finally:
+    for target in (("8.8.8.8", 80), ("1.1.1.1", 80), ("192.168.1.1", 80), ("10.0.0.1", 80)):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            sock.close()
+            # No packets are sent on UDP connect; OS picks the outbound LAN interface
+            sock.connect(target)
+            ip = sock.getsockname()[0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and not ip.startswith("0."):
+                return ip
         except OSError:
             pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and not ip.startswith("0."):
+                return ip
+    except OSError:
+        pass
     try:
         ip = socket.gethostbyname(socket.gethostname())
         if ip:
@@ -47,6 +56,19 @@ def detect_lan_ipv4():
     except OSError:
         pass
     return "127.0.0.1"
+
+
+def detect_lan_broadcast_addresses():
+    """Return LAN broadcast targets (limited + /24 subnet broadcast) for proactive UDP discovery beacons."""
+    targets = ["255.255.255.255"]
+    lan_ip = detect_lan_ipv4()
+    if lan_ip and not lan_ip.startswith("127.") and not lan_ip.startswith("169.254."):
+        parts = lan_ip.split(".")
+        if len(parts) == 4:
+            sub_bcast = f"{parts[0]}.{parts[1]}.{parts[2]}.255"
+            if sub_bcast not in targets:
+                targets.append(sub_bcast)
+    return targets
 
 
 def friendly_os_name():
@@ -82,7 +104,8 @@ class CompanionManager:
         self._lock = threading.RLock()
 
         self._state = {
-            "enabled": False,
+            "enabled": True,
+            "user_disabled": False,
             "udp_port": int(udp_port),
             "http_port": int(http_port),
             "pin": generate_pairing_pin(),
@@ -93,6 +116,7 @@ class CompanionManager:
         self._udp_stop = threading.Event()
         self._udp_thread = None
         self._udp_sock = None
+        self._udp_bind_host = "0.0.0.0"
         self._udp_bound_port = 0
         self._udp_error = ""
 
@@ -108,7 +132,15 @@ class CompanionManager:
             with open(self.state_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                self._state["enabled"] = bool(data.get("enabled", False))
+                user_disabled = bool(data.get("user_disabled", False))
+                # Upgrade older installs (<=0.0.9-beta) that persisted the old default enabled=False
+                # unless the user explicitly clicked Disable (user_disabled=True).
+                if "user_disabled" in data:
+                    self._state["enabled"] = bool(data.get("enabled", True))
+                    self._state["user_disabled"] = user_disabled
+                else:
+                    self._state["enabled"] = True
+                    self._state["user_disabled"] = False
                 self._state["udp_port"] = int(data.get("udp_port") or DEFAULT_UDP_PORT)
                 self._state["http_port"] = int(data.get("http_port") or DEFAULT_HTTP_PORT)
                 pin = str(data.get("pin") or "").strip()
@@ -173,6 +205,7 @@ class CompanionManager:
                 sock.bind((bind_host, target_port))
                 sock.settimeout(0.25)
                 self._udp_sock = sock
+                self._udp_bind_host = str(bind_host or "0.0.0.0")
                 self._udp_bound_port = sock.getsockname()[1]
             except OSError as exc:
                 self._udp_error = str(exc)
@@ -190,11 +223,32 @@ class CompanionManager:
             self._udp_thread.start()
             return True
 
+    def _send_lan_beacon(self, sock):
+        if self._udp_bind_host in ("127.0.0.1", "localhost"):
+            return
+        port = int(self._udp_bound_port or self._state["udp_port"] or DEFAULT_UDP_PORT)
+        if port <= 0:
+            return
+        try:
+            payload = json.dumps(self._build_discovery_payload()).encode("utf-8")
+        except Exception:
+            return
+        for bcast_ip in detect_lan_broadcast_addresses():
+            try:
+                sock.sendto(payload, (bcast_ip, port))
+            except OSError:
+                pass
+
     def _udp_loop(self):
+        last_beacon = 0.0
         while not self._udp_stop.is_set():
             sock = self._udp_sock
             if sock is None:
                 break
+            now = time.monotonic()
+            if (now - last_beacon) >= 2.0:
+                last_beacon = now
+                self._send_lan_beacon(sock)
             try:
                 data, addr = sock.recvfrom(1024)
             except socket.timeout:
@@ -274,6 +328,7 @@ class CompanionManager:
         need_http_rebind = False
         with self._lock:
             self._state["enabled"] = bool(enabled)
+            self._state["user_disabled"] = not bool(enabled)
             if http_port is not None and int(http_port) > 0:
                 if self._http_bound_port and int(http_port) != self._http_bound_port:
                     need_http_rebind = True

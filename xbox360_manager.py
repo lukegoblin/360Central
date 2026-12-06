@@ -2843,16 +2843,20 @@ _XBOX_SCAN_CACHE = {}
 _XBOX_SCAN_CACHE_LOCK = threading.Lock()
 
 
-def _scandir_tree_size(root_dir, skip_dotfiles=False):
-    """Fast recursive directory size + file count using os.scandir() (avoids extra stat() syscalls on Windows)."""
+def _scandir_tree_size(root_dir, skip_dotfiles=False, max_depth=3, max_entries=256):
+    """Fast bounded recursive directory size + file count using os.scandir() (never stalls on huge folders)."""
     total_size = 0
     file_count = 0
-    stack = [root_dir]
-    while stack:
-        cur = stack.pop()
+    seen_entries = 0
+    stack = [(root_dir, 0)]
+    while stack and seen_entries < max_entries:
+        cur, depth = stack.pop()
         try:
             with os.scandir(cur) as it:
                 for ent in it:
+                    seen_entries += 1
+                    if seen_entries > max_entries:
+                        break
                     name = ent.name
                     if skip_dotfiles and (name.endswith('.part') or _is_ignorable_dotfile(name)):
                         continue
@@ -2860,8 +2864,8 @@ def _scandir_tree_size(root_dir, skip_dotfiles=False):
                         if ent.is_file(follow_symlinks=False):
                             total_size += ent.stat(follow_symlinks=False).st_size
                             file_count += 1
-                        elif ent.is_dir(follow_symlinks=False):
-                            stack.append(ent.path)
+                        elif ent.is_dir(follow_symlinks=False) and depth < max_depth:
+                            stack.append((ent.path, depth + 1))
                     except OSError:
                         continue
         except OSError:
@@ -6702,9 +6706,9 @@ def download_latest_dashboard_package(cache_dir, cancel_event=None, progress_cb=
     os.makedirs(cache_dir, exist_ok=True)
     direct_fallback = [
         (
-            'https://github.com/lukegoblin/360Central/releases/download/0.0.9-beta/360Central-Xbox360.zip',
+            'https://github.com/lukegoblin/360Central/releases/download/0.0.10-beta/360Central-Xbox360.zip',
             '360Central-Xbox360.zip',
-            '0.0.9-beta',
+            '0.0.10-beta',
         ),
         (
             'https://github.com/lukegoblin/360Central/releases/latest/download/360Central-Xbox360.zip',
@@ -6713,7 +6717,7 @@ def download_latest_dashboard_package(cache_dir, cancel_event=None, progress_cb=
         ),
     ]
     d_url, d_name, d_tag = _fetch_latest_github_asset(
-        ['lukegoblin/360Central@0.0.9-beta', 'lukegoblin/360Central'],
+        ['lukegoblin/360Central@0.0.10-beta', 'lukegoblin/360Central'],
         asset_hint='360central-xbox360',
         direct_urls=direct_fallback,
         require_hint=True,
@@ -6803,7 +6807,7 @@ def _package_compiled_dashboard_zip(
     dash_cfg = {
         'schema_version': 1,
         'dashboard_name': '360Central',
-        'dashboard_version': '0.0.9-beta',
+        'dashboard_version': '0.0.10-beta',
         'title_id': xex_meta.get('title_id') or '360C0001',
         'built_at_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         'theme': '360central-dark',

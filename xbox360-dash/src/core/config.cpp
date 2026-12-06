@@ -393,8 +393,17 @@ bool AtomicWriteTextFile(const std::string& path, const std::string& content) {
     if (std::rename(tmp_path.c_str(), norm.c_str()) == 0) {
         return true;
     }
+    if (FileExists(norm)) {
+        DeleteFilePath(norm);
+        if (std::rename(tmp_path.c_str(), norm.c_str()) == 0) {
+            return true;
+        }
+    }
     DeleteFilePath(tmp_path);
-    return false;
+    std::ofstream fallback(norm.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!fallback.is_open()) return false;
+    fallback.write(content.data(), static_cast<std::streamsize>(content.size()));
+    return fallback.good();
 #endif
 }
 
@@ -480,7 +489,7 @@ bool ListDirectoryFast(const std::string& dir_path, std::vector<DirEntry>& out_e
         e.name = name;
         e.full_path = JoinPath(base, name);
         bool resolved_type = false;
-#if defined(_DIRENT_HAVE_D_TYPE) && defined(DT_DIR) && defined(DT_REG)
+#if defined(__XSDK__) || (defined(_DIRENT_HAVE_D_TYPE) && defined(DT_DIR) && defined(DT_REG))
         if (ent->d_type == DT_DIR) {
             e.is_dir = true;
             resolved_type = true;

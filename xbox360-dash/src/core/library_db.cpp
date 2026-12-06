@@ -299,12 +299,53 @@ void LibraryDb::MergeScannedItems(const std::vector<LibraryItem>& scanned) {
                 copy.active_disc_index = mit->second.active_disc_index;
             }
             copy.custom_category = mit->second.custom_category;
-            if (copy.cover_path.empty() && !mit->second.cover_path.empty() && FileExists(mit->second.cover_path)) {
+            if (copy.cover_path.empty() && !mit->second.cover_path.empty()) {
                 copy.cover_path = mit->second.cover_path;
             }
         }
         items_.push_back(copy);
     }
+}
+
+bool LibraryDb::MergeIncrementalItems(const std::vector<LibraryItem>& delta_batch) {
+    if (delta_batch.empty()) return false;
+    std::map<std::string, size_t> id_to_idx;
+    for (size_t i = 0; i < items_.size(); ++i) {
+        id_to_idx[items_[i].id] = i;
+    }
+
+    bool changed = false;
+    items_.reserve(items_.size() + delta_batch.size());
+    for (size_t i = 0; i < delta_batch.size(); ++i) {
+        const LibraryItem& inc = delta_batch[i];
+        if (inc.id.empty()) continue;
+        std::map<std::string, size_t>::iterator it = id_to_idx.find(inc.id);
+        if (it != id_to_idx.end()) {
+            LibraryItem& dst = items_[it->second];
+            bool fav = dst.favorite;
+            u32 pc = dst.play_count;
+            u64 lp = dst.last_played_unix;
+            u8 ad = dst.active_disc_index;
+            std::string cc = dst.custom_category;
+            std::string cov = dst.cover_path;
+
+            dst = inc;
+            dst.favorite = fav;
+            dst.play_count = pc;
+            dst.last_played_unix = lp;
+            if (ad < dst.disc_count) dst.active_disc_index = ad;
+            dst.custom_category = cc;
+            if (dst.cover_path.empty() && !cov.empty()) {
+                dst.cover_path = cov;
+            }
+            changed = true;
+        } else {
+            id_to_idx[inc.id] = items_.size();
+            items_.push_back(inc);
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 LibraryItem* LibraryDb::FindById(const std::string& id) {

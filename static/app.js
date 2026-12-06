@@ -2147,16 +2147,25 @@ class Central360 {
                 if (!res.ok) { this.stopLibraryScanPoll(); return; }
                 const st = await res.json();
                 this.updateScanStatusChip(Boolean(st.scanning), st.stage, st.found_count || 0);
+                // Stream newly found games live into the Library while the scan is still running!
+                if ((st.scan_version || 0) !== this._libraryScanVersion) {
+                    this.loadLibrary(false, false);
+                } else if (st.scanning && this.libraryItems.length === 0 && this.activeView === 'library') {
+                    const grid = document.getElementById('libraryGrid');
+                    const p = grid?.querySelector('.loading-box p');
+                    if (p) {
+                        const cnt = st.found_count > 0 ? ` (${st.found_count.toLocaleString()} found so far)` : '';
+                        p.textContent = `${st.stage || 'Scanning library...'}${cnt}`;
+                    }
+                }
                 if (!st.scanning) {
                     this.stopLibraryScanPoll();
-                    if ((st.scan_version || 0) !== this._libraryScanVersion) {
-                        this.loadLibrary(false, false);
-                    }
+                    this.loadLibrary(false, false);
                 }
             } catch (_) {
                 this.stopLibraryScanPoll();
             }
-        }, 700);
+        }, 550);
     }
 
     stopLibraryScanPoll() {
@@ -2251,7 +2260,8 @@ class Central360 {
 
             if (this.activeView === 'library' || this.libraryItems.length === 0) {
                 if (data.scanning && this.libraryItems.length === 0) {
-                    grid.innerHTML = `<div class="loading-box" style="grid-column: 1 / -1;"><span class="spinner"></span><p>${this.escapeHtml(data.scan_stage || 'Scanning library in background...')}</p></div>`;
+                    const cntNote = (data.scan_found || 0) > 0 ? ` (${Number(data.scan_found).toLocaleString()} found so far)` : '';
+                    grid.innerHTML = `<div class="loading-box" style="grid-column: 1 / -1;"><span class="spinner"></span><p>${this.escapeHtml((data.scan_stage || 'Scanning library in background...') + cntNote)}</p></div>`;
                 } else {
                     this.renderLibrary();
                 }

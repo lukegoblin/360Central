@@ -21,6 +21,8 @@ typedef SOCKET c360_csock_t;
 #define C360_CSOCK_CLOSE(s) closesocket(s)
 #else
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #ifdef __XSDK__
@@ -339,13 +341,154 @@ bool CompanionClient::ProbeHostHttp(
     return true;
 }
 
+static void ParseAndAppendDiscoveredHost(
+    const std::string& txt,
+    u32 sender_ip_host_order,
+    const std::string& broadcast_ip,
+    std::vector<DiscoveredCompanionHost>& out_hosts
+) {
+    std::string proto;
+    if (!ExtractJsonStringField(txt, "protocol", proto) || proto != "360CENTRAL_COMPANION_V1") {
+        return;
+    }
+
+    DiscoveredCompanionHost h;
+    ExtractJsonStringField(txt, "name", h.name);
+    ExtractJsonStringField(txt, "os", h.os_name);
+    ExtractJsonStringField(txt, "host_ip", h.host_ip);
+    ExtractJsonIntField(txt, "http_port", h.http_port);
+    ExtractJsonBoolField(txt, "ai_enabled", h.ai_enabled);
+    ExtractJsonStringField(txt, "ai_model", h.ai_model);
+    ExtractJsonStringField(txt, "version", h.version);
+
+    char ip_buf[32];
+    C360_SNPRINTF(ip_buf, sizeof(ip_buf), "%u.%u.%u.%u",
+                  (sender_ip_host_order >> 24) & 0xFFu,
+                  (sender_ip_host_order >> 16) & 0xFFu,
+                  (sender_ip_host_order >> 8) & 0xFFu,
+                  sender_ip_host_order & 0xFFu);
+    if (h.host_ip.empty() || h.host_ip == "127.0.0.1" || broadcast_ip == "127.0.0.1") {
+        h.host_ip = ip_buf;
+    }
+    if (h.http_port <= 0) h.http_port = kCompanionDefaultHttpPort;
+
+    for (size_t j = 0; j < out_hosts.size(); ++j) {
+        if (out_hosts[j].host_ip == h.host_ip && out_hosts[j].http_port == h.http_port) {
+            return;
+        }
+    }
+    out_hosts.push_back(h);
+}
+
+#ifdef __XSDK__
+// Fast parallel non-blocking TCP /24 subnet sweep on port 36001 (used ONLY when UDP broadcast is blocked)
+static void SweepLocalSubnetHttp(
+    int http_port,
+    std::vector<DiscoveredCompanionHost>& out_hosts
+) {
+    struct in_addr my_ip;
+    std::memset(&my_ip, 0, sizeof(my_ip));
+    if (xsdk_net_address(&my_ip) != 0 || my_ip.s_addr == 0) return;
+
+    u32 my_h = ntohl(my_ip.s_addr);
+    u32 a = (my_h >> 24) & 0xFFu;
+    u32 b = (my_h >> 16) & 0xFFu;
+    u32 c = (my_h >> 8) & 0xFFu;
+    u32 self_d = my_h & 0xFFu;
+    if (a == 0 || a == 127 || (a == 169 && b == 254)) return;
+
+    int port = (http_port > 0 && http_port <= 65535) ? http_port : kCompanionDefaultHttpPort;
+    const int kBatch = 20;
+
+    for (int start = 1; start <= 254 && out_hosts.empty(); start += kBatch) {
+        int fds[20];
+        int hosts_d[20];
+        struct pollfd pfds[20];
+        int n = 0;
+
+        for (int d = start; d < start + kBatch && d <= 254; ++d) {
+            if (static_cast<u32>(d) == self_d) continue;
+            int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s < 0) break;
+            int flags = fcntl(s, F_GETFL, 0);
+            if (flags < 0) flags = 0;
+            fcntl(s, F_SETFL, flags | O_NONBLOCK);
+
+            sockaddr_in dst;
+            std::memset(&dst, 0, sizeof(dst));
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(static_cast<u16>(port));
+            dst.sin_addr.s_addr = htonl((a << 24) | (b << 16) | (c << 8) | static_cast<u32>(d));
+
+            int rc = connect(s, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+            if (rc == 0) {
+                // Immediate connect on LAN!
+                ::close(s);
+                char cand_ip[32];
+                C360_SNPRINTF(cand_ip, sizeof(cand_ip), "%u.%u.%u.%d", a, b, c, d);
+                DiscoveredCompanionHost found;
+                if (CompanionClient::ProbeHostHttp(cand_ip, port, found)) {
+                    out_hosts.push_back(found);
+                }
+                continue;
+            }
+            if (errno != EINPROGRESS && errno != EWOULDBLOCK) {
+                ::close(s);
+                continue;
+            }
+            fds[n] = s;
+            hosts_d[n] = d;
+            pfds[n].fd = s;
+            pfds[n].events = POLLOUT;
+            pfds[n].revents = 0;
+            ++n;
+        }
+
+        if (n > 0) {
+            int ready = poll(pfds, static_cast<unsigned int>(n), 130);
+            std::vector<std::string> open_candidates;
+            if (ready > 0) {
+                for (int i = 0; i < n; ++i) {
+                    if (pfds[i].revents & POLLOUT) {
+                        int so_err = 0;
+                        socklen_t elen = sizeof(so_err);
+                        if (getsockopt(fds[i], SOL_SOCKET, SO_ERROR, &so_err, &elen) == 0 && so_err == 0) {
+                            char cand_ip[32];
+                            C360_SNPRINTF(cand_ip, sizeof(cand_ip), "%u.%u.%u.%d", a, b, c, hosts_d[i]);
+                            open_candidates.push_back(cand_ip);
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < n; ++i) {
+                ::close(fds[i]);
+            }
+            for (size_t k = 0; k < open_candidates.size(); ++k) {
+                DiscoveredCompanionHost found;
+                if (CompanionClient::ProbeHostHttp(open_candidates[k], port, found)) {
+                    bool dup = false;
+                    for (size_t j = 0; j < out_hosts.size(); ++j) {
+                        if (out_hosts[j].host_ip == found.host_ip && out_hosts[j].http_port == found.http_port) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) out_hosts.push_back(found);
+                }
+            }
+        }
+    }
+}
+#endif
+
 bool CompanionClient::DiscoverHostsOnLan(
     std::vector<DiscoveredCompanionHost>& out_hosts,
     int udp_port,
     int timeout_ms,
     const std::string& broadcast_ip,
     const std::string& hint_host_ip,
-    int hint_http_port
+    int hint_http_port,
+    bool allow_tcp_sweep
 ) {
     out_hosts.clear();
 
@@ -431,38 +574,7 @@ bool CompanionClient::DiscoverHostsOnLan(
                 buf[got] = '\0';
 
                 std::string txt(buf, static_cast<size_t>(got));
-                std::string proto;
-                if (!ExtractJsonStringField(txt, "protocol", proto) || proto != "360CENTRAL_COMPANION_V1") {
-                    continue;
-                }
-
-                DiscoveredCompanionHost h;
-                ExtractJsonStringField(txt, "name", h.name);
-                ExtractJsonStringField(txt, "os", h.os_name);
-                ExtractJsonStringField(txt, "host_ip", h.host_ip);
-                ExtractJsonIntField(txt, "http_port", h.http_port);
-                ExtractJsonBoolField(txt, "ai_enabled", h.ai_enabled);
-                ExtractJsonStringField(txt, "ai_model", h.ai_model);
-                ExtractJsonStringField(txt, "version", h.version);
-
-                // Prefer sender source IP if response reported loopback or empty
-                u32 from_ip = ntohl(from.sin_addr.s_addr);
-                char ip_buf[32];
-                C360_SNPRINTF(ip_buf, sizeof(ip_buf), "%u.%u.%u.%u",
-                              (from_ip >> 24) & 0xFF, (from_ip >> 16) & 0xFF,
-                              (from_ip >> 8) & 0xFF, from_ip & 0xFF);
-                if (h.host_ip.empty() || h.host_ip == "127.0.0.1" || broadcast_ip == "127.0.0.1") {
-                    h.host_ip = ip_buf;
-                }
-
-                bool dup = false;
-                for (size_t j = 0; j < out_hosts.size(); ++j) {
-                    if (out_hosts[j].host_ip == h.host_ip && out_hosts[j].http_port == h.http_port) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) out_hosts.push_back(h);
+                ParseAndAppendDiscoveredHost(txt, ntohl(from.sin_addr.s_addr), broadcast_ip, out_hosts);
             }
 
             if (!out_hosts.empty()) break;
@@ -470,13 +582,76 @@ bool CompanionClient::DiscoverHostsOnLan(
         C360_CSOCK_CLOSE(sock);
     }
 
-    // Fallback: if UDP broadcast was blocked by router/firewall but we have a hint IP, probe HTTP directly!
+    // Layer 2: Direct HTTP probe fallback to hint IP when router/firewall drops UDP broadcast
     if (out_hosts.empty() && !hint_host_ip.empty()) {
         DiscoveredCompanionHost direct;
         if (ProbeHostHttp(hint_host_ip, hint_http_port, direct)) {
             out_hosts.push_back(direct);
         }
     }
+
+    // Layer 3: Passive UDP beacon catch on port 36000 (catches PC's 2s outbound LAN broadcast
+    // even when Windows Firewall blocks unsolicited inbound UDP probes from the Xbox 360)
+    if (out_hosts.empty() && broadcast_ip != "127.0.0.1" && udp_port > 0) {
+        c360_csock_t bsock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (bsock != C360_CSOCK_INVALID) {
+            int reuse = 1;
+            setsockopt(bsock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+            sockaddr_in baddr;
+            std::memset(&baddr, 0, sizeof(baddr));
+            baddr.sin_family = AF_INET;
+            baddr.sin_port = htons(static_cast<u16>(udp_port));
+            baddr.sin_addr.s_addr = htonl(INADDR_ANY);
+            if (bind(bsock, reinterpret_cast<sockaddr*>(&baddr), sizeof(baddr)) == 0) {
+                int listen_ms = (timeout_ms >= 900) ? 2100 : timeout_ms;
+                char buf[2048];
+#ifdef __XSDK__
+                struct pollfd pfd;
+                pfd.fd = bsock;
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                int ready = poll(&pfd, 1, listen_ms);
+#else
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(bsock, &rfds);
+                struct timeval tv;
+                tv.tv_sec = listen_ms / 1000;
+                tv.tv_usec = (listen_ms % 1000) * 1000;
+                int ready = select(static_cast<int>(bsock) + 1, &rfds, NULL, NULL, &tv);
+#endif
+                if (ready > 0) {
+                    sockaddr_in from;
+                    std::memset(&from, 0, sizeof(from));
+#if defined(_XBOX) || defined(_WIN32)
+                    int from_len = sizeof(from);
+#else
+                    socklen_t from_len = sizeof(from);
+#endif
+                    int got = recvfrom(bsock, buf, sizeof(buf) - 1, 0,
+                                       reinterpret_cast<sockaddr*>(&from), &from_len);
+                    if (got > 0) {
+                        buf[got] = '\0';
+                        ParseAndAppendDiscoveredHost(
+                            std::string(buf, static_cast<size_t>(got)),
+                            ntohl(from.sin_addr.s_addr), broadcast_ip, out_hosts
+                        );
+                    }
+                }
+            }
+            C360_CSOCK_CLOSE(bsock);
+        }
+    }
+
+    // Layer 4: Fast parallel non-blocking TCP /24 subnet sweep on port 36001 (works even when
+    // Wi-Fi AP isolation or strict firewalls block 100% of UDP broadcast packets)
+#ifdef __XSDK__
+    if (out_hosts.empty() && allow_tcp_sweep && broadcast_ip != "127.0.0.1") {
+        SweepLocalSubnetHttp(hint_http_port > 0 ? hint_http_port : kCompanionDefaultHttpPort, out_hosts);
+    }
+#else
+    (void)allow_tcp_sweep;
+#endif
     return !out_hosts.empty();
 }
 

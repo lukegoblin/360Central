@@ -568,6 +568,9 @@ int main(int argc, char** argv) {
     bool was_online = c360::IsNetworkOnline();
     bool prev_guide_open = false;
     int ftp_boot_retries = 0;
+    size_t partial_saved_count = 0;
+    bool companion_boot_discovered = false;
+    c360::UiOverlay prev_overlay = ui.CurrentOverlay();
 
     for (;;) {
         // Check network link every ~2 seconds (120 frames): the instant Ethernet/Wi-Fi connects,
@@ -628,11 +631,58 @@ int main(int argc, char** argv) {
             if (now_online && !remote_pad.IsListening()) {
                 remote_pad.Start(c360::kStreamDefaultPadUdpPort);
             }
-            if (now_online && settings.companion_enabled && companion.IsConfigured() && !companion_status.connected && loop_frame <= 360) {
-                std::string cerr_retry;
-                if (companion.FetchStatus(companion_status, cerr_retry)) {
-                    ui.SetCompanionState(companion_status, settings.companion_host, settings.companion_port,
-                                         static_cast<int>(pending_wishlist.size()));
+            if (now_online && !companion_status.connected && (!companion_boot_discovered || loop_frame <= 360)) {
+                bool connected_now = false;
+                if (settings.companion_enabled && companion.IsConfigured()) {
+                    std::string cerr_retry;
+                    if (companion.FetchStatus(companion_status, cerr_retry)) {
+                        connected_now = true;
+                        ui.SetCompanionState(companion_status, settings.companion_host, settings.companion_port,
+                                             static_cast<int>(pending_wishlist.size()));
+                    }
+                }
+                if (!connected_now && !companion_boot_discovered && loop_frame >= 60) {
+                    companion_boot_discovered = true;
+                    std::string hint_ip = !settings.companion_host.empty() ? settings.companion_host : stream_cfg.target_ip;
+                    int hint_port = settings.companion_port > 0 ? settings.companion_port : c360::kCompanionDefaultHttpPort;
+                    // Run automatic LAN discovery (also recovers if PC DHCP IP changed since pre-config!)
+                    discovered_hosts.clear();
+                    bool allow_sweep = companion.IsConfigured();
+                    if (c360::CompanionClient::DiscoverHostsOnLan(
+                            discovered_hosts, c360::kCompanionUdpPort, 700, "255.255.255.255",
+                            hint_ip, hint_port, allow_sweep) && !discovered_hosts.empty()) {
+                        if (stream_cfg.target_ip.empty()) {
+                            stream_cfg.target_ip = discovered_hosts[0].host_ip;
+                            c360::SaveStreamConfig(dash_dir, stream_cfg);
+                            stream_client.Configure(stream_cfg);
+                            ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg);
+                        }
+                        if (!settings.companion_token.empty()) {
+                            for (size_t di = 0; di < discovered_hosts.size(); ++di) {
+                                companion.Configure(discovered_hosts[di].host_ip, discovered_hosts[di].http_port, settings.companion_token);
+                                std::string rerr;
+                                if (companion.FetchStatus(companion_status, rerr)) {
+                                    settings.companion_enabled = true;
+                                    settings.companion_host = discovered_hosts[di].host_ip;
+                                    settings.companion_port = discovered_hosts[di].http_port;
+                                    c360::SaveDashboardSettings(dash_dir, settings);
+                                    stream_cfg.target_ip = discovered_hosts[di].host_ip;
+                                    c360::SaveStreamConfig(dash_dir, stream_cfg);
+                                    stream_client.Configure(stream_cfg);
+                                    ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg);
+                                    ui.SetCompanionState(companion_status, settings.companion_host, settings.companion_port,
+                                                         static_cast<int>(pending_wishlist.size()),
+                                                         "Auto-connected to " + discovered_hosts[di].name + "!");
+                                    break;
+                                }
+                            }
+                        } else {
+                            char fbuf[128];
+                            C360_SNPRINTF(fbuf, sizeof(fbuf), "Auto-found %s (%s) on LAN. Press [A] to pair.",
+                                          discovered_hosts[0].name.c_str(), discovered_hosts[0].host_ip.c_str());
+                            ui.SetDiscoveredHosts(discovered_hosts, fbuf);
+                        }
+                    }
                 }
             }
             was_online = now_online;
@@ -664,12 +714,18 @@ int main(int argc, char** argv) {
         }
         ++loop_frame;
 
-        // Stream incremental scan batches to the UI so massive game libraries appear immediately
+        // Stream incremental scan batches to the UI WITHOUT clearing cached games
         if (scanner.HasPartialResults()) {
             std::vector<c360::LibraryItem> partial;
             if (scanner.TakePartialResults(partial)) {
-                library.MergeScannedItems(partial);
-                ui.RebuildFilteredList(library);
+                if (library.MergeIncrementalItems(partial)) {
+                    ui.RebuildFilteredList(library);
+                    // Checkpoint library.db after the first batch and every 500 newly discovered games
+                    if (partial_saved_count == 0 || library.Items().size() >= partial_saved_count + 500) {
+                        library.Save(db_path);
+                        partial_saved_count = library.Items().size();
+                    }
+                }
             }
         }
 
@@ -679,6 +735,7 @@ int main(int argc, char** argv) {
             if (scanner.TakeResults(scanned)) {
                 library.MergeScannedItems(scanned);
                 library.Save(db_path);
+                partial_saved_count = library.Items().size();
                 ui.RebuildFilteredList(library);
                 if (settings.auto_scrape_covers && c360::IsNetworkOnline()) {
                     const c360::LibraryItem* cur_cov = ui.FocusedItem(library);
@@ -846,6 +903,7 @@ int main(int argc, char** argv) {
             ftp_server.SetMountsFromDrives(drives);
             ui.BindServices(drives, &file_manager, &launch_ini, &theme_manager);
             ui.SetSalviaContext(salvia_backend, consoles);
+            partial_saved_count = 0;
             scanner.Start(drives, txbm_cfg, consoles, &settings.custom_scan_paths);
             toast_msg = "Rescanning all storage devices...";
             toast_timer = 120;
@@ -999,15 +1057,44 @@ int main(int argc, char** argv) {
             std::string hint_ip = !settings.companion_host.empty() ? settings.companion_host : stream_cfg.target_ip;
             int hint_port = settings.companion_port > 0 ? settings.companion_port : c360::kCompanionDefaultHttpPort;
             c360::CompanionClient::DiscoverHostsOnLan(
-                discovered_hosts, c360::kCompanionUdpPort, 1100, "255.255.255.255", hint_ip, hint_port
+                discovered_hosts, c360::kCompanionUdpPort, 1100, "255.255.255.255", hint_ip, hint_port, true
             );
-            char dbuf[128];
+            char dbuf[144];
             if (!discovered_hosts.empty()) {
-                C360_SNPRINTF(dbuf, sizeof(dbuf), "Found %u Windows/macOS 360Central host(s) on LAN. Press [A] to pair.",
-                              static_cast<unsigned int>(discovered_hosts.size()));
+                if (stream_cfg.target_ip.empty()) {
+                    stream_cfg.target_ip = discovered_hosts[0].host_ip;
+                    c360::SaveStreamConfig(dash_dir, stream_cfg);
+                    stream_client.Configure(stream_cfg);
+                    ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg);
+                }
+                bool auto_reconnected = false;
+                if (!settings.companion_token.empty() && !companion_status.connected) {
+                    for (size_t di = 0; di < discovered_hosts.size(); ++di) {
+                        companion.Configure(discovered_hosts[di].host_ip, discovered_hosts[di].http_port, settings.companion_token);
+                        std::string rerr;
+                        if (companion.FetchStatus(companion_status, rerr)) {
+                            settings.companion_enabled = true;
+                            settings.companion_host = discovered_hosts[di].host_ip;
+                            settings.companion_port = discovered_hosts[di].http_port;
+                            c360::SaveDashboardSettings(dash_dir, settings);
+                            ui.SetCompanionState(companion_status, settings.companion_host, settings.companion_port,
+                                                 static_cast<int>(pending_wishlist.size()),
+                                                 "Connected to " + discovered_hosts[di].name + "!");
+                            auto_reconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if (auto_reconnected) {
+                    C360_SNPRINTF(dbuf, sizeof(dbuf), "Connected to %s (%s)!",
+                                  discovered_hosts[0].name.c_str(), discovered_hosts[0].host_ip.c_str());
+                } else {
+                    C360_SNPRINTF(dbuf, sizeof(dbuf), "Found %u 360Central PC host(s) on LAN. Press [A] to pair.",
+                                  static_cast<unsigned int>(discovered_hosts.size()));
+                }
             } else {
-                C360_SNPRINTF(dbuf, sizeof(dbuf), "No LAN hosts responded on UDP %d. Enable Companion Server on PC or press [Y] for Manual IP.",
-                              c360::kCompanionUdpPort);
+                C360_SNPRINTF(dbuf, sizeof(dbuf), "No PC host found on LAN (UDP %d / TCP %d). Check PC firewall or press [Y] for Manual IP.",
+                              c360::kCompanionUdpPort, c360::kCompanionDefaultHttpPort);
             }
             ui.SetDiscoveredHosts(discovered_hosts, dbuf);
             toast_msg = dbuf;
@@ -1484,6 +1571,29 @@ int main(int argc, char** argv) {
                 }
             }
         }
+
+        // Auto-discover desktop server the first time user opens the PC Companion overlay
+        c360::UiOverlay cur_ov = ui.CurrentOverlay();
+        if (cur_ov == c360::OVERLAY_COMPANION && prev_overlay != c360::OVERLAY_COMPANION &&
+            !companion_status.connected && discovered_hosts.empty() && c360::IsNetworkOnline()) {
+            std::string hint_ip = !settings.companion_host.empty() ? settings.companion_host : stream_cfg.target_ip;
+            int hint_port = settings.companion_port > 0 ? settings.companion_port : c360::kCompanionDefaultHttpPort;
+            if (c360::CompanionClient::DiscoverHostsOnLan(
+                    discovered_hosts, c360::kCompanionUdpPort, 900, "255.255.255.255", hint_ip, hint_port, true) &&
+                !discovered_hosts.empty()) {
+                if (stream_cfg.target_ip.empty()) {
+                    stream_cfg.target_ip = discovered_hosts[0].host_ip;
+                    c360::SaveStreamConfig(dash_dir, stream_cfg);
+                    stream_client.Configure(stream_cfg);
+                    ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg);
+                }
+                char fbuf[144];
+                C360_SNPRINTF(fbuf, sizeof(fbuf), "Found %s (%s) on LAN. Press [A] to pair.",
+                              discovered_hosts[0].name.c_str(), discovered_hosts[0].host_ip.c_str());
+                ui.SetDiscoveredHosts(discovered_hosts, fbuf);
+            }
+        }
+        prev_overlay = cur_ov;
 
         c360::StreamBridgeClient* xsdk_vid_cap = NULL;
 #ifdef __XSDK__

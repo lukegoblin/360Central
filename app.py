@@ -2741,9 +2741,10 @@ def invalidate_library_cache(trigger_rescan=False):
         _start_background_library_scan(force=True)
 
 
-def _collect_library_snapshot(progress_cb=None):
+def _collect_library_snapshot(progress_cb=None, partial_cb=None):
     """Scan Xbox 360 GOD/XBLA/DLC/TU, Original Xbox, Salvia ROMs, and Downloads into one unified list.
-    Optimized with os.scandir(), O(1) protected-dir prefix checks, mtime-cached subdir sizes, and O(1) cover index.
+    Optimized with os.scandir(), O(1) protected-dir prefix checks, mtime-cached subdir sizes, O(1) cover index,
+    and live incremental batch streaming so giant libraries show games immediately without stalling.
     """
     items = []
     settings = get_target_settings()
@@ -2752,12 +2753,35 @@ def _collect_library_snapshot(progress_cb=None):
     scanned_content_dirs = set()
     scanned_xog_dirs = set()
 
-    def _emit(stage):
+    # Build O(1) cover-cache index up front (<2ms) so every streamed batch immediately knows cached covers
+    cached_asset_idx = {fn for fn, sz in x360.list_cached_asset_filenames(ASSETS_CACHE_DIR) if sz > 200}
+
+    def _annotate_cover(it):
+        ext0 = (it.get('formats') or [''])[0]
+        eff_ck = infer_console_from_ext(it.get('console_key', ''), ext0)
+        it['has_cached_cover'] = x360.has_cached_asset_in_index(eff_ck, it.get('asset_key', ''), 'boxart', cached_asset_idx)
+        return it
+
+    last_published_idx = [0]
+    last_published_ts = [time.monotonic()]
+
+    def _emit(stage, force_partial=False):
         if progress_cb:
             try:
                 progress_cb(stage, len(items))
             except Exception:
                 pass
+        if partial_cb and len(items) > last_published_idx[0]:
+            now_m = time.monotonic()
+            delta = len(items) - last_published_idx[0]
+            if force_partial or delta >= 60 or (now_m - last_published_ts[0]) >= 0.35:
+                batch = items[last_published_idx[0]:]
+                last_published_idx[0] = len(items)
+                last_published_ts[0] = now_m
+                try:
+                    partial_cb(batch, stage, dict(target_info))
+                except Exception:
+                    pass
 
     _emit('Scanning Xbox 360 & Original Xbox titles...')
     try:
@@ -2783,12 +2807,16 @@ def _collect_library_snapshot(progress_cb=None):
             xbox_seen_tids.add(g['title_id'])
             g['source'] = 'target'
             g['asset_key'] = g['title_id']
-            items.append(g)
+            items.append(_annotate_cover(g))
+        if items:
+            _emit('Loaded Xbox 360 & Original Xbox titles', force_partial=True)
 
         if target is not None and isinstance(target, x360.FTPTarget):
             _emit('Scanning FTP Salvia ROM folders...')
             try:
-                items.extend(target.scan_salvia_roms(CONSOLE_CONFIG))
+                for fg in target.scan_salvia_roms(CONSOLE_CONFIG):
+                    items.append(_annotate_cover(fg))
+                _emit('Loaded FTP Salvia ROMs', force_partial=True)
             except Exception as ftp_rom_err:
                 logger.warning(f"FTP Salvia ROM scan notice: {ftp_rom_err}")
     except Exception as e:
@@ -2807,7 +2835,7 @@ def _collect_library_snapshot(progress_cb=None):
                     xbox_seen_tids.add(g['title_id'])
                     g['source'] = 'local_folder'
                     g['asset_key'] = g['title_id']
-                    items.append(g)
+                    items.append(_annotate_cover(g))
 
     custom_xog = get_download_folder('xbox_og')
     if custom_xog and os.path.isdir(custom_xog) and os.path.abspath(custom_xog) not in scanned_xog_dirs:
@@ -2819,7 +2847,7 @@ def _collect_library_snapshot(progress_cb=None):
                 xbox_seen_tids.add(g['title_id'])
                 g['source'] = 'local_folder'
                 g['asset_key'] = g['title_id']
-                items.append(g)
+                items.append(_annotate_cover(g))
 
     # Pre-normalize protected system directories for fast O(1)/prefix checks (avoids O(N*M) commonpath syscalls)
     all_dl_folders = get_all_download_folders()
@@ -2943,7 +2971,7 @@ def _collect_library_snapshot(progress_cb=None):
                     if fcount == 0:
                         continue
                     item_id = 'rom_' + hashlib.md5(full.encode('utf-8')).hexdigest()[:10]
-                    items.append({
+                    items.append(_annotate_cover({
                         'id': item_id,
                         'title': entry,
                         'title_id': '',
@@ -2970,7 +2998,8 @@ def _collect_library_snapshot(progress_cb=None):
                             'type_label': f'{display_name} Disc Set',
                         }],
                         'dlcs': [], 'tus': [], 'xblas': [], 'other_items': [],
-                    })
+                    }))
+                    _emit(f'Scanning {display_name}...')
                     continue
 
                 try:
@@ -2987,7 +3016,7 @@ def _collect_library_snapshot(progress_cb=None):
                 global_seen_paths.add(full_key)
                 ext = ext_raw.lstrip('.').upper()
                 item_id = 'rom_' + hashlib.md5(full.encode('utf-8')).hexdigest()[:10]
-                items.append({
+                items.append(_annotate_cover({
                     'id': item_id,
                     'title': stem,
                     'title_id': '',
@@ -3014,24 +3043,19 @@ def _collect_library_snapshot(progress_cb=None):
                         'type_label': display_name,
                     }],
                     'dlcs': [], 'tus': [], 'xblas': [], 'other_items': [],
-                })
+                }))
+                if (len(items) - last_published_idx[0]) >= 60:
+                    _emit(f'Scanning {display_name}...')
 
     for ckey, cfg in CONSOLE_CONFIG.items():
         if cfg.get('group') == 'salvia':
             scan_rom_console(ckey, cfg['name'], cfg['folder'])
+            _emit(f'Scanned {cfg["name"]}', force_partial=True)
 
     dl_unspec = get_unspecified_downloads_dir()
     if dl_unspec and os.path.isdir(dl_unspec):
         scan_rom_console('all', 'Downloads', None, extra_dirs=[dl_unspec])
     scan_rom_console('other', 'Other', 'other')
-
-    # Single os.scandir() cover-cache check (O(1) per item instead of N*3 disk stats!)
-    _emit('Checking cover cache...')
-    cached_asset_idx = {fn for fn, sz in x360.list_cached_asset_filenames(ASSETS_CACHE_DIR) if sz > 200}
-    for it in items:
-        ext0 = (it.get('formats') or [''])[0]
-        eff_ck = infer_console_from_ext(it.get('console_key', ''), ext0)
-        it['has_cached_cover'] = x360.has_cached_asset_in_index(eff_ck, it.get('asset_key', ''), 'boxart', cached_asset_idx)
 
     items.sort(key=lambda x: (0 if x['platform'] in ('xbox360', 'xbla', 'xbox_og') else 1, x['title'].lower()))
     return {'items': items, 'count': len(items), 'target': target_info}
@@ -3044,9 +3068,37 @@ def _library_scan_worker():
             def _on_prog(stage, found_count):
                 with _LIBRARY_CACHE_LOCK:
                     _LIBRARY_CACHE['stage'] = stage
-                    _LIBRARY_CACHE['found_count'] = found_count
+                    _LIBRARY_CACHE['found_count'] = max(_LIBRARY_CACHE['found_count'], found_count)
 
-            snap = _collect_library_snapshot(progress_cb=_on_prog)
+            def _on_partial(new_batch, stage, tinfo):
+                if not new_batch:
+                    return
+                with _LIBRARY_CACHE_LOCK:
+                    cur_snap = _LIBRARY_CACHE['snapshot']
+                    existing_items = list(cur_snap['items']) if (cur_snap and cur_snap.get('items')) else []
+                    by_id = {it['id']: idx for idx, it in enumerate(existing_items) if it and it.get('id')}
+                    added_or_updated = False
+                    for it in new_batch:
+                        iid = it.get('id')
+                        if not iid:
+                            continue
+                        if iid in by_id:
+                            existing_items[by_id[iid]] = it
+                        else:
+                            by_id[iid] = len(existing_items)
+                            existing_items.append(it)
+                            added_or_updated = True
+                    if added_or_updated or cur_snap is None:
+                        _LIBRARY_CACHE['snapshot'] = {
+                            'items': existing_items,
+                            'count': len(existing_items),
+                            'target': tinfo or (cur_snap.get('target') if cur_snap else {}),
+                        }
+                        _LIBRARY_CACHE['version'] += 1
+                    _LIBRARY_CACHE['stage'] = stage
+                    _LIBRARY_CACHE['found_count'] = max(_LIBRARY_CACHE['found_count'], len(existing_items))
+
+            snap = _collect_library_snapshot(progress_cb=_on_prog, partial_cb=_on_partial)
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             _save_persisted_library_cache(snap)
             with _LIBRARY_CACHE_LOCK:
@@ -5066,7 +5118,7 @@ def _companion_status_summary():
 
 COMPANION_MGR = comp_mod.CompanionManager(
     state_file=os.path.join(DATA_DIR, 'companion.json'),
-    app_version='0.0.9-beta',
+    app_version='0.0.10-beta',
     status_provider=_companion_status_summary,
 )
 
@@ -9121,6 +9173,38 @@ def _pick_listen_port():
     return 5000
 
 
+_BG_SERVICES_STARTED = False
+_BG_SERVICES_LOCK = threading.Lock()
+
+
+def start_background_services():
+    """Start instant background library scan, LAN PC Companion Server (UDP 36000 + HTTP 36001),
+    and Audio/Video Stream Receiver (UDP 36002 + TCP 36003). Idempotent and called by both
+    direct `app.py` execution (macOS/CLI) and `windows/launcher.py` (`360Central.exe`).
+    """
+    global _BG_SERVICES_STARTED
+    with _BG_SERVICES_LOCK:
+        if _BG_SERVICES_STARTED:
+            return
+        _BG_SERVICES_STARTED = True
+
+    try:
+        _start_background_library_scan(force=False)
+    except Exception:
+        pass
+
+    try:
+        if COMPANION_MGR.is_enabled():
+            COMPANION_MGR.start_udp_responder()
+            COMPANION_MGR.start_http_listener(app)
+            if not STREAM_RX.is_running():
+                STREAM_RX.start()
+            ccfg = COMPANION_MGR.get_server_config()
+            print(f"  LAN Companion ON  : http://{ccfg['host_ip']}:{ccfg['http_port']} (UDP {ccfg['udp_port']}, PIN {ccfg['pin']})")
+    except Exception:
+        pass
+
+
 if __name__ == '__main__':
     _start_parent_watchdog()
     debug_mode = False if IS_FROZEN else (os.environ.get('FLASK_DEBUG', '').lower() in ('1', 'true', 'yes'))
@@ -9137,12 +9221,6 @@ if __name__ == '__main__':
     print("  Press Ctrl+C to stop\n")
     print("=" * 60)
 
-    if COMPANION_MGR.is_enabled():
-        COMPANION_MGR.start_udp_responder()
-        COMPANION_MGR.start_http_listener(app)
-        if not STREAM_RX.is_running():
-            STREAM_RX.start()
-        ccfg = COMPANION_MGR.get_server_config()
-        print(f"  LAN Companion ON  : http://{ccfg['host_ip']}:{ccfg['http_port']} (UDP {ccfg['udp_port']}, PIN {ccfg['pin']})")
+    start_background_services()
 
     app.run(debug=debug_mode, host='127.0.0.1', port=port, threaded=True, use_reloader=False if IS_DESKTOP_APP else debug_mode)

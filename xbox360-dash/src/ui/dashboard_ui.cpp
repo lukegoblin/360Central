@@ -643,7 +643,9 @@ void DashboardUI::RebuildFilteredList(const LibraryDb& db, const std::string& pr
         }
     }
     ClampSelection();
-    scroll_row_visual_ = 0.0f;
+    if (target_id.empty()) {
+        scroll_row_visual_ = 0.0f;
+    }
     coverflow_visual_idx_ = static_cast<float>(selected_index_);
 }
 
@@ -2558,7 +2560,13 @@ void DashboardUI::RenderHeader(
 
     // Right: Spacious minimal Aurora telemetry (max 2 clean pills)
     if (scan.running) {
-        std::string st = BitmapFont::Truncate("Scanning: " + scan.current_stage, 360.0f, 1.35f);
+        std::string raw_st = "Scanning: " + scan.current_stage;
+        if (scan.items_found > 0) {
+            char fbuf[32];
+            C360_SNPRINTF(fbuf, sizeof(fbuf), " (%u)", static_cast<unsigned int>(scan.items_found));
+            raw_st += fbuf;
+        }
+        std::string st = BitmapFont::Truncate(raw_st, 420.0f, 1.35f);
         float pw = BitmapFont::MeasureWidth(st, 1.35f) + 18.0f;
         DrawPill(1238.0f - pw, 16.0f, st, 1.35f, kColAccentSoft, kColAccent);
     } else {

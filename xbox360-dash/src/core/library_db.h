@@ -88,6 +88,9 @@ public:
     // Merge freshly scanned items while preserving user metadata (favorites, play_count, last_played)
     void MergeScannedItems(const std::vector<LibraryItem>& scanned);
 
+    // Incrementally add/update a partial scan batch WITHOUT clearing already-cached items
+    bool MergeIncrementalItems(const std::vector<LibraryItem>& delta_batch);
+
     // Lookup / mutate helpers
     LibraryItem* FindById(const std::string& id);
     const LibraryItem* FindById(const std::string& id) const;
