@@ -25,6 +25,7 @@ import tempfile
 import threading
 import subprocess
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from urllib.parse import quote, unquote
 
@@ -83,12 +84,13 @@ ASSETS_CACHE_DIR = os.path.join(CACHE_DIR, 'assets')
 PKG_CACHE_DIR = os.path.join(CACHE_DIR, 'packages')
 CONFIG_FILE = os.path.join(DATA_DIR, 'config.json')
 HISTORY_FILE = os.path.join(DATA_DIR, 'download_history.json')
+LIBRARY_CACHE_FILE = os.path.join(CACHE_DIR, 'library_snapshot.json')
 SECRET_KEY_FILE = os.path.join(DATA_DIR, '.secret_key')
 
 for d in (DATA_DIR, BASE_DOWNLOAD_DIR, ASSETS_CACHE_DIR, PKG_CACHE_DIR):
     os.makedirs(d, exist_ok=True)
 
-ASSET_PREFETCHER = x360.AssetPrefetcher(ASSETS_CACHE_DIR, num_workers=2)
+ASSET_PREFETCHER = x360.AssetPrefetcher(ASSETS_CACHE_DIR, num_workers=4)
 
 
 def get_or_create_secret_key():
@@ -400,7 +402,9 @@ def update_target_settings(patch):
                 current['auto_sort_all_consoles'] = bool(patch['auto_sort_all_consoles'])
         CONFIG['target'] = current
         _save_config_unlocked(CONFIG)
-        return current
+    if 'invalidate_library_cache' in globals():
+        invalidate_library_cache()
+    return current
 
 
 def get_ai_settings():
@@ -679,6 +683,8 @@ def record_history_entry(identifier, filename, console, status, destination='', 
         DOWNLOAD_HISTORY.insert(0, entry)
         del DOWNLOAD_HISTORY[MAX_HISTORY_ENTRIES:]
         _save_history_unlocked(DOWNLOAD_HISTORY)
+    if status == 'completed':
+        invalidate_library_cache()
     return entry
 
 
@@ -2674,10 +2680,71 @@ def api_queue_clear_all():
     return jsonify({'success': True, **get_queue_snapshot()})
 
 
-# ============ Unified Installed Library API ============
+# ============ Unified Installed Library API (Cached + Single-Flight Background Scanner) ============
 
-def _collect_library_snapshot():
-    """Scan Xbox 360 GOD/XBLA/DLC/TU, Original Xbox, Salvia ROMs, and Downloads into one unified list."""
+_ROM_SUBDIR_STAT_CACHE = {}
+_ROM_SUBDIR_STAT_LOCK = threading.Lock()
+
+_LIBRARY_CACHE_LOCK = threading.Lock()
+_LIBRARY_SCAN_DONE = threading.Event()
+_LIBRARY_SCAN_DONE.set()
+_LIBRARY_CACHE = {
+    'snapshot': None,        # {'items': [...], 'count': N, 'target': {...}}
+    'loaded_disk': False,
+    'scanned_at': 0.0,
+    'elapsed_ms': 0,
+    'dirty': True,
+    'scanning': False,
+    'needs_rescan': False,
+    'stage': '',
+    'found_count': 0,
+    'version': 0,
+    'last_error': '',
+}
+_LIBRARY_FRESH_TTL_SEC = 12.0
+
+
+def _load_persisted_library_cache_unlocked():
+    if _LIBRARY_CACHE['loaded_disk']:
+        return
+    _LIBRARY_CACHE['loaded_disk'] = True
+    if not os.path.isfile(LIBRARY_CACHE_FILE):
+        return
+    try:
+        with open(LIBRARY_CACHE_FILE, 'r', encoding='utf-8') as f:
+            cached = json.load(f)
+        if isinstance(cached, dict) and isinstance(cached.get('items'), list):
+            _LIBRARY_CACHE['snapshot'] = {
+                'items': cached['items'],
+                'count': len(cached['items']),
+                'target': cached.get('target') or {'connected': False, 'target_type': 'local', 'space': None, 'error': ''},
+            }
+            _LIBRARY_CACHE['version'] = max(_LIBRARY_CACHE['version'], 1)
+    except Exception:
+        pass
+
+
+def _save_persisted_library_cache(snapshot):
+    try:
+        _atomic_write_json(LIBRARY_CACHE_FILE, snapshot)
+    except Exception:
+        pass
+
+
+def invalidate_library_cache(trigger_rescan=False):
+    """Mark the cached library snapshot stale (zero-cost); optionally kick off a single-flight background refresh."""
+    with _LIBRARY_CACHE_LOCK:
+        _LIBRARY_CACHE['dirty'] = True
+        if _LIBRARY_CACHE['scanning']:
+            _LIBRARY_CACHE['needs_rescan'] = True
+    if trigger_rescan:
+        _start_background_library_scan(force=True)
+
+
+def _collect_library_snapshot(progress_cb=None):
+    """Scan Xbox 360 GOD/XBLA/DLC/TU, Original Xbox, Salvia ROMs, and Downloads into one unified list.
+    Optimized with os.scandir(), O(1) protected-dir prefix checks, mtime-cached subdir sizes, and O(1) cover index.
+    """
     items = []
     settings = get_target_settings()
     target_info = {'connected': False, 'target_type': settings['target_type'], 'space': None, 'error': ''}
@@ -2685,6 +2752,14 @@ def _collect_library_snapshot():
     scanned_content_dirs = set()
     scanned_xog_dirs = set()
 
+    def _emit(stage):
+        if progress_cb:
+            try:
+                progress_cb(stage, len(items))
+            except Exception:
+                pass
+
+    _emit('Scanning Xbox 360 & Original Xbox titles...')
     try:
         target = build_active_target(settings, create_if_missing=False)
         if target is None:
@@ -2711,6 +2786,7 @@ def _collect_library_snapshot():
             items.append(g)
 
         if target is not None and isinstance(target, x360.FTPTarget):
+            _emit('Scanning FTP Salvia ROM folders...')
             try:
                 items.extend(target.scan_salvia_roms(CONSOLE_CONFIG))
             except Exception as ftp_rom_err:
@@ -2745,10 +2821,13 @@ def _collect_library_snapshot():
                 g['asset_key'] = g['title_id']
                 items.append(g)
 
-    protected_dirs = set(scanned_content_dirs) | set(scanned_xog_dirs)
-    for v in get_all_download_folders().values():
+    # Pre-normalize protected system directories for fast O(1)/prefix checks (avoids O(N*M) commonpath syscalls)
+    all_dl_folders = get_all_download_folders()
+    roms_root_dir = all_dl_folders.get('roms_root') or ''
+    protected_dirs_raw = set(scanned_content_dirs) | set(scanned_xog_dirs)
+    for v in all_dl_folders.values():
         if v:
-            protected_dirs.add(os.path.abspath(v))
+            protected_dirs_raw.add(os.path.abspath(v))
     for root_base in [settings.get('local_path') if settings['target_type'] == 'local' else '', BASE_DOWNLOAD_DIR]:
         if root_base:
             for sub in (
@@ -2757,128 +2836,185 @@ def _collect_library_snapshot():
                 'BadUpdatePayload', 'Emulators', 'Games Xbox', 'Games Xbox360',
                 'Homebrew', 'Downloads', 'Content', 'Games', 'Aurora', 'Salvia', 'Roms',
             ):
-                protected_dirs.add(os.path.abspath(os.path.join(root_base, sub)))
+                protected_dirs_raw.add(os.path.abspath(os.path.join(root_base, sub)))
             roms_base = os.path.join(root_base, settings['txbm'].get('roms_path', 'Apps/Salvia/roms'))
             for rf in SALVIA_CONSOLE_FOLDERS:
-                protected_dirs.add(os.path.abspath(os.path.join(roms_base, rf)))
-    if get_download_folder('roms_root'):
+                protected_dirs_raw.add(os.path.abspath(os.path.join(roms_base, rf)))
+    if roms_root_dir:
         for rf in SALVIA_CONSOLE_FOLDERS:
-            protected_dirs.add(os.path.abspath(os.path.join(get_download_folder('roms_root'), rf)))
+            protected_dirs_raw.add(os.path.abspath(os.path.join(roms_root_dir, rf)))
+
+    norm_case = os.path.normcase
+    sep = os.sep
+    protected_exact = {norm_case(os.path.normpath(p)) for p in protected_dirs_raw}
+    protected_list_norm = tuple(protected_exact)
+
+    def _is_protected_dir(abs_dir_norm):
+        if abs_dir_norm in protected_exact:
+            return True
+        prefix = abs_dir_norm + sep
+        for p in protected_list_norm:
+            if p.startswith(prefix):
+                return True
+        return False
 
     global_seen_paths = set()
+    bios_skip_stems = {
+        'neogeo', 'neocdz', 'neocd', 'pgm', 'skns', 'qsound', 'qsound_hle',
+        'ym2608', 'decocass', 'isgsm', 'midssio', 'namcoc69', 'namcoc70', 'namcoc75',
+        'gba_bios', 'gb_bios', 'gbc_bios', 'sgb_bios', 'bios_cd_u', 'bios_cd_e', 'bios_cd_j',
+        'syscard1', 'syscard2', 'syscard3', 'gexpress', 'lynxboot', 'disksys', 'panafz10',
+    }
 
-    # Scan Salvia ROM folders, Downloads, and Other directories (skipping protected system/nested console dirs)
+    # Scan Salvia ROM folders, Downloads, and Other directories via fast os.scandir()
     def scan_rom_console(console_key, display_name, default_folder=None, extra_dirs=None):
         dirs = []
+        is_salvia_con = bool(default_folder and console_key in CONSOLE_CONFIG and CONSOLE_CONFIG[console_key].get('group') == 'salvia')
         candidates = [
-            get_download_folder(console_key),
-            os.path.join(get_download_folder('roms_root'), default_folder)
-            if (get_download_folder('roms_root') and default_folder and console_key in CONSOLE_CONFIG and CONSOLE_CONFIG[console_key].get('group') == 'salvia')
-            else '',
+            all_dl_folders.get(console_key, ''),
+            os.path.join(roms_root_dir, default_folder) if (roms_root_dir and is_salvia_con) else '',
             os.path.join(settings['local_path'], settings['txbm'].get('roms_path', 'Apps/Salvia/roms'), default_folder)
             if (settings['target_type'] == 'local' and settings.get('local_path') and default_folder)
             else '',
             os.path.join(BASE_DOWNLOAD_DIR, 'Apps', 'Salvia', 'roms', default_folder)
-            if (default_folder and console_key in CONSOLE_CONFIG and CONSOLE_CONFIG[console_key].get('group') == 'salvia')
+            if is_salvia_con
             else (os.path.join(BASE_DOWNLOAD_DIR, default_folder) if default_folder else ''),
         ]
         if extra_dirs:
             candidates.extend(extra_dirs)
+        seen_c = set()
         for candidate in candidates:
             if candidate:
                 abs_c = os.path.abspath(candidate)
-                if abs_c not in dirs:
+                key_c = norm_case(abs_c)
+                if key_c not in seen_c:
+                    seen_c.add(key_c)
                     dirs.append(abs_c)
 
         for folder_path in dirs:
             if not os.path.isdir(folder_path):
                 continue
             try:
-                for entry in sorted(os.listdir(folder_path)):
-                    if entry.endswith('.part') or entry.startswith('.'):
-                        continue
-                    full = os.path.abspath(os.path.join(folder_path, entry))
-                    if full in global_seen_paths:
-                        continue
-
-                    if os.path.isdir(full):
-                        if full in protected_dirs or any(x360.is_within_dir(p, full, allow_equal=True) for p in protected_dirs):
-                            continue
-
-                    global_seen_paths.add(full)
-
-                    if os.path.isfile(full):
-                        fsize = os.path.getsize(full)
-                        ext = os.path.splitext(entry)[1].lstrip('.').upper()
-                        item_id = 'rom_' + hashlib.md5(full.encode('utf-8')).hexdigest()[:10]
-                        items.append({
-                            'id': item_id,
-                            'title': os.path.splitext(entry)[0],
-                            'title_id': '',
-                            'platform': 'salvia',
-                            'console_key': console_key,
-                            'console_name': display_name,
-                            'formats': [ext] if ext else ['ROM'],
-                            'has_base_game': True,
-                            'has_stfs_icon': False,
-                            'dlc_only_warning': False,
-                            'total_size': fsize,
-                            'asset_key': item_id,
-                            'source': 'local_rom',
-                            'full_path': full,
-                            'folder': folder_path,
-                            'discs': [{
-                                'name': entry,
-                                'filename': entry,
-                                'rel_path': full,
-                                'full_path': full,
-                                'data_rel_path': '',
-                                'data_full_path': '',
-                                'size': fsize,
-                                'type_label': display_name,
-                            }],
-                            'dlcs': [], 'tus': [], 'xblas': [], 'other_items': [],
-                        })
-                    elif os.path.isdir(full):
-                        sub_files = [
-                            os.path.join(r, fn)
-                            for r, _, fns in os.walk(full) for fn in fns
-                            if not fn.endswith('.part') and not x360._is_ignorable_dotfile(fn)
-                        ]
-                        if not sub_files:
-                            continue
-                        fsize = sum(os.path.getsize(sf) for sf in sub_files)
-                        item_id = 'rom_' + hashlib.md5(full.encode('utf-8')).hexdigest()[:10]
-                        items.append({
-                            'id': item_id,
-                            'title': entry,
-                            'title_id': '',
-                            'platform': 'salvia',
-                            'console_key': console_key,
-                            'console_name': display_name,
-                            'formats': ['DISC'],
-                            'has_base_game': True,
-                            'has_stfs_icon': False,
-                            'dlc_only_warning': False,
-                            'total_size': fsize,
-                            'asset_key': item_id,
-                            'source': 'local_rom',
-                            'full_path': full,
-                            'folder': folder_path,
-                            'discs': [{
-                                'name': f'{entry} ({len(sub_files)} files)',
-                                'filename': entry,
-                                'rel_path': full,
-                                'full_path': full,
-                                'data_rel_path': '',
-                                'data_full_path': '',
-                                'size': fsize,
-                                'type_label': f'{display_name} Disc Set',
-                            }],
-                            'dlcs': [], 'tus': [], 'xblas': [], 'other_items': [],
-                        })
+                with os.scandir(folder_path) as it_entries:
+                    entries_list = list(it_entries)
             except OSError as e:
                 logger.warning(f"Cannot scan ROM folder {folder_path}: {e}")
+                continue
+            if not entries_list:
+                continue
+
+            _emit(f'Scanning {display_name}...')
+            entries_list.sort(key=lambda e: e.name)
+            for de in entries_list:
+                entry = de.name
+                if entry.endswith('.part') or entry.startswith('.') or entry.startswith('@'):
+                    continue
+                full = os.path.abspath(de.path)
+                full_key = norm_case(full)
+                if full_key in global_seen_paths:
+                    continue
+
+                try:
+                    is_dir = de.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+
+                if is_dir:
+                    if _is_protected_dir(norm_case(os.path.normpath(full))):
+                        continue
+                    global_seen_paths.add(full_key)
+                    try:
+                        dir_mtime = de.stat(follow_symlinks=False).st_mtime_ns
+                    except OSError:
+                        dir_mtime = 0
+                    cached_sub = None
+                    with _ROM_SUBDIR_STAT_LOCK:
+                        hit = _ROM_SUBDIR_STAT_CACHE.get(full_key)
+                        if hit and hit[0] == dir_mtime:
+                            cached_sub = hit[1]
+                    if cached_sub is not None:
+                        fsize, fcount = cached_sub
+                    else:
+                        fsize, fcount = x360._scandir_tree_size(full, skip_dotfiles=True)
+                        with _ROM_SUBDIR_STAT_LOCK:
+                            if len(_ROM_SUBDIR_STAT_CACHE) > 25000:
+                                _ROM_SUBDIR_STAT_CACHE.clear()
+                            _ROM_SUBDIR_STAT_CACHE[full_key] = (dir_mtime, (fsize, fcount))
+                    if fcount == 0:
+                        continue
+                    item_id = 'rom_' + hashlib.md5(full.encode('utf-8')).hexdigest()[:10]
+                    items.append({
+                        'id': item_id,
+                        'title': entry,
+                        'title_id': '',
+                        'platform': 'salvia',
+                        'console_key': console_key,
+                        'console_name': display_name,
+                        'formats': ['DISC'],
+                        'has_base_game': True,
+                        'has_stfs_icon': False,
+                        'dlc_only_warning': False,
+                        'total_size': fsize,
+                        'asset_key': item_id,
+                        'source': 'local_rom',
+                        'full_path': full,
+                        'folder': folder_path,
+                        'discs': [{
+                            'name': f'{entry} ({fcount} files)',
+                            'filename': entry,
+                            'rel_path': full,
+                            'full_path': full,
+                            'data_rel_path': '',
+                            'data_full_path': '',
+                            'size': fsize,
+                            'type_label': f'{display_name} Disc Set',
+                        }],
+                        'dlcs': [], 'tus': [], 'xblas': [], 'other_items': [],
+                    })
+                    continue
+
+                try:
+                    if not de.is_file(follow_symlinks=False):
+                        continue
+                    fsize = de.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+
+                stem, ext_raw = os.path.splitext(entry)
+                if stem.lower() in bios_skip_stems or stem.lower().startswith('scph'):
+                    continue
+
+                global_seen_paths.add(full_key)
+                ext = ext_raw.lstrip('.').upper()
+                item_id = 'rom_' + hashlib.md5(full.encode('utf-8')).hexdigest()[:10]
+                items.append({
+                    'id': item_id,
+                    'title': stem,
+                    'title_id': '',
+                    'platform': 'salvia',
+                    'console_key': console_key,
+                    'console_name': display_name,
+                    'formats': [ext] if ext else ['ROM'],
+                    'has_base_game': True,
+                    'has_stfs_icon': False,
+                    'dlc_only_warning': False,
+                    'total_size': fsize,
+                    'asset_key': item_id,
+                    'source': 'local_rom',
+                    'full_path': full,
+                    'folder': folder_path,
+                    'discs': [{
+                        'name': entry,
+                        'filename': entry,
+                        'rel_path': full,
+                        'full_path': full,
+                        'data_rel_path': '',
+                        'data_full_path': '',
+                        'size': fsize,
+                        'type_label': display_name,
+                    }],
+                    'dlcs': [], 'tus': [], 'xblas': [], 'other_items': [],
+                })
 
     for ckey, cfg in CONSOLE_CONFIG.items():
         if cfg.get('group') == 'salvia':
@@ -2889,23 +3025,154 @@ def _collect_library_snapshot():
         scan_rom_console('all', 'Downloads', None, extra_dirs=[dl_unspec])
     scan_rom_console('other', 'Other', 'other')
 
+    # Single os.scandir() cover-cache check (O(1) per item instead of N*3 disk stats!)
+    _emit('Checking cover cache...')
+    cached_asset_idx = {fn for fn, sz in x360.list_cached_asset_filenames(ASSETS_CACHE_DIR) if sz > 200}
     for it in items:
         ext0 = (it.get('formats') or [''])[0]
         eff_ck = infer_console_from_ext(it.get('console_key', ''), ext0)
-        it['has_cached_cover'] = bool(x360.get_cached_asset_path(eff_ck, it.get('asset_key', ''), 'boxart', ASSETS_CACHE_DIR))
+        it['has_cached_cover'] = x360.has_cached_asset_in_index(eff_ck, it.get('asset_key', ''), 'boxart', cached_asset_idx)
 
     items.sort(key=lambda x: (0 if x['platform'] in ('xbox360', 'xbla', 'xbox_og') else 1, x['title'].lower()))
     return {'items': items, 'count': len(items), 'target': target_info}
 
 
-@app.route('/api/library', methods=['GET'])
-def api_unified_library():
-    """Return ONE unified library merging Xbox 360 (GOD/XBLA/DLC/TU), Xbox Original,
-    and all Salvia/emulator ROMs across configured folders and the active target."""
+def _library_scan_worker():
+    while True:
+        t0 = time.monotonic()
+        try:
+            def _on_prog(stage, found_count):
+                with _LIBRARY_CACHE_LOCK:
+                    _LIBRARY_CACHE['stage'] = stage
+                    _LIBRARY_CACHE['found_count'] = found_count
+
+            snap = _collect_library_snapshot(progress_cb=_on_prog)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            _save_persisted_library_cache(snap)
+            with _LIBRARY_CACHE_LOCK:
+                _LIBRARY_CACHE['snapshot'] = snap
+                _LIBRARY_CACHE['scanned_at'] = time.monotonic()
+                _LIBRARY_CACHE['elapsed_ms'] = elapsed_ms
+                _LIBRARY_CACHE['dirty'] = False
+                _LIBRARY_CACHE['last_error'] = ''
+                _LIBRARY_CACHE['version'] += 1
+                _LIBRARY_CACHE['found_count'] = snap['count']
+                _LIBRARY_CACHE['stage'] = 'Ready'
+                rerun = _LIBRARY_CACHE['needs_rescan']
+                _LIBRARY_CACHE['needs_rescan'] = False
+                if not rerun:
+                    _LIBRARY_CACHE['scanning'] = False
+                    _LIBRARY_SCAN_DONE.set()
+                    return
+        except Exception as exc:
+            logger.exception('Background library scan failed')
+            with _LIBRARY_CACHE_LOCK:
+                _LIBRARY_CACHE['last_error'] = str(exc)
+                _LIBRARY_CACHE['scanning'] = False
+                _LIBRARY_CACHE['needs_rescan'] = False
+                _LIBRARY_SCAN_DONE.set()
+                return
+
+
+def _start_background_library_scan(force=False):
+    """Start at most ONE background scan thread (single-flight); concurrent callers share the active scan."""
+    with _LIBRARY_CACHE_LOCK:
+        _load_persisted_library_cache_unlocked()
+        if _LIBRARY_CACHE['scanning']:
+            if force:
+                _LIBRARY_CACHE['needs_rescan'] = True
+            return False
+        now = time.monotonic()
+        is_fresh = (
+            _LIBRARY_CACHE['snapshot'] is not None
+            and not _LIBRARY_CACHE['dirty']
+            and (now - _LIBRARY_CACHE['scanned_at']) < _LIBRARY_FRESH_TTL_SEC
+        )
+        if is_fresh and not force:
+            return False
+        _LIBRARY_CACHE['scanning'] = True
+        _LIBRARY_CACHE['needs_rescan'] = False
+        _LIBRARY_CACHE['stage'] = 'Starting library scan...'
+        _LIBRARY_SCAN_DONE.clear()
+
+    t = threading.Thread(target=_library_scan_worker, name='LibraryScanner', daemon=True)
+    t.start()
+    return True
+
+
+def _get_library_snapshot_cached(force_refresh=False, wait_sync=False, initial_wait_sec=1.2):
+    """Return cached library snapshot immediately without blocking UI; refreshes asynchronously if stale."""
+    with _LIBRARY_CACHE_LOCK:
+        _load_persisted_library_cache_unlocked()
+        has_snap = _LIBRARY_CACHE['snapshot'] is not None
+        now = time.monotonic()
+        stale = (
+            force_refresh
+            or not has_snap
+            or _LIBRARY_CACHE['dirty']
+            or (now - _LIBRARY_CACHE['scanned_at']) >= _LIBRARY_FRESH_TTL_SEC
+        )
+
+    if stale:
+        _start_background_library_scan(force=force_refresh)
+
+    if wait_sync:
+        _LIBRARY_SCAN_DONE.wait(timeout=60.0)
+    elif not has_snap:
+        # On very first boot with no persisted cache yet, wait briefly so small libraries finish in 1 round-trip
+        _LIBRARY_SCAN_DONE.wait(timeout=initial_wait_sec)
+
+    with _LIBRARY_CACHE_LOCK:
+        snap = _LIBRARY_CACHE['snapshot']
+        if snap is None:
+            snap = {
+                'items': [],
+                'count': 0,
+                'target': {'connected': False, 'target_type': get_target_settings()['target_type'], 'space': None, 'error': ''},
+            }
+        return {
+            'items': snap['items'],
+            'count': snap['count'],
+            'target': snap['target'],
+            'scanning': _LIBRARY_CACHE['scanning'],
+            'scan_stage': _LIBRARY_CACHE['stage'],
+            'scan_found': _LIBRARY_CACHE['found_count'],
+            'scan_version': _LIBRARY_CACHE['version'],
+            'scan_elapsed_ms': _LIBRARY_CACHE['elapsed_ms'],
+            'cached': not wait_sync and _LIBRARY_CACHE['scanning'],
+        }
+
+
+@app.route('/api/library/status', methods=['GET'])
+def api_unified_library_status():
+    """Ultra-lightweight (<1ms) library scan status endpoint for non-blocking background progress."""
     auth_err = require_session()
     if auth_err:
         return auth_err
-    return jsonify(_collect_library_snapshot())
+    with _LIBRARY_CACHE_LOCK:
+        _load_persisted_library_cache_unlocked()
+        snap = _LIBRARY_CACHE['snapshot']
+        return jsonify({
+            'scanning': _LIBRARY_CACHE['scanning'],
+            'stage': _LIBRARY_CACHE['stage'],
+            'found_count': _LIBRARY_CACHE['found_count'],
+            'count': snap['count'] if snap else 0,
+            'scan_version': _LIBRARY_CACHE['version'],
+            'scan_elapsed_ms': _LIBRARY_CACHE['elapsed_ms'],
+            'dirty': _LIBRARY_CACHE['dirty'],
+            'error': _LIBRARY_CACHE['last_error'],
+        })
+
+
+@app.route('/api/library', methods=['GET'])
+def api_unified_library():
+    """Return ONE unified library instantly from cache while refreshing asynchronously in the background."""
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    force_refresh = request.args.get('refresh', '0') in ('1', 'true', 'yes')
+    wait_sync = request.args.get('wait', '0') in ('1', 'true', 'yes')
+    return jsonify(_get_library_snapshot_cached(force_refresh=force_refresh, wait_sync=wait_sync))
 
 
 @app.route('/api/library/asset/<console_key>/<asset_key>/<asset_type>')
@@ -2968,7 +3235,7 @@ def api_library_assets_prefetch():
     settings = get_target_settings()
     primary = settings.get('cover_source', 'xboxunity')
     normalized = []
-    for it in req_items[:400]:
+    for it in req_items[:1200]:
         if not isinstance(it, dict):
             continue
         ext_h = str(it.get('ext', '')).strip().lstrip('.').lower()
@@ -3058,6 +3325,7 @@ def api_library_delete():
                         break
                     parent = os.path.dirname(parent)
 
+        invalidate_library_cache(trigger_rescan=True)
         return jsonify({'success': True, 'deleted': deleted})
     except Exception as e:
         return jsonify({'error': str(e)}), 400
@@ -3251,6 +3519,175 @@ def api_connect_target():
         })
     except Exception as e:
         return jsonify({'connected': False, 'error': str(e)}), 400
+
+
+def _collect_arp_lan_ips(own_ip=''):
+    """Collect candidate IPv4 addresses from the local ARP neighbor cache (Windows & macOS)."""
+    found = []
+    seen = set()
+    try:
+        out = subprocess.check_output(['arp', '-a'], timeout=2.0, stderr=subprocess.DEVNULL).decode('utf-8', 'ignore')
+        for m in re.finditer(r'\b((?:\d{1,3}\.){3}\d{1,3})\b', out):
+            ip = m.group(1)
+            if ip in seen or ip == own_ip:
+                continue
+            parts = ip.split('.')
+            if len(parts) != 4:
+                continue
+            try:
+                nums = [int(p) for p in parts]
+            except ValueError:
+                continue
+            if any(n < 0 or n > 255 for n in nums):
+                continue
+            # Keep RFC1918 private LAN unicast hosts (skip broadcast/multicast/loopback)
+            if nums[0] in (127, 224, 239, 255) or nums[3] in (0, 255):
+                continue
+            if nums[0] == 10 or (nums[0] == 192 and nums[1] == 168) or (nums[0] == 172 and 16 <= nums[1] <= 31):
+                seen.add(ip)
+                found.append(ip)
+    except Exception:
+        pass
+    return found
+
+
+def _probe_xbox_ftp_endpoint(ip, port, timeout_s=0.35):
+    """Fast TCP probe + FTP banner read to detect 360Central / Aurora / XeXMenu / Xbox 360 on LAN."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout_s)
+    try:
+        if sock.connect_ex((ip, int(port))) != 0:
+            return None
+        banner = ''
+        try:
+            sock.settimeout(0.45)
+            raw = sock.recv(512)
+            banner = raw.decode('utf-8', 'ignore').strip().splitlines()[0] if raw else ''
+        except OSError:
+            banner = ''
+        lo = banner.lower()
+        is_xbox_banner = any(tok in lo for tok in ('360central', 'aurora', 'xbox', 'xexmenu', 'freestyle', 'fsd', 'ftpd'))
+        score = 100 if '360central' in lo else (90 if 'aurora' in lo else (80 if is_xbox_banner else 35))
+        label = 'Xbox 360 (360Central)' if '360central' in lo else (
+            'Xbox 360 (Aurora)' if 'aurora' in lo else (
+                'Xbox 360 (FTP)' if is_xbox_banner else 'LAN FTP Host'
+            )
+        )
+        return {
+            'ip': ip,
+            'port': int(port),
+            'banner': banner[:120],
+            'label': label,
+            'is_xbox': is_xbox_banner,
+            'score': score,
+            'source': 'ftp_scan',
+        }
+    except OSError:
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+@app.route('/api/target/discover', methods=['POST'])
+def api_target_discover():
+    """Auto-Find Xbox 360 consoles on the local network (paired consoles + active streams + fast parallel LAN FTP scan)."""
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+
+    own_ip = comp_mod.detect_lan_ipv4()
+    results_by_ip = {}
+
+    # 1. Instant hits from paired Companion consoles & active audio/video streams
+    try:
+        for c in COMPANION_MGR.get_paired_consoles():
+            cip = str(c.get('console_ip') or '').strip()
+            if cip and cip not in ('127.0.0.1', '0.0.0.0'):
+                results_by_ip[cip] = {
+                    'ip': cip,
+                    'port': int(c.get('ftp_port') or 21),
+                    'banner': f"Paired Companion ({c.get('console_name') or 'Xbox 360'})",
+                    'label': c.get('console_name') or 'Xbox 360 (Paired)',
+                    'is_xbox': True,
+                    'score': 120,
+                    'source': 'companion_paired',
+                }
+    except Exception:
+        pass
+
+    try:
+        st = STREAM_RX.get_status()
+        for src_ip in (st.get('audio_source_ip'), st.get('video_source_ip')):
+            sip = str(src_ip or '').strip()
+            if sip and sip not in ('127.0.0.1', '0.0.0.0') and sip not in results_by_ip:
+                results_by_ip[sip] = {
+                    'ip': sip,
+                    'port': 21,
+                    'banner': 'Active Xbox 360 Audio/Video Stream',
+                    'label': 'Xbox 360 (Live Stream)',
+                    'is_xbox': True,
+                    'score': 115,
+                    'source': 'stream_active',
+                }
+    except Exception:
+        pass
+
+    # 2. Build candidate IP list: saved FTP host + ARP neighbors + local /24 subnet
+    candidates = []
+    seen_c = set()
+
+    def _add_cand(ip_val):
+        s = str(ip_val or '').strip()
+        if not s or s == own_ip or s in seen_c or s.startswith('127.') or s == '0.0.0.0':
+            return
+        seen_c.add(s)
+        candidates.append(s)
+
+    t_cfg = get_target_settings()
+    _add_cand((t_cfg.get('ftp') or {}).get('host'))
+    for cip in list(results_by_ip.keys()):
+        _add_cand(cip)
+    for aip in _collect_arp_lan_ips(own_ip=own_ip):
+        _add_cand(aip)
+
+    if own_ip and not own_ip.startswith('127.') and own_ip.count('.') == 3:
+        prefix = own_ip.rsplit('.', 1)[0]
+        for host_num in range(1, 255):
+            _add_cand(f'{prefix}.{host_num}')
+
+    # 3. Parallel fast TCP probe on ports 21 & 2121 (finishes in ~1-2 seconds on a /24 LAN)
+    probe_tasks = []
+    for ip in candidates:
+        probe_tasks.append((ip, 21))
+        probe_tasks.append((ip, 2121))
+
+    with ThreadPoolExecutor(max_workers=64) as pool:
+        futs = [pool.submit(_probe_xbox_ftp_endpoint, ip, port, 0.28) for ip, port in probe_tasks]
+        for fut in futs:
+            try:
+                hit = fut.result(timeout=2.5)
+            except Exception:
+                hit = None
+            if not hit:
+                continue
+            hip = hit['ip']
+            prev = results_by_ip.get(hip)
+            if not prev or hit['score'] > prev['score'] or (prev.get('source') == 'companion_paired' and hit['is_xbox']):
+                if prev and prev.get('source') == 'companion_paired':
+                    hit['score'] = max(hit['score'], 125)
+                    hit['source'] = 'companion_and_ftp'
+                results_by_ip[hip] = hit
+
+    devices = sorted(results_by_ip.values(), key=lambda d: (-int(d.get('score', 0)), d.get('ip', '')))
+    return jsonify({
+        'ok': True,
+        'host_ip': own_ip,
+        'scanned_hosts': len(candidates),
+        'devices': devices,
+    })
 
 
 # ============ Local Import / GOD Conversion Queue ============
@@ -3566,6 +4003,20 @@ def api_drive_build():
     auto_map_paths = bool(data.get('auto_map_paths', True))
     ia_sess = get_current_ia_session() if include_salvia_bios else None
 
+    preconfig_pc = bool(data.get('preconfig_pc', True))
+    preconfig_pc_ip = ''
+    preconfig_token = ''
+    if preconfig_pc:
+        # Auto-enable & start PC Companion Bridge + Stream Receiver when pre-configuration is included!
+        try:
+            COMPANION_MGR.set_enabled(True, flask_app=app)
+            if not STREAM_RX.is_running():
+                STREAM_RX.start()
+            preconfig_token = COMPANION_MGR.create_or_get_preconfig_token()
+            preconfig_pc_ip = comp_mod.detect_lan_ipv4()
+        except Exception:
+            preconfig_pc_ip = comp_mod.detect_lan_ipv4()
+
     build_kwargs = dict(
         drive_root=drive_path,
         salvia_console_folders=SALVIA_CONSOLE_FOLDERS,
@@ -3586,8 +4037,9 @@ def api_drive_build():
         consoles_json_path=_resolve_shared_consoles_json_path(),
         assets_cache_dir=ASSETS_CACHE_DIR,
         sync_covers=bool(data.get('sync_covers', False)),
-        preconfig_pc_ip=(comp_mod.detect_lan_ipv4() if bool(data.get('preconfig_pc', True)) else ''),
+        preconfig_pc_ip=preconfig_pc_ip,
         preconfig_companion_port=int(COMPANION_MGR.http_port or 36001),
+        preconfig_companion_token=preconfig_token,
         repo_root=BASE_DIR,
     )
 
@@ -4614,11 +5066,43 @@ def _companion_status_summary():
 
 COMPANION_MGR = comp_mod.CompanionManager(
     state_file=os.path.join(DATA_DIR, 'companion.json'),
-    app_version='0.0.8-beta',
+    app_version='0.0.9-beta',
     status_provider=_companion_status_summary,
 )
 
 STREAM_RX = stream_mod.StreamReceiverManager()
+_OBS_STREAM_ENABLED = False
+_OBS_STREAM_LOCK = threading.Lock()
+
+
+def _get_obs_urls():
+    """Return ready-to-paste OBS Browser Source & Media Source URLs."""
+    base_url = ''
+    try:
+        base_url = (request.host_url or '').rstrip('/')
+    except RuntimeError:
+        base_url = ''
+    if not base_url:
+        base_url = 'http://127.0.0.1:5000'
+    lan_ip = comp_mod.detect_lan_ipv4()
+    lan_base = f"http://{lan_ip}:{COMPANION_MGR.http_port}" if COMPANION_MGR.is_enabled() else base_url
+    return {
+        'browser_source': f'{base_url}/obs/stream',
+        'video_mjpg': f'{base_url}/obs/video.mjpg',
+        'audio_wav': f'{base_url}/obs/audio.wav',
+        'lan_browser_source': f'{lan_base}/obs/stream',
+        'lan_video_mjpg': f'{lan_base}/obs/video.mjpg',
+        'lan_audio_wav': f'{lan_base}/obs/audio.wav',
+    }
+
+
+def _obs_access_allowed():
+    with _OBS_STREAM_LOCK:
+        if _OBS_STREAM_ENABLED:
+            return True
+    # Also allow local loopback OBS previews if receiver is already running
+    remote = str(request.remote_addr or '')
+    return remote in ('127.0.0.1', '::1', 'localhost') and STREAM_RX.is_running()
 
 
 def _extract_bearer_token():
@@ -4742,6 +5226,14 @@ def _run_companion_ai_job(prompt, history=None, auth_config=None):
 
 
 # ---- Desktop Local UI Companion Server Controls (Session Auth) ----
+
+@app.route('/api/companion/discover', methods=['GET'])
+def api_companion_discover():
+    """Unauthenticated safe LAN discovery info endpoint (TCP fallback when routers block UDP 36000)."""
+    if not COMPANION_MGR.is_enabled():
+        return jsonify({'error': 'Companion Server is disabled on PC'}), 403
+    return jsonify(COMPANION_MGR.build_discovery_payload())
+
 
 @app.route('/api/companion/server/config', methods=['GET'])
 def api_companion_server_config():
@@ -5364,7 +5856,171 @@ def api_stream_status():
         if ftp_host:
             paired_ip = str(ftp_host).strip()
     st['paired_xbox_ip'] = paired_ip or st.get('audio_source_ip') or st.get('video_source_ip') or ''
+    with _OBS_STREAM_LOCK:
+        st['obs_enabled'] = _OBS_STREAM_ENABLED
+    st['obs_urls'] = _get_obs_urls()
     return jsonify({'ok': True, **st})
+
+
+@app.route('/api/stream/obs/toggle', methods=['POST'])
+def api_stream_obs_toggle():
+    """Enable/disable OBS & streaming software source endpoints (Video + Audio + Combined Browser Source)."""
+    global _OBS_STREAM_ENABLED
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    data = request.get_json(silent=True) or {}
+    with _OBS_STREAM_LOCK:
+        want = bool(data.get('enabled', not _OBS_STREAM_ENABLED))
+        _OBS_STREAM_ENABLED = want
+    if want and not STREAM_RX.is_running():
+        STREAM_RX.start()
+    elif not want and bool(data.get('stop_receiver_if_idle', False)):
+        STREAM_RX.stop()
+    st = STREAM_RX.get_status()
+    st['host_ip'] = comp_mod.detect_lan_ipv4()
+    st['obs_enabled'] = want
+    st['obs_urls'] = _get_obs_urls()
+    return jsonify({'ok': True, **st})
+
+
+@app.route('/obs/stream', methods=['GET'])
+def obs_browser_source_page():
+    """Borderless 16:9 OBS Studio Browser Source combining live Xbox 360 video + 48kHz stereo audio."""
+    if not _obs_access_allowed():
+        return Response(
+            '<html><body style="margin:0;background:#0d1117;color:#c9d1d9;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;">'
+            '<div>Enable <b>OBS Source</b> in 360Central Desktop App &rarr; PC Bridge &amp; Streaming.</div></body></html>',
+            status=403,
+            mimetype='text/html',
+        )
+    if not STREAM_RX.is_running():
+        STREAM_RX.start()
+    want_video = str(request.args.get('video', '1')).lower() not in ('0', 'false', 'off', 'no')
+    want_audio = str(request.args.get('audio', '1')).lower() not in ('0', 'false', 'off', 'no')
+    html = f"""<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>360Central OBS Stream Source</title>
+<style>
+  html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }}
+  #vid {{ width: 100vw; height: 100vh; object-fit: contain; display: {'block' if want_video else 'none'}; background: #000; }}
+</style>
+</head>
+<body>
+  <img id="vid" src="{'/obs/video.mjpg' if want_video else ''}" alt="Xbox 360 Live">
+  <script>
+  (function() {{
+    const wantVideo = {'true' if want_video else 'false'};
+    const wantAudio = {'true' if want_audio else 'false'};
+    if (wantVideo) {{
+      const img = document.getElementById('vid');
+      img.onerror = function() {{ setTimeout(() => {{ img.src = '/obs/video.mjpg?t=' + Date.now(); }}, 1500); }};
+    }}
+    if (wantAudio) {{
+      let active = true;
+      async function runAudio() {{
+        while (active) {{
+          let ctx = null;
+          try {{
+            const AC = window.AudioContext || window.webkitAudioContext;
+            try {{ ctx = new AC({{ sampleRate: 48000, latencyHint: 'interactive' }}); }} catch (_) {{ ctx = new AC(); }}
+            try {{ await ctx.resume(); }} catch (_) {{}}
+            const resp = await fetch('/obs/audio.pcm?t=' + Date.now());
+            if (!resp.ok || !resp.body) throw new Error('stream unavailable');
+            const sr = Number(resp.headers.get('X-Audio-Sample-Rate') || 48000);
+            const ch = Number(resp.headers.get('X-Audio-Channels') || 2);
+            const reader = resp.body.getReader();
+            let nextTime = ctx.currentTime + 0.04;
+            let carry = new Uint8Array(0);
+            const frameBytes = ch * 2;
+            while (active) {{
+              const {{ value, done }} = await reader.read();
+              if (done || !value) break;
+              const merged = new Uint8Array(carry.length + value.length);
+              merged.set(carry, 0);
+              merged.set(value, carry.length);
+              const usable = merged.length - (merged.length % frameBytes);
+              carry = merged.slice(usable);
+              if (usable < frameBytes) continue;
+              const frames = usable / frameBytes;
+              const buf = ctx.createBuffer(ch, frames, sr);
+              const dv = new DataView(merged.buffer, merged.byteOffset, usable);
+              for (let c = 0; c < ch; c++) {{
+                const out = buf.getChannelData(c);
+                for (let i = 0; i < frames; i++) out[i] = dv.getInt16((i * ch + c) * 2, true) / 32768.0;
+              }}
+              const now = ctx.currentTime;
+              if (nextTime < now + 0.015 || nextTime > now + 0.2) nextTime = now + 0.035;
+              const src = ctx.createBufferSource();
+              src.buffer = buf;
+              src.connect(ctx.destination);
+              src.start(nextTime);
+              nextTime += buf.duration;
+            }}
+          }} catch (_) {{
+            await new Promise(r => setTimeout(r, 1500));
+          }} finally {{
+            try {{ if (ctx) ctx.close(); }} catch (_) {{}}
+          }}
+        }}
+      }}
+      runAudio();
+    }}
+  }})();
+  </script>
+</body>
+</html>"""
+    return Response(html, mimetype='text/html', headers={'Cache-Control': 'no-store, no-cache'})
+
+
+@app.route('/obs/video.mjpg', methods=['GET'])
+def obs_video_mjpg():
+    """Live MJPEG/MBMP video stream for OBS Studio Media Source, Browser Source, or VLC."""
+    if not _obs_access_allowed():
+        return jsonify({'error': 'OBS Source is disabled in 360Central Desktop App'}), 403
+    if not STREAM_RX.is_running():
+        STREAM_RX.start()
+    return Response(
+        stream_with_context(STREAM_RX.iter_video_mjpeg_frames(include_standby=True)),
+        mimetype='multipart/x-mixed-replace; boundary=c360frame',
+        headers={'Cache-Control': 'no-store, no-cache', 'Access-Control-Allow-Origin': '*'},
+    )
+
+
+@app.route('/obs/audio.wav', methods=['GET'])
+def obs_audio_wav():
+    """Continuous 48kHz 16-bit stereo WAV HTTP stream for OBS Studio Media Source / FFmpeg / VLC."""
+    if not _obs_access_allowed():
+        return jsonify({'error': 'OBS Source is disabled in 360Central Desktop App'}), 403
+    if not STREAM_RX.is_running():
+        STREAM_RX.start()
+    return Response(
+        stream_with_context(STREAM_RX.iter_audio_wav_stream()),
+        mimetype='audio/wav',
+        headers={'Cache-Control': 'no-store, no-cache', 'Access-Control-Allow-Origin': '*'},
+    )
+
+
+@app.route('/obs/audio.pcm', methods=['GET'])
+def obs_audio_pcm():
+    """Raw 48kHz 16-bit stereo PCM stream consumed by /obs/stream Browser Source."""
+    if not _obs_access_allowed():
+        return jsonify({'error': 'OBS Source is disabled in 360Central Desktop App'}), 403
+    if not STREAM_RX.is_running():
+        STREAM_RX.start()
+    st = STREAM_RX.get_status()
+    return Response(
+        stream_with_context(STREAM_RX.iter_audio_pcm_chunks()),
+        mimetype='application/octet-stream',
+        headers={
+            'Cache-Control': 'no-store, no-cache',
+            'Access-Control-Allow-Origin': '*',
+            'X-Audio-Sample-Rate': str(st['audio_sample_rate']),
+            'X-Audio-Channels': str(st['audio_channels']),
+        },
+    )
 
 
 @app.route('/api/stream/controller/input', methods=['POST'])
@@ -7923,6 +8579,8 @@ def api_library_cleanup():
             flatten_subfolders=bool(data.get('flatten_subfolders', True)),
             dry_run=bool(data.get('dry_run', False)),
         )
+        if not bool(data.get('dry_run', False)):
+            invalidate_library_cache(trigger_rescan=True)
         return jsonify(res)
     except Exception as e:
         return jsonify({'error': str(e)}), 400
@@ -8482,6 +9140,8 @@ if __name__ == '__main__':
     if COMPANION_MGR.is_enabled():
         COMPANION_MGR.start_udp_responder()
         COMPANION_MGR.start_http_listener(app)
+        if not STREAM_RX.is_running():
+            STREAM_RX.start()
         ccfg = COMPANION_MGR.get_server_config()
         print(f"  LAN Companion ON  : http://{ccfg['host_ip']}:{ccfg['http_port']} (UDP {ccfg['udp_port']}, PIN {ccfg['pin']})")
 

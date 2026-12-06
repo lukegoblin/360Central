@@ -403,12 +403,9 @@ int main(int argc, char** argv) {
     scraper_cfg.enabled = settings.auto_scrape_covers;
     asset_scraper.Start(scraper_cfg);
 
-    // 5. Instant boot from cached library.db (< 2s DoD), then refresh incrementally in background
+    // 5. Instant boot from cached library.db (< 2s DoD), then scan storage cleanly before cover downloads
     library.Load(db_path);
     scanner.Start(drives, txbm_cfg, consoles, &settings.custom_scan_paths);
-    if (settings.auto_scrape_covers) {
-        asset_scraper.EnqueueMissingCovers(library.Items(), 128);
-    }
 
     std::vector<c360::InstalledTitleUpdate> active_tus;
     std::vector<c360::InstalledDlcItem> active_dlcs;
@@ -590,9 +587,16 @@ int main(int argc, char** argv) {
                 if (!remote_pad.IsListening()) {
                     remote_pad.Start(c360::kStreamDefaultPadUdpPort);
                 }
-                if (settings.auto_scrape_covers) {
+                if (settings.companion_enabled && companion.IsConfigured() && !companion_status.connected) {
+                    std::string cerr_boot;
+                    if (companion.FetchStatus(companion_status, cerr_boot)) {
+                        ui.SetCompanionState(companion_status, settings.companion_host, settings.companion_port,
+                                             static_cast<int>(pending_wishlist.size()));
+                    }
+                }
+                if (settings.auto_scrape_covers && !scanner.IsRunning()) {
                     asset_scraper.ResetFailed();
-                    asset_scraper.EnqueueMissingCovers(library.Items(), 256);
+                    asset_scraper.EnqueueMissingCovers(library.Items(), 64);
                     const c360::LibraryItem* cur_cov = ui.FocusedItem(library);
                     if (cur_cov && (cur_cov->cover_path.empty() || !c360::FileExists(cur_cov->cover_path))) {
                         asset_scraper.PrioritizeCover(*cur_cov);
@@ -624,6 +628,13 @@ int main(int argc, char** argv) {
             if (now_online && !remote_pad.IsListening()) {
                 remote_pad.Start(c360::kStreamDefaultPadUdpPort);
             }
+            if (now_online && settings.companion_enabled && companion.IsConfigured() && !companion_status.connected && loop_frame <= 360) {
+                std::string cerr_retry;
+                if (companion.FetchStatus(companion_status, cerr_retry)) {
+                    ui.SetCompanionState(companion_status, settings.companion_host, settings.companion_port,
+                                         static_cast<int>(pending_wishlist.size()));
+                }
+            }
             was_online = now_online;
         }
 
@@ -653,15 +664,28 @@ int main(int argc, char** argv) {
         }
         ++loop_frame;
 
-        // Merge completed background scan seamlessly without dropping frames
+        // Stream incremental scan batches to the UI so massive game libraries appear immediately
+        if (scanner.HasPartialResults()) {
+            std::vector<c360::LibraryItem> partial;
+            if (scanner.TakePartialResults(partial)) {
+                library.MergeScannedItems(partial);
+                ui.RebuildFilteredList(library);
+            }
+        }
+
+        // Merge completed background scan seamlessly without dropping frames, then start reasonable cover pulling
         if (scanner.HasFinishedResults()) {
             std::vector<c360::LibraryItem> scanned;
             if (scanner.TakeResults(scanned)) {
                 library.MergeScannedItems(scanned);
                 library.Save(db_path);
                 ui.RebuildFilteredList(library);
-                if (settings.auto_scrape_covers) {
-                    asset_scraper.EnqueueMissingCovers(library.Items(), 128);
+                if (settings.auto_scrape_covers && c360::IsNetworkOnline()) {
+                    const c360::LibraryItem* cur_cov = ui.FocusedItem(library);
+                    if (cur_cov && (cur_cov->cover_path.empty() || !c360::FileExists(cur_cov->cover_path))) {
+                        asset_scraper.PrioritizeCover(*cur_cov);
+                    }
+                    asset_scraper.EnqueueMissingCovers(library.Items(), 64);
                 }
                 char msg[96];
                 C360_SNPRINTF(msg, sizeof(msg), "Library synced: %u titles ready",
@@ -724,6 +748,16 @@ int main(int argc, char** argv) {
 #endif
 
         c360::DashboardAction act = ui.Update(frame_in, library);
+        if (stream_cfg.audio_enabled && !stream_cfg.target_ip.empty()) {
+            if (frame_in.btn_a) {
+                stream_client.SendUiNavTone(1);
+            } else if (frame_in.btn_b) {
+                stream_client.SendUiNavTone(2);
+            } else if (frame_in.dpad_up || frame_in.dpad_down || frame_in.dpad_left || frame_in.dpad_right ||
+                       frame_in.btn_lb || frame_in.btn_rb) {
+                stream_client.SendUiNavTone(0);
+            }
+        }
         if (!act.message.empty()) {
             toast_msg = act.message;
             toast_timer = 180;
@@ -962,7 +996,11 @@ int main(int argc, char** argv) {
             }
         } else if (act.type == c360::ACTION_COMPANION_DISCOVER_LAN) {
             discovered_hosts.clear();
-            c360::CompanionClient::DiscoverHostsOnLan(discovered_hosts, c360::kCompanionUdpPort, 900);
+            std::string hint_ip = !settings.companion_host.empty() ? settings.companion_host : stream_cfg.target_ip;
+            int hint_port = settings.companion_port > 0 ? settings.companion_port : c360::kCompanionDefaultHttpPort;
+            c360::CompanionClient::DiscoverHostsOnLan(
+                discovered_hosts, c360::kCompanionUdpPort, 1100, "255.255.255.255", hint_ip, hint_port
+            );
             char dbuf[128];
             if (!discovered_hosts.empty()) {
                 C360_SNPRINTF(dbuf, sizeof(dbuf), "Found %u Windows/macOS 360Central host(s) on LAN. Press [A] to pair.",
@@ -1311,15 +1349,39 @@ int main(int argc, char** argv) {
             ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg, toast_msg);
             toast_timer = 240;
         } else if (act.type == c360::ACTION_STREAM_TEST_TONE) {
+            if (stream_cfg.target_ip.empty() && !settings.companion_host.empty()) {
+                stream_cfg.target_ip = settings.companion_host;
+                stream_client.Configure(stream_cfg);
+            }
             if (stream_cfg.target_ip.empty()) {
                 toast_msg = "Set Target PC/Mac IP (or pair PC Companion) before sending audio test chime.";
-            } else if (stream_client.SendTestToneBurst(260)) {
-                toast_msg = "Sent 48kHz stereo test chime to " + stream_cfg.target_ip + "!";
             } else {
-                toast_msg = "Failed to send audio test chime to " + stream_cfg.target_ip;
+                // Auto-wake PC stream receiver if Companion Bridge is configured
+                if (companion.IsConfigured()) {
+                    std::string rx_ip, rx_err;
+                    int rx_ap = c360::kStreamDefaultAudioUdpPort;
+                    int rx_vp = c360::kStreamDefaultVideoTcpPort;
+                    if (companion.SyncStreamReceiverConfig(true, stream_cfg.video_enabled, rx_ip, rx_ap, rx_vp, rx_err)) {
+                        if (!rx_ip.empty()) stream_cfg.target_ip = rx_ip;
+                        if (rx_ap > 0) stream_cfg.audio_port = rx_ap;
+                        if (rx_vp > 0) stream_cfg.video_port = rx_vp;
+                    }
+                }
+                stream_client.Configure(stream_cfg);
+                if (stream_client.SendTestToneBurst(420)) {
+                    char tbuf[160];
+                    C360_SNPRINTF(tbuf, sizeof(tbuf), "Sent 48kHz stereo test chime to %s:%d!",
+                                  stream_cfg.target_ip.c_str(),
+                                  stream_cfg.audio_port > 0 ? stream_cfg.audio_port : c360::kStreamDefaultAudioUdpPort);
+                    toast_msg = tbuf;
+                } else {
+                    toast_msg = "Audio test failed: " + (stream_client.LastError().empty()
+                        ? ("could not send to " + stream_cfg.target_ip)
+                        : stream_client.LastError());
+                }
             }
             ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg, toast_msg);
-            toast_timer = 180;
+            toast_timer = 210;
         } else if (act.type == c360::ACTION_DISCOVER_SAVE_WISHLIST) {
             const c360::CompanionDiscoverItem& gi = ui.GatedDiscoverItem();
             c360::PendingWishlistItem wi;
@@ -1423,7 +1485,17 @@ int main(int argc, char** argv) {
             }
         }
 
-        ui.Render(library, drives, scanner.GetProgress(), toast_msg);
+        c360::StreamBridgeClient* xsdk_vid_cap = NULL;
+#ifdef __XSDK__
+        if (stream_cfg.video_enabled && !stream_cfg.target_ip.empty()) {
+            unsigned int frame_div = static_cast<unsigned int>(stream_cfg.video_fps > 0 ? (60 / stream_cfg.video_fps) : 4);
+            if (frame_div < 4) frame_div = 4;
+            if ((loop_frame % frame_div) == 0) {
+                xsdk_vid_cap = &stream_client;
+            }
+        }
+#endif
+        ui.Render(library, drives, scanner.GetProgress(), toast_msg, xsdk_vid_cap);
 
 #ifdef _XBOX
         // Optional dashboard live video streaming throttled cleanly to configured FPS

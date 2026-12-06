@@ -320,6 +320,34 @@ class CompanionManager:
             consoles.sort(key=lambda c: c.get("last_seen", ""), reverse=True)
             return consoles
 
+    def build_discovery_payload(self):
+        return self._build_discovery_payload()
+
+    def create_or_get_preconfig_token(self, console_name="Xbox 360 (Pre-Configured)"):
+        """Return (or mint & persist) a pre-paired bearer token for Drive Builder pre-configuration."""
+        with self._lock:
+            for tok, rec in self._state["paired_consoles"].items():
+                if isinstance(rec, dict) and rec.get("preconfigured"):
+                    rec["last_seen"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                    self._save_state()
+                    return tok
+            token = "c360_" + secrets.token_hex(24)
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            self._state["paired_consoles"][token] = {
+                "token_id": token[:13],
+                "console_name": str(console_name or "Xbox 360 (Pre-Configured)").strip()[:64],
+                "console_ip": "",
+                "ftp_port": 21,
+                "ftp_user": "xboxftp",
+                "ftp_pass": "xboxftp",
+                "ftp_device": "Hdd1",
+                "preconfigured": True,
+                "paired_at": now_iso,
+                "last_seen": now_iso,
+            }
+            self._save_state()
+            return token
+
     def regenerate_pin(self):
         with self._lock:
             self._state["pin"] = generate_pairing_pin()

@@ -2839,6 +2839,69 @@ def _write_drive_text_file(path, text):
         raise
 
 
+_XBOX_SCAN_CACHE = {}
+_XBOX_SCAN_CACHE_LOCK = threading.Lock()
+
+
+def _scandir_tree_size(root_dir, skip_dotfiles=False):
+    """Fast recursive directory size + file count using os.scandir() (avoids extra stat() syscalls on Windows)."""
+    total_size = 0
+    file_count = 0
+    stack = [root_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for ent in it:
+                    name = ent.name
+                    if skip_dotfiles and (name.endswith('.part') or _is_ignorable_dotfile(name)):
+                        continue
+                    try:
+                        if ent.is_file(follow_symlinks=False):
+                            total_size += ent.stat(follow_symlinks=False).st_size
+                            file_count += 1
+                        elif ent.is_dir(follow_symlinks=False):
+                            stack.append(ent.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total_size, file_count
+
+
+def list_cached_asset_filenames(cache_dir):
+    """Single os.scandir() pass returning a lowercase set of valid cached asset filenames (>200 bytes)."""
+    names = set()
+    if not cache_dir or not os.path.isdir(cache_dir):
+        return names
+    try:
+        with os.scandir(cache_dir) as it:
+            for ent in it:
+                try:
+                    if ent.is_file(follow_symlinks=False):
+                        sz = ent.stat(follow_symlinks=False).st_size
+                        if sz > 100:
+                            names.add((ent.name.lower(), sz))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return names
+
+
+def has_cached_asset_in_index(console_key, asset_key, asset_type, asset_index):
+    """O(1) memory check against list_cached_asset_filenames() output (zero disk syscalls)."""
+    if not asset_index:
+        return False
+    safe_key = re.sub(r'[^0-9A-Za-z_-]', '_', str(asset_key))[:64].lower()
+    ck = str(console_key or '').lower()
+    if asset_type == 'icon':
+        fn = f'{format_title_id(asset_key).lower()}_icon.png'
+        return fn in asset_index
+    base = f'{ck}_{safe_key}_{asset_type.lower()}'
+    return (f'{base}.png' in asset_index) or (f'{base}.jpg' in asset_index) or (f'{base}.jpeg' in asset_index)
+
+
 class LocalTarget:
     """Local folder or plugged-in USB/HDD target with .txbm config persistence."""
 
@@ -3077,29 +3140,110 @@ class LocalTarget:
                     content_roots_to_scan.append(nested_0)
 
         for croot in content_roots_to_scan:
-            for tid_entry in os.listdir(croot):
-                tid_path = os.path.join(croot, tid_entry)
-                if not os.path.isdir(tid_path) or not re.fullmatch(r'[0-9A-Fa-f]{8}', tid_entry):
+            try:
+                tid_iter = list(os.scandir(croot))
+            except OSError:
+                continue
+            for tid_de in tid_iter:
+                tid_entry = tid_de.name
+                try:
+                    if not tid_de.is_dir(follow_symlinks=False) or not re.fullmatch(r'[0-9A-Fa-f]{8}', tid_entry):
+                        continue
+                except OSError:
                     continue
                 tid = tid_entry.upper()
-                for type_folder in os.listdir(tid_path):
-                    type_path = os.path.join(tid_path, type_folder)
-                    if not os.path.isdir(type_path):
+                tid_path = tid_de.path
+                try:
+                    type_iter = list(os.scandir(tid_path))
+                except OSError:
+                    continue
+                for type_de in type_iter:
+                    try:
+                        if not type_de.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
                         continue
+                    type_folder = type_de.name
+                    type_path = type_de.path
                     tf_upper = type_folder.upper()
                     _, _, type_label = CONTENT_TYPE_BY_FOLDER.get(tf_upper, ('other', tf_upper, tf_upper))
 
-                    for item_name in os.listdir(type_path):
-                        item_path = os.path.join(type_path, item_name)
-                        if item_name.startswith('.') or item_name.endswith('.data') or item_name.endswith('.part') or not os.path.isfile(item_path):
+                    try:
+                        item_iter = list(os.scandir(type_path))
+                    except OSError:
+                        continue
+                    # Fast set of subdir names so we know if `<item>.data` exists without extra os.path.isdir()
+                    subdir_map = {}
+                    for cand_de in item_iter:
+                        try:
+                            if cand_de.is_dir(follow_symlinks=False):
+                                subdir_map[cand_de.name.lower()] = cand_de
+                        except OSError:
                             continue
 
-                        stfs = parse_stfs_header(item_path, include_thumbnail=bool(icon_cache_dir))
-                        item_size = os.path.getsize(item_path)
-                        data_dir = item_path + '.data'
-                        if os.path.isdir(data_dir):
-                            for r, _, fs in os.walk(data_dir):
-                                item_size += sum(os.path.getsize(os.path.join(r, fn)) for fn in fs)
+                    for item_de in item_iter:
+                        item_name = item_de.name
+                        if item_name.startswith('.') or item_name.endswith('.data') or item_name.endswith('.part'):
+                            continue
+                        try:
+                            if not item_de.is_file(follow_symlinks=False):
+                                continue
+                            st = item_de.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        item_path = item_de.path
+                        data_de = subdir_map.get((item_name + '.data').lower())
+                        data_dir = data_de.path if data_de else (item_path + '.data')
+                        has_data_dir = data_de is not None
+                        data_mtime_ns = 0
+                        if has_data_dir:
+                            try:
+                                data_mtime_ns = data_de.stat(follow_symlinks=False).st_mtime_ns
+                            except OSError:
+                                data_mtime_ns = 0
+
+                        icon_path = os.path.join(icon_cache_dir, f'{tid}_icon.png') if icon_cache_dir else ''
+                        icon_already_cached = bool(icon_path and os.path.isfile(icon_path))
+
+                        cache_key = ('stfs', item_path)
+                        cache_sig = (st.st_mtime_ns, st.st_size, data_mtime_ns)
+                        cached_entry = None
+                        with _XBOX_SCAN_CACHE_LOCK:
+                            hit = _XBOX_SCAN_CACHE.get(cache_key)
+                            if hit and hit[0] == cache_sig:
+                                cached_entry = hit[1]
+
+                        if cached_entry is not None:
+                            stfs = cached_entry['stfs']
+                            item_size = cached_entry['item_size']
+                            has_thumb = cached_entry['has_thumb'] or icon_already_cached
+                        else:
+                            need_thumb = bool(icon_cache_dir) and not icon_already_cached
+                            stfs_raw = parse_stfs_header(item_path, include_thumbnail=need_thumb)
+                            item_size = st.st_size
+                            if has_data_dir:
+                                d_sz, _ = _scandir_tree_size(data_dir)
+                                item_size += d_sz
+                            has_thumb = icon_already_cached
+                            if icon_cache_dir and stfs_raw and stfs_raw.get('thumbnail_bytes'):
+                                os.makedirs(icon_cache_dir, exist_ok=True)
+                                if not icon_already_cached:
+                                    try:
+                                        with open(icon_path, 'wb') as icf:
+                                            icf.write(stfs_raw['thumbnail_bytes'])
+                                    except OSError:
+                                        pass
+                                has_thumb = True
+                            # Strip thumbnail_bytes before caching in RAM
+                            stfs = {k: v for k, v in stfs_raw.items() if k != 'thumbnail_bytes'} if stfs_raw else None
+                            with _XBOX_SCAN_CACHE_LOCK:
+                                if len(_XBOX_SCAN_CACHE) > 20000:
+                                    _XBOX_SCAN_CACHE.clear()
+                                _XBOX_SCAN_CACHE[cache_key] = (cache_sig, {
+                                    'stfs': stfs,
+                                    'item_size': item_size,
+                                    'has_thumb': has_thumb,
+                                })
 
                         rel_item = os.path.relpath(item_path, self.root_path).replace('\\', '/')
                         title_name = stfs['title_name'] if stfs else tid
@@ -3112,16 +3256,7 @@ class LocalTarget:
                         rec['total_size'] += item_size
                         if rel_item not in rec['paths']:
                             rec['paths'].append(rel_item)
-
-                        if icon_cache_dir and stfs and stfs.get('thumbnail_bytes'):
-                            os.makedirs(icon_cache_dir, exist_ok=True)
-                            icon_path = os.path.join(icon_cache_dir, f'{tid}_icon.png')
-                            if not os.path.isfile(icon_path):
-                                try:
-                                    with open(icon_path, 'wb') as icf:
-                                        icf.write(stfs['thumbnail_bytes'])
-                                except OSError:
-                                    pass
+                        if has_thumb:
                             rec['has_stfs_icon'] = True
 
                         component = {
@@ -3129,8 +3264,8 @@ class LocalTarget:
                             'filename': item_name,
                             'rel_path': rel_item,
                             'full_path': item_path,
-                            'data_rel_path': (rel_item + '.data') if os.path.isdir(data_dir) else '',
-                            'data_full_path': data_dir if os.path.isdir(data_dir) else '',
+                            'data_rel_path': (rel_item + '.data') if has_data_dir else '',
+                            'data_full_path': data_dir if has_data_dir else '',
                             'size': item_size,
                             'type_folder': tf_upper,
                             'type_label': type_label,
@@ -3158,38 +3293,81 @@ class LocalTarget:
 
         xog_root = self.resolve(self.config['xbox_og_path'])
         if os.path.isdir(xog_root):
-            for entry in os.listdir(xog_root):
-                folder = os.path.join(xog_root, entry)
-                if not os.path.isdir(folder):
+            try:
+                xog_entries = list(os.scandir(xog_root))
+            except OSError:
+                xog_entries = []
+            for ent_de in xog_entries:
+                try:
+                    if not ent_de.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
                     continue
-                xbe_path = next(
-                    (os.path.join(folder, fn) for fn in os.listdir(folder) if fn.lower() == 'default.xbe'),
-                    None
-                )
+                entry = ent_de.name
+                folder = ent_de.path
+                xbe_path = None
                 game_folder = folder
-                if not xbe_path:
-                    for sub in os.listdir(folder):
-                        sub_p = os.path.join(folder, sub)
-                        if os.path.isdir(sub_p):
-                            cand = next(
-                                (os.path.join(sub_p, fn) for fn in os.listdir(sub_p) if fn.lower() == 'default.xbe'),
-                                None
-                            )
-                            if cand:
-                                xbe_path = cand
-                                game_folder = sub_p
+                try:
+                    with os.scandir(folder) as fit:
+                        sub_dirs = []
+                        for fde in fit:
+                            if fde.name.lower() == 'default.xbe' and fde.is_file(follow_symlinks=False):
+                                xbe_path = fde.path
                                 break
+                            if fde.is_dir(follow_symlinks=False):
+                                sub_dirs.append(fde.path)
+                        if not xbe_path:
+                            for sub_p in sub_dirs:
+                                try:
+                                    with os.scandir(sub_p) as sit:
+                                        for sde in sit:
+                                            if sde.name.lower() == 'default.xbe' and sde.is_file(follow_symlinks=False):
+                                                xbe_path = sde.path
+                                                game_folder = sub_p
+                                                break
+                                except OSError:
+                                    continue
+                                if xbe_path:
+                                    break
+                except OSError:
+                    continue
                 if not xbe_path:
                     continue
-                with open(xbe_path, 'rb') as f:
-                    xbe = parse_xbe_bytes(f.read(131072)) or {}
+
+                try:
+                    xbe_st = os.stat(xbe_path)
+                    fld_st = os.stat(game_folder)
+                    xog_sig = (xbe_st.st_mtime_ns, xbe_st.st_size, fld_st.st_mtime_ns)
+                except OSError:
+                    xog_sig = None
+
+                xog_key = ('xog', xbe_path)
+                cached_xog = None
+                if xog_sig is not None:
+                    with _XBOX_SCAN_CACHE_LOCK:
+                        hit = _XBOX_SCAN_CACHE.get(xog_key)
+                        if hit and hit[0] == xog_sig:
+                            cached_xog = hit[1]
+
+                if cached_xog is not None:
+                    xbe = cached_xog['xbe']
+                    folder_size = cached_xog['folder_size']
+                else:
+                    try:
+                        with open(xbe_path, 'rb') as f:
+                            xbe = parse_xbe_bytes(f.read(131072)) or {}
+                    except OSError:
+                        xbe = {}
+                    folder_size, _ = _scandir_tree_size(game_folder)
+                    if xog_sig is not None:
+                        with _XBOX_SCAN_CACHE_LOCK:
+                            if len(_XBOX_SCAN_CACHE) > 20000:
+                                _XBOX_SCAN_CACHE.clear()
+                            _XBOX_SCAN_CACHE[xog_key] = (xog_sig, {'xbe': xbe, 'folder_size': folder_size})
+
                 tid = xbe.get('title_id', '00000000')
                 if tid == '00000000':
                     tid = hashlib.md5(entry.encode('utf-8')).hexdigest()[:8].upper()
-                folder_size = sum(
-                    os.path.getsize(os.path.join(r, fn))
-                    for r, _, fs in os.walk(game_folder) for fn in fs
-                )
                 rel_folder = os.path.relpath(game_folder, self.root_path).replace('\\', '/')
                 xbe_title = xbe.get('title') or entry
                 rec = ensure_game(tid, xbe_title, 'xbox_og', is_base=True, has_real_title=bool(xbe.get('title')))
@@ -4490,17 +4668,28 @@ class AssetPrefetcher:
         return True
 
     def enqueue_batch(self, items, primary_source='xboxunity'):
+        # Single scandir() pass instead of N*3 individual os.path.isfile() syscalls
+        cached_idx = {fn for fn, sz in list_cached_asset_filenames(self.cache_dir) if sz > 200}
         added = 0
         for it in items:
-            if self.enqueue(
-                console_key=it.get('console_key', ''),
-                asset_key=it.get('asset_key', ''),
-                asset_type=it.get('asset_type', 'boxart'),
-                title_name=it.get('title', ''),
-                primary_source=primary_source,
-                ext_hint=it.get('ext', ''),
-            ):
-                added += 1
+            ck = it.get('console_key', '')
+            ak = it.get('asset_key', '')
+            at = it.get('asset_type', 'boxart')
+            if at not in ('boxart', 'title', 'snap'):
+                continue
+            if has_cached_asset_in_index(ck, ak, at, cached_idx):
+                continue
+            job_id = (ck, str(ak), at)
+            key_str = f'{ck}:{ak}:{at}'
+            with self._lock:
+                if job_id in self._inflight or key_str in self._ready or key_str in self._failed:
+                    continue
+                self._ensure_started()
+                self._inflight.add(job_id)
+                self._total_enqueued += 1
+                gen = self._generation
+            self._queue.put((gen, ck, str(ak), at, it.get('title', ''), primary_source, it.get('ext', '')))
+            added += 1
         return added
 
     def status(self):
@@ -6513,9 +6702,9 @@ def download_latest_dashboard_package(cache_dir, cancel_event=None, progress_cb=
     os.makedirs(cache_dir, exist_ok=True)
     direct_fallback = [
         (
-            'https://github.com/lukegoblin/360Central/releases/download/0.0.8-beta/360Central-Xbox360.zip',
+            'https://github.com/lukegoblin/360Central/releases/download/0.0.9-beta/360Central-Xbox360.zip',
             '360Central-Xbox360.zip',
-            '0.0.8-beta',
+            '0.0.9-beta',
         ),
         (
             'https://github.com/lukegoblin/360Central/releases/latest/download/360Central-Xbox360.zip',
@@ -6524,7 +6713,7 @@ def download_latest_dashboard_package(cache_dir, cancel_event=None, progress_cb=
         ),
     ]
     d_url, d_name, d_tag = _fetch_latest_github_asset(
-        ['lukegoblin/360Central@0.0.8-beta', 'lukegoblin/360Central'],
+        ['lukegoblin/360Central@0.0.9-beta', 'lukegoblin/360Central'],
         asset_hint='360central-xbox360',
         direct_urls=direct_fallback,
         require_hint=True,
@@ -6614,7 +6803,7 @@ def _package_compiled_dashboard_zip(
     dash_cfg = {
         'schema_version': 1,
         'dashboard_name': '360Central',
-        'dashboard_version': '0.0.8-beta',
+        'dashboard_version': '0.0.9-beta',
         'title_id': xex_meta.get('title_id') or '360C0001',
         'built_at_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         'theme': '360central-dark',

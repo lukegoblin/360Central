@@ -103,6 +103,7 @@ public:
     void CloseSockets();
 
     const StreamBridgeConfig& Config() const { return cfg_; }
+    const std::string& LastError() const { return last_error_; }
     u32 AudioPacketsSent() const { return audio_seq_; }
     u32 VideoFramesSent() const { return video_frames_sent_; }
 
@@ -115,8 +116,11 @@ public:
         bool is_test_tone = false
     );
 
-    // Transmits a short 440Hz/660Hz stereo calibration chime to verify PC Bluetooth output
-    bool SendTestToneBurst(int duration_ms = 240);
+    // Transmits a clear rising 440Hz->659Hz->880Hz stereo chime to verify PC Bluetooth / OBS output
+    bool SendTestToneBurst(int duration_ms = 420);
+
+    // Transmits a crisp short UI feedback tone (0=nav tick, 1=confirm, 2=back) when dashboard audio is ON
+    bool SendUiNavTone(int kind);
 
     // Sends a single C360V1 TCP video frame (JPEG, RGB565, or BMP)
     bool SendVideoFrame(
@@ -140,6 +144,7 @@ private:
     int video_sock_;
     u32 audio_seq_;
     u32 video_frames_sent_;
+    std::string last_error_;
 
     bool EnsureAudioSocket();
     bool EnsureVideoSocket();

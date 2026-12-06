@@ -68,6 +68,60 @@ def _rgb565_to_bmp(width, height, rgb565_bytes):
     return bytes(bmp_header) + bytes(pixel_rows)
 
 
+def _build_standby_bmp(width=640, height=360):
+    """Build a lightweight 24-bit dark branded standby BMP so OBS / Desktop Preview opens immediately."""
+    row_stride = ((width * 3) + 3) & ~3
+    img_size = row_stride * height
+    bg_row = (bytes((0x17, 0x11, 0x0D)) * width).ljust(row_stride, b"\x00")
+    accent_row = (bytes((0x10, 0x7C, 0x10)) * width).ljust(row_stride, b"\x00")
+    border_row = (bytes((0x30, 0x26, 0x1E)) * width).ljust(row_stride, b"\x00")
+    rows = []
+    for y in range(height):
+        if y >= height - 6:
+            rows.append(accent_row)
+        elif y == 0 or y == height - 7:
+            rows.append(border_row)
+        else:
+            rows.append(bg_row)
+    pixel_data = b"".join(rows)
+    file_size = 54 + img_size
+    file_hdr = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, 54)
+    dib_hdr = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0, img_size, 2835, 2835, 0, 0)
+    return file_hdr + dib_hdr + pixel_data
+
+
+_STANDBY_BMP_BYTES = None
+
+
+def get_standby_bmp_bytes():
+    global _STANDBY_BMP_BYTES
+    if _STANDBY_BMP_BYTES is None:
+        _STANDBY_BMP_BYTES = _build_standby_bmp(640, 360)
+    return _STANDBY_BMP_BYTES
+
+
+def build_streaming_wav_header(sample_rate=48000, channels=2, bits_per_sample=16):
+    """Build a standard 44-byte RIFF/WAVE header with streaming indeterminate data length for OBS/VLC/FFmpeg."""
+    byte_rate = int(sample_rate) * int(channels) * (int(bits_per_sample) // 8)
+    block_align = int(channels) * (int(bits_per_sample) // 8)
+    return struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        0xFFFFFFFF,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        int(channels),
+        int(sample_rate),
+        byte_rate,
+        block_align,
+        int(bits_per_sample),
+        b"data",
+        0xFFFFFFFF,
+    )
+
+
 def _compute_pcm_rms_level(pcm_bytes):
     """Return normalized stereo RMS audio level in [0.0, 1.0] for live UI VU meter."""
     n_samples = len(pcm_bytes) // 2
@@ -390,17 +444,22 @@ class StreamReceiverManager:
                 pass
 
     def iter_audio_pcm_chunks(self):
-        """Generator yielding live s16le PCM chunks for HTTP streaming to WebAudio."""
-        q = queue.Queue(maxsize=24)
+        """Generator yielding live s16le PCM chunks for HTTP streaming to WebAudio.
+        Immediately flushes a tiny 5ms silent frame so fetch() resolves headers instantly without stalling.
+        """
+        q = queue.Queue(maxsize=32)
         with self._lock:
             self._audio_subscribers.add(q)
+        silence_keepalive = b"\x00" * (256 * 2 * 2)
         try:
+            yield silence_keepalive
             while not self._stop.is_set():
                 try:
-                    chunk = q.get(timeout=0.5)
+                    chunk = q.get(timeout=0.4)
                 except queue.Empty:
                     if not self.is_running():
                         break
+                    yield silence_keepalive
                     continue
                 if chunk is None:
                     break
@@ -409,22 +468,60 @@ class StreamReceiverManager:
             with self._lock:
                 self._audio_subscribers.discard(q)
 
-    def iter_video_mjpeg_frames(self):
-        """Generator yielding multipart MJPEG/MBMP boundary frames for live desktop display."""
+    def iter_audio_wav_stream(self):
+        """Continuous real-time 48kHz 16-bit stereo WAV HTTP stream for OBS Media Source / VLC / FFmpeg."""
+        q = queue.Queue(maxsize=48)
+        with self._lock:
+            sr = int(self._audio_sample_rate or 48000)
+            ch = int(self._audio_channels or 2)
+            self._audio_subscribers.add(q)
+        silence_20ms = b"\x00" * (max(1, sr // 50) * ch * 2)
+        try:
+            yield build_streaming_wav_header(sample_rate=sr, channels=ch, bits_per_sample=16)
+            while not self._stop.is_set():
+                try:
+                    chunk = q.get(timeout=0.02)
+                except queue.Empty:
+                    if not self.is_running():
+                        break
+                    yield silence_20ms
+                    continue
+                if chunk is None:
+                    break
+                yield chunk
+        finally:
+            with self._lock:
+                self._audio_subscribers.discard(q)
+
+    def iter_video_mjpeg_frames(self, include_standby=True):
+        """Generator yielding multipart MJPEG/MBMP boundary frames for live desktop & OBS display."""
         last_seq = -1
+        sent_initial = False
         while not self._stop.is_set():
             with self._lock:
                 if not self._running:
                     break
-                if self._latest_frame_seq == last_seq:
-                    self._video_cond.wait(timeout=0.5)
-                if not self._running:
-                    break
                 if self._latest_frame_seq == last_seq or not self._latest_frame_bytes:
-                    continue
-                last_seq = self._latest_frame_seq
-                frame = self._latest_frame_bytes
-                mime = self._latest_frame_mime
+                    if not sent_initial and include_standby and not self._latest_frame_bytes:
+                        frame = get_standby_bmp_bytes()
+                        mime = "image/bmp"
+                        last_seq = self._latest_frame_seq
+                        sent_initial = True
+                    else:
+                        self._video_cond.wait(timeout=0.5)
+                        if not self._running:
+                            break
+                        if self._latest_frame_seq == last_seq or not self._latest_frame_bytes:
+                            continue
+                        last_seq = self._latest_frame_seq
+                        frame = self._latest_frame_bytes
+                        mime = self._latest_frame_mime
+                        sent_initial = True
+                else:
+                    last_seq = self._latest_frame_seq
+                    frame = self._latest_frame_bytes
+                    mime = self._latest_frame_mime
+                    sent_initial = True
             header = (
                 f"--c360frame\r\n"
                 f"Content-Type: {mime}\r\n"

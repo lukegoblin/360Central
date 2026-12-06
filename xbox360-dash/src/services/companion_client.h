@@ -146,12 +146,21 @@ public:
     const std::string& Token() const { return token_; }
     const CompanionStatus& LastStatus() const { return last_status_; }
 
-    // Broadcasts UDP '360CENTRAL_DISCOVER_V1' on LAN and collects responding Windows/macOS hosts
+    // Broadcasts UDP '360CENTRAL_DISCOVER_V1' on LAN (limited + subnet-directed + optional unicast + HTTP fallback)
     static bool DiscoverHostsOnLan(
         std::vector<DiscoveredCompanionHost>& out_hosts,
         int udp_port = kCompanionUdpPort,
-        int timeout_ms = 800,
-        const std::string& broadcast_ip = "255.255.255.255"
+        int timeout_ms = 1100,
+        const std::string& broadcast_ip = "255.255.255.255",
+        const std::string& hint_host_ip = "",
+        int hint_http_port = kCompanionDefaultHttpPort
+    );
+
+    // Direct TCP HTTP probe fallback (/api/companion/discover) when router blocks UDP broadcast
+    static bool ProbeHostHttp(
+        const std::string& host_ip,
+        int http_port,
+        DiscoveredCompanionHost& out_host
     );
 
     // Pairs with a Windows/macOS 360Central Companion via 6-digit PIN

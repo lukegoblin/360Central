@@ -459,6 +459,51 @@ bool ListDirectory(const std::string& dir_path, std::vector<DirEntry>& out_entri
 #endif
 }
 
+bool ListDirectoryFast(const std::string& dir_path, std::vector<DirEntry>& out_entries, bool fetch_stats) {
+#if defined(_XBOX) || defined(_WIN32)
+    (void)fetch_stats;
+    return ListDirectory(dir_path, out_entries);
+#else
+    if (fetch_stats) {
+        return ListDirectory(dir_path, out_entries);
+    }
+    out_entries.clear();
+    std::string base = NormalizeSlashes(dir_path);
+    if (base.empty()) return false;
+    DIR* dp = opendir(base.c_str());
+    if (!dp) return false;
+    struct dirent* ent = NULL;
+    while ((ent = readdir(dp)) != NULL) {
+        std::string name(ent->d_name);
+        if (name == "." || name == "..") continue;
+        DirEntry e;
+        e.name = name;
+        e.full_path = JoinPath(base, name);
+        bool resolved_type = false;
+#if defined(DT_DIR) && defined(DT_REG)
+        if (ent->d_type == DT_DIR) {
+            e.is_dir = true;
+            resolved_type = true;
+        } else if (ent->d_type == DT_REG) {
+            e.is_dir = false;
+            resolved_type = true;
+        }
+#endif
+        if (!resolved_type) {
+            struct stat st;
+            if (stat(e.full_path.c_str(), &st) == 0) {
+                e.is_dir = S_ISDIR(st.st_mode);
+                e.size_bytes = e.is_dir ? 0ULL : static_cast<u64>(st.st_size);
+                e.mtime_unix = st.st_mtime > 0 ? static_cast<u64>(st.st_mtime) : 0ULL;
+            }
+        }
+        out_entries.push_back(e);
+    }
+    closedir(dp);
+    return true;
+#endif
+}
+
 bool ExtractJsonStringField(const std::string& json_text, const char* key, std::string& out_value) {
     std::string pattern = std::string("\"") + key + "\"";
     size_t pos = json_text.find(pattern);

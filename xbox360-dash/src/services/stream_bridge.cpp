@@ -256,16 +256,6 @@ bool RemotePadReceiver::Start(int udp_port) {
     Stop();
     port_ = udp_port > 0 ? udp_port : kStreamDefaultPadUdpPort;
 
-#ifdef __XSDK__
-    uint32_t link = 0;
-    struct in_addr ip_check;
-    std::memset(&ip_check, 0, sizeof(ip_check));
-    if (xsdk_net_link(&link) != 0 || (link & XSDK_NET_LINK_ACTIVE) == 0 ||
-        xsdk_net_address(&ip_check) != 0 || ip_check.s_addr == 0) {
-        return false;
-    }
-#endif
-
     int s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
     if (s == C360_ST_INVALID) return false;
 
@@ -374,27 +364,47 @@ void StreamBridgeClient::CloseSockets() {
 }
 
 bool StreamBridgeClient::EnsureAudioSocket() {
-    if (cfg_.target_ip.empty()) return false;
+    if (cfg_.target_ip.empty()) {
+        last_error_ = "Target PC/Mac IP is empty";
+        return false;
+    }
     if (audio_sock_ != C360_ST_INVALID) return true;
     int s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
-    if (s == C360_ST_INVALID) return false;
+    if (s == C360_ST_INVALID) {
+        last_error_ = "UDP socket creation failed (check Ethernet/Wi-Fi)";
+        return false;
+    }
+    // Bind ephemeral local port so embedded/Xbox network stacks always assign a valid source endpoint
+    struct sockaddr_in local_addr;
+    std::memset(&local_addr, 0, sizeof(local_addr));
+    local_addr.sin_family = AF_INET;
+    local_addr.sin_port = 0;
+    local_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    bind(s, reinterpret_cast<struct sockaddr*>(&local_addr), sizeof(local_addr));
     audio_sock_ = s;
+    last_error_.clear();
     return true;
 }
 
 bool StreamBridgeClient::EnsureVideoSocket() {
-    if (cfg_.target_ip.empty()) return false;
+    if (cfg_.target_ip.empty()) {
+        last_error_ = "Target PC/Mac IP is empty";
+        return false;
+    }
     if (video_sock_ != C360_ST_INVALID) return true;
     int s = static_cast<int>(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    if (s == C360_ST_INVALID) return false;
+    if (s == C360_ST_INVALID) {
+        last_error_ = "TCP socket creation failed (check Ethernet/Wi-Fi)";
+        return false;
+    }
 
 #if defined(_XBOX) || defined(_WIN32)
-    DWORD tv = 2000;
+    DWORD tv = 1500;
     setsockopt(static_cast<SOCKET>(s), SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
 #else
     struct timeval tv;
-    tv.tv_sec = 2;
-    tv.tv_usec = 0;
+    tv.tv_sec = 1;
+    tv.tv_usec = 500000;
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
 
@@ -404,12 +414,14 @@ bool StreamBridgeClient::EnsureVideoSocket() {
     dst.sin_port = htons(static_cast<unsigned short>(cfg_.video_port > 0 ? cfg_.video_port : kStreamDefaultVideoTcpPort));
 #ifdef __XSDK__
     if (inet_pton(AF_INET, cfg_.target_ip.c_str(), &dst.sin_addr) != 1) {
+        last_error_ = "Invalid PC IPv4 address: " + cfg_.target_ip;
         C360_ST_CLOSE(s);
         return false;
     }
 #else
     unsigned long ip = inet_addr(cfg_.target_ip.c_str());
     if (ip == INADDR_NONE) {
+        last_error_ = "Invalid PC IPv4 address: " + cfg_.target_ip;
         C360_ST_CLOSE(s);
         return false;
     }
@@ -417,10 +429,12 @@ bool StreamBridgeClient::EnsureVideoSocket() {
 #endif
 
     if (connect(s, reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst)) != 0) {
+        last_error_ = "Cannot reach PC video receiver at " + cfg_.target_ip + " (enable Video Stream on PC)";
         C360_ST_CLOSE(s);
         return false;
     }
     video_sock_ = s;
+    last_error_.clear();
     return true;
 }
 
@@ -459,26 +473,55 @@ bool StreamBridgeClient::SendAudioPcmFrame(
     dst.sin_port = htons(static_cast<unsigned short>(cfg_.audio_port > 0 ? cfg_.audio_port : kStreamDefaultAudioUdpPort));
 #ifdef __XSDK__
     if (inet_pton(AF_INET, cfg_.target_ip.c_str(), &dst.sin_addr) != 1) {
+        last_error_ = "Invalid PC IPv4 address: " + cfg_.target_ip;
         return false;
     }
 #else
-    dst.sin_addr.s_addr = inet_addr(cfg_.target_ip.c_str());
+    unsigned long ip = inet_addr(cfg_.target_ip.c_str());
+    if (ip == INADDR_NONE) {
+        last_error_ = "Invalid PC IPv4 address: " + cfg_.target_ip;
+        return false;
+    }
+    dst.sin_addr.s_addr = ip;
 #endif
 
-    int sent = sendto(
+    int sent = static_cast<int>(sendto(
         audio_sock_,
         reinterpret_cast<const char*>(&pkt[0]),
         static_cast<int>(pkt.size()),
         0,
         reinterpret_cast<struct sockaddr*>(&dst),
         sizeof(dst)
-    );
-    return sent == static_cast<int>(pkt.size());
+    ));
+    if (sent != static_cast<int>(pkt.size())) {
+        // Reopen socket once in case network interface cycled (DHCP/Ethernet reconnect)
+        C360_ST_CLOSE(audio_sock_);
+        audio_sock_ = C360_ST_INVALID;
+        if (EnsureAudioSocket()) {
+            sent = static_cast<int>(sendto(
+                audio_sock_,
+                reinterpret_cast<const char*>(&pkt[0]),
+                static_cast<int>(pkt.size()),
+                0,
+                reinterpret_cast<struct sockaddr*>(&dst),
+                sizeof(dst)
+            ));
+        }
+    }
+    if (sent != static_cast<int>(pkt.size())) {
+        last_error_ = "UDP send failed to " + cfg_.target_ip + " (check Ethernet/Wi-Fi & firewall)";
+        return false;
+    }
+    last_error_.clear();
+    return true;
 }
 
 bool StreamBridgeClient::SendTestToneBurst(int duration_ms) {
-    if (cfg_.target_ip.empty()) return false;
-    if (duration_ms < 50) duration_ms = 50;
+    if (cfg_.target_ip.empty()) {
+        last_error_ = "Target PC/Mac IP is empty";
+        return false;
+    }
+    if (duration_ms < 80) duration_ms = 80;
     if (duration_ms > 1500) duration_ms = 1500;
 
     const u32 sr = 48000;
@@ -492,12 +535,16 @@ bool StreamBridgeClient::SendTestToneBurst(int duration_ms) {
         for (u16 i = 0; i < chunk_frames; ++i) {
             int idx = base + static_cast<int>(i);
             double t = static_cast<double>(idx) / static_cast<double>(sr);
+            double frac = static_cast<double>(idx) / static_cast<double>(total_frames);
+            // Pleasant two-step stereo chime (A4/E5 -> E5/A5) unmistakable on headphones & OBS
+            double f_left  = (frac < 0.45) ? 440.0 : 659.25;
+            double f_right = (frac < 0.45) ? 659.25 : 880.0;
             double env = 1.0;
             if (idx < 600) env = static_cast<double>(idx) / 600.0;
-            if (idx > total_frames - 1200) env = static_cast<double>(total_frames - idx) / 1200.0;
+            if (idx > total_frames - 1800) env = static_cast<double>(total_frames - idx) / 1800.0;
             if (env < 0.0) env = 0.0;
-            double left  = std::sin(pi2 * 440.0 * t) * 9000.0 * env;
-            double right = std::sin(pi2 * 659.25 * t) * 9000.0 * env;
+            double left  = std::sin(pi2 * f_left  * t) * 11000.0 * env;
+            double right = std::sin(pi2 * f_right * t) * 11000.0 * env;
             buf[i * 2]     = static_cast<short>(left);
             buf[i * 2 + 1] = static_cast<short>(right);
         }
@@ -514,6 +561,25 @@ bool StreamBridgeClient::SendTestToneBurst(int duration_ms) {
 #endif
     }
     return sent_ok > 0;
+}
+
+bool StreamBridgeClient::SendUiNavTone(int kind) {
+    if (!cfg_.audio_enabled || cfg_.target_ip.empty()) return false;
+    const u32 sr = 48000;
+    const u16 frames = (kind == 1) ? 512 : 256; // ~10.6ms confirm, ~5.3ms nav tick
+    std::vector<short> buf(static_cast<size_t>(frames) * 2u);
+    const double pi2 = 6.283185307179586;
+    double freq = (kind == 1) ? 784.0 : (kind == 2 ? 330.0 : 523.25);
+    double amp  = (kind == 0) ? 4200.0 : 6200.0;
+    for (u16 i = 0; i < frames; ++i) {
+        double t = static_cast<double>(i) / static_cast<double>(sr);
+        double env = 1.0 - (static_cast<double>(i) / static_cast<double>(frames));
+        double s = std::sin(pi2 * freq * t) * amp * env;
+        short v = static_cast<short>(s);
+        buf[i * 2]     = v;
+        buf[i * 2 + 1] = v;
+    }
+    return SendAudioPcmFrame(&buf[0], frames, sr, 2, false);
 }
 
 bool StreamBridgeClient::SendVideoFrame(

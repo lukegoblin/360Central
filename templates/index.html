@@ -381,6 +381,7 @@
                         <p class="subtitle" id="libTargetSummary">Xbox 360 GOD, Original Xbox &amp; Salvia ROMs</p>
                     </div>
                     <div class="btn-row">
+                        <span class="space-chip" id="libScanStatusChip"></span>
                         <span class="space-chip" id="libCoverStatusChip"></span>
                         <span class="space-chip" id="libSpaceChip"></span>
                         <button type="button" class="btn btn-sm btn-outline" id="aiSortLibraryBtn" style="display: none;" title="Sort Downloads and LargeFiles into your library">Sort Unsorted</button>
@@ -793,40 +794,66 @@
                 <div class="btn-row" style="margin-top: 10px; flex-wrap: wrap;">
                     <button type="button" class="btn btn-sm btn-outline" id="companionRegenPinBtn">New 6-Digit PIN</button>
                     <button type="button" class="btn btn-sm btn-outline" id="companionSyncWishlistBtn">Sync &amp; Start Xbox Wishlist</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="companionAutoFindXboxBtn">Auto-Find Xbox 360</button>
                 </div>
                 <div id="companionPairedList" style="margin-top: 10px;"></div>
                 <div id="companionActionOutput" class="result-output"></div>
             </div>
 
-            <!-- Card 5: Xbox 360 Network Audio (PC/Mac Bluetooth Bridge) & Video Stream Receiver -->
+            <!-- Card 5: Xbox 360 Network Audio (PC/Mac Bluetooth Bridge), Video & OBS Source -->
             <div class="panel dash-build-panel" style="margin-top: 0;">
                 <div class="panel-header-row">
                     <div>
                         <div class="dash-panel-title-row">
-                            <h2>Xbox 360 Audio (Bluetooth Bridge) &amp; Video Receiver</h2>
-                            <span id="streamRxBadge" class="dash-toolchain-badge">Stopped</span>
+                            <h2>Xbox 360 Audio, Video &amp; OBS Streaming</h2>
+                            <span id="streamRxBadge" class="dash-toolchain-badge">Off</span>
                         </div>
-                        <p class="subtitle">Receive live 48 kHz stereo audio from your Xbox 360 over Wi-Fi/Ethernet and play it directly through this PC/Mac&rsquo;s <strong>Bluetooth headphones or speakers</strong> — plus optional live video viewing toggled inside the 360Central Xbox dashboard.</p>
+                        <p class="subtitle">One-click toggle for live 48 kHz stereo Xbox 360 audio (PC speakers / Bluetooth headphones), live video preview, or streaming both directly into <strong>OBS Studio / Streamlabs / VLC</strong>.</p>
                     </div>
-                    <button type="button" class="btn btn-sm btn-primary" id="streamRxToggleBtn">Start Receiver</button>
                 </div>
 
                 <div id="streamRxStatusBox" class="sub-card">
-                    <p class="subtitle">Click <strong>Start Receiver</strong> to listen for Xbox 360 audio (UDP <code>36002</code>) and video (TCP <code>36003</code>).</p>
+                    <p class="subtitle">Toggle <strong>Audio Stream</strong>, <strong>Video Stream</strong>, or <strong>OBS Source</strong> ON to start listening automatically on UDP <code>36002</code> / TCP <code>36003</code>.</p>
                 </div>
 
-                <div class="btn-row" style="margin-top: 10px; flex-wrap: wrap; align-items: center;">
-                    <button type="button" class="btn btn-sm btn-primary" id="streamListenAudioBtn">Listen on PC / Bluetooth Output</button>
-                    <button type="button" class="btn btn-sm btn-outline" id="streamMuteAudioBtn">Mute</button>
+                <div class="btn-row" style="margin-top: 10px; flex-wrap: wrap; align-items: center; gap: 8px;">
+                    <button type="button" class="btn btn-sm btn-primary" id="streamListenAudioBtn">Audio Stream: OFF</button>
+                    <button type="button" class="btn btn-sm btn-primary" id="streamToggleVideoBtn">Video Stream: OFF</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="streamObsToggleBtn">OBS Source: OFF</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="streamMuteAudioBtn" style="display: none;">Mute</button>
                     <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--text-secondary);">
                         Vol
                         <input type="range" id="streamVolumeSlider" min="0" max="100" value="90" style="width:90px;">
                     </label>
-                    <div style="flex:1; min-width:120px; max-width:220px; height:10px; background:var(--bg-elevated); border-radius:6px; overflow:hidden;" title="Live Xbox 360 Stereo Audio Level">
+                    <div style="flex:1; min-width:110px; max-width:200px; height:10px; background:var(--bg-elevated); border-radius:6px; overflow:hidden;" title="Live Xbox 360 Stereo Audio Level">
                         <div id="streamAudioVuFill" style="width:0%; height:100%; background:#3fb950; transition:width 80ms linear;"></div>
                     </div>
-                    <button type="button" class="btn btn-sm btn-outline" id="streamToggleVideoBtn">Show Video Feed</button>
-                    <button type="button" class="btn btn-sm btn-outline" id="streamFullscreenVideoBtn">Fullscreen</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="streamFullscreenVideoBtn" style="display: none;">Fullscreen</button>
+                </div>
+
+                <div id="streamObsBox" class="sub-card" style="display:none; margin-top:10px;">
+                    <div class="list-row-top" style="margin-bottom: 6px; justify-content: space-between; align-items: center;">
+                        <strong>OBS Studio / Streaming Software Sources (Audio + Video)</strong>
+                        <span class="status-pill status-completed">OBS Ready</span>
+                    </div>
+                    <p class="subtitle" style="margin-bottom: 8px;">Add a <strong>Browser Source</strong> in OBS (1280&times;720) with the Combined URL below and check <em>&ldquo;Control audio via OBS&rdquo;</em> to stream both Xbox 360 video and audio together — or add separate Media Sources.</p>
+                    <div style="display:flex; flex-direction:column; gap:6px;">
+                        <div class="inline-field" style="gap:6px; align-items:center;">
+                            <span class="badge badge-accent" style="min-width:136px; text-align:center;">Video + Audio (OBS)</span>
+                            <input type="text" id="obsCombinedUrl" readonly style="flex:1; font-family:monospace; font-size:0.82rem;">
+                            <button type="button" class="btn btn-sm btn-outline" data-copy-input="obsCombinedUrl">Copy</button>
+                        </div>
+                        <div class="inline-field" style="gap:6px; align-items:center;">
+                            <span class="badge badge-guest" style="min-width:136px; text-align:center;">Video Only (MJPEG)</span>
+                            <input type="text" id="obsVideoUrl" readonly style="flex:1; font-family:monospace; font-size:0.82rem;">
+                            <button type="button" class="btn btn-sm btn-outline" data-copy-input="obsVideoUrl">Copy</button>
+                        </div>
+                        <div class="inline-field" style="gap:6px; align-items:center;">
+                            <span class="badge badge-guest" style="min-width:136px; text-align:center;">Audio Only (WAV)</span>
+                            <input type="text" id="obsAudioUrl" readonly style="flex:1; font-family:monospace; font-size:0.82rem;">
+                            <button type="button" class="btn btn-sm btn-outline" data-copy-input="obsAudioUrl">Copy</button>
+                        </div>
+                    </div>
                 </div>
 
                 <div id="streamVideoWrap" class="sub-card" style="display:none; margin-top:10px; text-align:center;">
@@ -843,8 +870,9 @@
                         </div>
                         <button type="button" class="btn btn-sm btn-primary" id="btPadToggleBtn">Start BT Controller</button>
                     </div>
-                    <div class="inline-field" style="gap: 8px; align-items: center;">
-                        <input type="text" id="btPadXboxIp" placeholder="Xbox 360 LAN IP (auto-filled when paired, e.g. 192.168.1.42)" style="flex:1;">
+                    <div class="inline-field" style="gap: 8px; align-items: center; flex-wrap: wrap;">
+                        <input type="text" id="btPadXboxIp" placeholder="Xbox 360 LAN IP (auto-filled when paired, e.g. 192.168.1.42)" style="flex:1; min-width:200px;">
+                        <button type="button" class="btn btn-sm btn-outline" id="btPadAutoFindBtn">Auto-Find Xbox</button>
                         <span id="btPadStatusText" class="subtitle" style="margin: 0; white-space: nowrap;">Idle &mdash; press a button on your Bluetooth controller</span>
                     </div>
                 </div>
@@ -1029,6 +1057,7 @@
                         <input type="text" id="ftpDevice" value="Hdd1" placeholder="Device (Hdd1/Usb0)">
                         <div class="btn-row">
                             <label class="check-label"><input type="checkbox" id="ftpPassive" checked><span>Passive</span></label>
+                            <button type="button" class="btn btn-sm btn-outline" id="ftpAutoFindBtn" title="Scan your LAN for 360Central / Aurora / Xbox 360 FTP servers">Auto-Find Xbox</button>
                             <button type="button" class="btn btn-sm btn-primary" id="ftpConnectBtn">Connect</button>
                         </div>
                     </div>

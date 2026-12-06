@@ -192,6 +192,10 @@ u64 CurrentUnixTimestamp();
 // Lists immediate children of a directory (excluding "." and "..")
 bool ListDirectory(const std::string& dir_path, std::vector<DirEntry>& out_entries);
 
+// Fast directory listing that skips per-file stat() syscalls when fetch_stats is false
+// (uses dirent d_type on POSIX/xsdk; drastically faster on FAT32 USB with thousands of ROMs)
+bool ListDirectoryFast(const std::string& dir_path, std::vector<DirEntry>& out_entries, bool fetch_stats = false);
+
 // Minimal, zero-dependency JSON helpers (C++03 / VS2010 safe)
 bool ExtractJsonStringField(const std::string& json_text, const char* key, std::string& out_value);
 bool ExtractJsonIntField(const std::string& json_text, const char* key, int& out_value);

@@ -2290,6 +2290,126 @@ void DashboardUI::DrawPill(float x, float y, const std::string& label, float sca
     DrawText(x + 7.0f, y + 4.0f, label, scale, fg_col);
 }
 
+float DashboardUI::ScreenTextFactor() const {
+#ifdef __XSDK__
+    // Adapt text scale slightly on 4:3 SDTV / narrower aspect screens so nothing cramps or overflows
+    if (disp_w_ > 0u && disp_h_ > 0u) {
+        float aspect = static_cast<float>(disp_w_) / static_cast<float>(disp_h_);
+        if (disp_w_ <= 720u || aspect < 1.50f) return 0.90f;
+        if (disp_w_ >= 1920u) return 1.00f;
+    }
+#endif
+    return 1.00f;
+}
+
+void DashboardUI::ComputeModalBox(float pref_w, float pref_h, float& out_x, float& out_y, float& out_w, float& out_h) const {
+    // Respect TV overscan safe-area per display resolution (tighter margins on 4:3 SD, crisp on 720p/1080p)
+    float margin_x = 48.0f;
+    float margin_y = 44.0f;
+#ifdef __XSDK__
+    if (disp_w_ > 0u && disp_h_ > 0u) {
+        float aspect = static_cast<float>(disp_w_) / static_cast<float>(disp_h_);
+        if (disp_w_ <= 720u || aspect < 1.50f) {
+            margin_x = 72.0f;
+            margin_y = 54.0f;
+        } else if (disp_w_ >= 1920u) {
+            margin_x = 42.0f;
+            margin_y = 40.0f;
+        }
+    }
+#endif
+    float max_w = 1280.0f - margin_x * 2.0f;
+    float max_h = 720.0f - margin_y * 2.0f;
+    out_w = (pref_w > max_w) ? max_w : pref_w;
+    out_h = (pref_h > max_h) ? max_h : pref_h;
+    out_x = (1280.0f - out_w) * 0.5f;
+    out_y = (720.0f - out_h) * 0.5f;
+    if (out_y < margin_y) out_y = margin_y;
+}
+
+void DashboardUI::DrawTextFitted(float x, float y, const std::string& text, float max_w, float scale, u32 color) {
+    if (text.empty() || max_w <= 8.0f) return;
+    float s = scale * ScreenTextFactor();
+    float w = BitmapFont::MeasureWidth(text, s);
+    if (w > max_w) {
+        float ratio = max_w / w;
+        float min_scale = s * 0.72f;
+        if (min_scale < 0.95f) min_scale = 0.95f;
+        float shrunk = s * ratio;
+        if (shrunk >= min_scale) {
+            // Fits completely with mild scale-down (zero ellipses!)
+            DrawText(x, y + (BitmapFont::LineHeight(s) - BitmapFont::LineHeight(shrunk)) * 0.5f, text, shrunk, color);
+            return;
+        }
+        s = min_scale;
+    }
+    std::string clipped = BitmapFont::Truncate(text, max_w, s);
+    DrawText(x, y, clipped, s, color);
+}
+
+void DashboardUI::DrawTextCenteredFitted(float cx, float y, const std::string& text, float max_w, float scale, u32 color) {
+    if (text.empty() || max_w <= 8.0f) return;
+    float s = scale * ScreenTextFactor();
+    float w = BitmapFont::MeasureWidth(text, s);
+    if (w > max_w) {
+        float ratio = max_w / w;
+        float min_scale = s * 0.72f;
+        if (min_scale < 0.95f) min_scale = 0.95f;
+        float shrunk = s * ratio;
+        if (shrunk >= min_scale) {
+            float fy = y + (BitmapFont::LineHeight(s) - BitmapFont::LineHeight(shrunk)) * 0.5f;
+            DrawTextCentered(cx, fy, text, shrunk, color);
+            return;
+        }
+        s = min_scale;
+    }
+    std::string clipped = BitmapFont::Truncate(text, max_w, s);
+    DrawTextCentered(cx, y, clipped, s, color);
+}
+
+void DashboardUI::DrawPillFitted(float x, float y, const std::string& label, float max_w, float scale, u32 bg_col, u32 fg_col) {
+    if (max_w <= 18.0f) return;
+    float s = scale * ScreenTextFactor();
+    float inner_max = max_w - 14.0f;
+    float tw = BitmapFont::MeasureWidth(label, s);
+    std::string out = label;
+    if (tw > inner_max) {
+        float ratio = inner_max / tw;
+        float min_s = s * 0.74f;
+        if (min_s < 0.95f) min_s = 0.95f;
+        if (s * ratio >= min_s) {
+            s *= ratio;
+        } else {
+            s = min_s;
+            out = BitmapFont::Truncate(label, inner_max, s);
+        }
+    }
+    DrawPill(x, y, out, s, bg_col, fg_col);
+}
+
+float DashboardUI::DrawPillRightAligned(float right_x, float y, const std::string& label, float max_w, float scale, u32 bg_col, u32 fg_col) {
+    if (max_w <= 18.0f) return 0.0f;
+    float s = scale * ScreenTextFactor();
+    float inner_max = max_w - 14.0f;
+    float tw = BitmapFont::MeasureWidth(label, s);
+    std::string out = label;
+    if (tw > inner_max) {
+        float ratio = inner_max / tw;
+        float min_s = s * 0.74f;
+        if (min_s < 0.95f) min_s = 0.95f;
+        if (s * ratio >= min_s) {
+            s *= ratio;
+        } else {
+            s = min_s;
+            out = BitmapFont::Truncate(label, inner_max, s);
+        }
+        tw = BitmapFont::MeasureWidth(out, s);
+    }
+    float total_w = tw + 14.0f;
+    DrawPill(right_x - total_w, y, out, s, bg_col, fg_col);
+    return total_w;
+}
+
 static u32 ModulateArgb(u32 argb, float factor) {
     if (factor < 0.0f) factor = 0.0f;
     u32 a = (argb >> 24) & 0xFFu;
@@ -3245,19 +3365,19 @@ void DashboardUI::RenderDetailSheet(const LibraryDb& db) {
 
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
 
-    const float mx = 190.0f, my = 115.0f, mw = 900.0f, mh = 490.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(920.0f, 496.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
     // Left cover art box preview with console top banner bar
-    const float cov_x = mx + 32.0f, cov_y = my + 32.0f, cov_w = 236.0f, cov_h = 326.0f;
+    const float cov_x = mx + 28.0f, cov_y = my + 28.0f, cov_w = 232.0f, cov_h = 322.0f;
     u32 d_banner = ConsoleBannerColor(*it);
     u32 d_accent = ConsoleAccentColor(*it);
     DrawRect(cov_x, cov_y, cov_w, 36.0f, d_banner);
     DrawRect(cov_x, cov_y + 33.0f, cov_w, 3.0f, d_accent);
-    DrawTextCentered(cov_x + cov_w * 0.5f, cov_y + 11.0f,
-                     BitmapFont::Truncate(ConsoleBannerLabel(*it), cov_w - 16.0f, 1.35f),
-                     1.35f, kColTextPrimary);
+    DrawTextCenteredFitted(cov_x + cov_w * 0.5f, cov_y + 11.0f,
+                           ConsoleBannerLabel(*it), cov_w - 16.0f, 1.35f, kColTextPrimary);
     TextureHandle cover = tex_cache_.GetOrLoadCover(*it);
     if (cover) {
         float u0, v0, u1, v1;
@@ -3266,27 +3386,41 @@ void DashboardUI::RenderDetailSheet(const LibraryDb& db) {
                          cov_x, cov_y + cov_h, cov_x + cov_w, cov_y + cov_h, u0, v0, u1, v1, cover, 0xFFFFFFFF);
     } else {
         DrawRectGradientV(cov_x, cov_y + 36.0f, cov_w, cov_h - 36.0f, kColBgElevated, kColBgPrimary);
-        DrawTextCentered(cov_x + cov_w * 0.5f, cov_y + 180.0f, it->console_name, 1.55f, d_accent);
+        DrawTextCenteredFitted(cov_x + cov_w * 0.5f, cov_y + 180.0f, it->console_name, cov_w - 20.0f, 1.55f, d_accent);
     }
     DrawRectOutline(cov_x, cov_y, cov_w, cov_h, 2.0f, d_accent);
 
-    // Right metadata column
-    float rx = mx + 296.0f;
-    DrawText(rx, my + 32.0f, BitmapFont::Truncate(it->title, 570.0f, 2.3f), 2.3f, kColTextPrimary);
-    DrawPill(rx, my + 70.0f, it->console_name, 1.5f, kColBgElevated, ConsoleAccentColor(*it));
-    DrawPill(rx + 180.0f, my + 70.0f, LaunchKindToString(it->launch_kind), 1.5f, kColBgElevated, kColTextMuted);
-    if (it->launch_kind == LAUNCH_SALVIA_ROM) {
+    // Right metadata column (strictly bounded to r_max_w inside modal!)
+    const float rx = mx + 286.0f;
+    const float r_max_w = mw - 314.0f;
+    DrawTextFitted(rx, my + 28.0f, it->title, r_max_w, 2.2f, kColTextPrimary);
+
+    // Non-overlapping auto-measured pills row
+    float px = rx;
+    float p_scale = 1.35f * ScreenTextFactor();
+    std::string p1 = BitmapFont::Truncate(it->console_name, 190.0f, p_scale);
+    float p1w = BitmapFont::MeasureWidth(p1, p_scale) + 14.0f;
+    DrawPill(px, my + 68.0f, p1, p_scale, kColBgElevated, ConsoleAccentColor(*it));
+    px += p1w + 10.0f;
+
+    std::string p2 = LaunchKindToString(it->launch_kind);
+    float p2w = BitmapFont::MeasureWidth(p2, p_scale) + 14.0f;
+    if (px + p2w <= rx + r_max_w) {
+        DrawPill(px, my + 68.0f, p2, p_scale, kColBgElevated, kColTextMuted);
+        px += p2w + 10.0f;
+    }
+    if (it->launch_kind == LAUNCH_SALVIA_ROM && px + 60.0f < rx + r_max_w) {
         u32 badge_col = (salvia_backend_.status == SALVIA_STATUS_DIRECT_BOOT)
             ? kColXboxGreen
             : (salvia_backend_.status == SALVIA_STATUS_STOCK_UNPATCHED ? kColWarning : kColDanger);
-        DrawPill(rx + 280.0f, my + 70.0f, salvia_backend_.status_label, 1.4f, kColBgElevated, badge_col);
+        DrawPillFitted(px, my + 68.0f, salvia_backend_.status_label, (rx + r_max_w) - px, 1.32f, kColBgElevated, badge_col);
     }
 
     char line[256];
-    float ly = my + 122.0f;
+    float ly = my + 118.0f;
     if (it->title_id != 0) {
         C360_SNPRINTF(line, sizeof(line), "Title ID : %08X   Media ID : %08X", it->title_id, it->media_id);
-        DrawText(rx, ly, line, 1.5f, kColTextPrimary);
+        DrawTextFitted(rx, ly, line, r_max_w, 1.48f, kColTextPrimary);
         ly += 28.0f;
     }
     if (it->launch_kind == LAUNCH_SALVIA_ROM) {
@@ -3294,7 +3428,7 @@ void DashboardUI::RenderDetailSheet(const LibraryDb& db) {
         if (core_name.empty()) core_name = "Salvia Default";
         C360_SNPRINTF(line, sizeof(line), "Core     : %s   Auto-Resume: %s",
                       core_name.c_str(), salvia_auto_resume_ ? "On" : "Off");
-        DrawText(rx, ly, line, 1.45f, kColTextPrimary);
+        DrawTextFitted(rx, ly, line, r_max_w, 1.42f, kColTextPrimary);
         ly += 28.0f;
     }
     if (it->disc_count > 1) {
@@ -3308,14 +3442,14 @@ void DashboardUI::RenderDetailSheet(const LibraryDb& db) {
                       static_cast<unsigned int>(it->disc_number),
                       static_cast<unsigned int>(it->disc_count));
     }
-    DrawText(rx, ly, line, 1.5f, it->disc_count > 1 ? kColAccent : kColTextMuted);
+    DrawTextFitted(rx, ly, line, r_max_w, 1.48f, it->disc_count > 1 ? kColAccent : kColTextMuted);
     ly += 28.0f;
 
     if (it->dlc_count > 0 || it->tu_count > 0) {
         C360_SNPRINTF(line, sizeof(line), "Add-ons  : %u DLC   |   %u Title Update(s)",
                       static_cast<unsigned int>(it->dlc_count),
                       static_cast<unsigned int>(it->tu_count));
-        DrawText(rx, ly, line, 1.5f, kColXboxGreen);
+        DrawTextFitted(rx, ly, line, r_max_w, 1.48f, kColXboxGreen);
         ly += 28.0f;
     }
 
@@ -3323,22 +3457,22 @@ void DashboardUI::RenderDetailSheet(const LibraryDb& db) {
                   static_cast<unsigned int>(it->play_count),
                   it->favorite ? "Yes" : "No",
                   it->custom_category.empty() ? "None" : it->custom_category.c_str());
-    DrawText(rx, ly, line, 1.45f, kColTextMuted);
+    DrawTextFitted(rx, ly, line, r_max_w, 1.42f, kColTextMuted);
     ly += 30.0f;
 
     if (it->launch_kind == LAUNCH_SALVIA_ROM && salvia_backend_.status != SALVIA_STATUS_DIRECT_BOOT) {
-        DrawText(rx, ly, BitmapFont::Truncate(salvia_backend_.status_detail, 570.0f, 1.25f),
-                 1.25f, salvia_backend_.status == SALVIA_STATUS_MISSING ? kColDanger : kColWarning);
+        DrawTextFitted(rx, ly, salvia_backend_.status_detail, r_max_w, 1.25f,
+                       salvia_backend_.status == SALVIA_STATUS_MISSING ? kColDanger : kColWarning);
         ly += 24.0f;
     }
 
-    DrawText(rx, ly, "Path:", 1.35f, kColTextMuted);
-    DrawText(rx, ly + 22.0f, BitmapFont::Truncate(it->launch_path, 570.0f, 1.35f), 1.35f, kColAccent);
-    DrawText(rx, my + mh - 102.0f,
-             "[LT] Trainers / Salvia Cheats   |   [RT] LiNK / XLink Kai System Link",
-             1.3f, kColTextMuted);
+    DrawTextFitted(rx, ly, "Path:", r_max_w, 1.35f, kColTextMuted);
+    DrawTextFitted(rx, ly + 22.0f, it->launch_path, r_max_w, 1.32f, kColAccent);
+    DrawTextFitted(rx, my + mh - 102.0f,
+                   "[LT] Trainers / Salvia Cheats   |   [RT] LiNK / XLink Kai System Link",
+                   r_max_w, 1.28f, kColTextMuted);
 
-    // Interactive action buttons at bottom of sheet
+    // Interactive action buttons at bottom of sheet (evenly fitted inside r_max_w)
     bool is_tu_capable = (it->title_id != 0 && (it->category == CAT_XBOX360 || it->category == CAT_XBLA));
     const char* btn_labels[4] = {
         "Play Title",
@@ -3346,14 +3480,16 @@ void DashboardUI::RenderDetailSheet(const LibraryDb& db) {
         is_tu_capable ? "Updates/DLC" : "Scrape Art",
         "Close"
     };
+    const float btn_gap = 10.0f;
+    const float btn_w = (r_max_w - btn_gap * 3.0f) * 0.25f;
     for (int i = 0; i < 4; ++i) {
-        float bx = rx + i * 145.0f;
+        float bx = rx + i * (btn_w + btn_gap);
         float by = my + mh - 74.0f;
         bool active = (i == detail_btn_index_);
         u32 bg = active ? (i == 0 ? kColXboxGreen : kColAccent) : kColBgElevated;
         u32 fg = active ? kColBgPrimary : kColTextPrimary;
-        DrawRect(bx, by, 134.0f, 44.0f, bg);
-        DrawTextCentered(bx + 67.0f, by + 15.0f, btn_labels[i], 1.45f, fg);
+        DrawRect(bx, by, btn_w, 44.0f, bg);
+        DrawTextCenteredFitted(bx + btn_w * 0.5f, by + 15.0f, btn_labels[i], btn_w - 12.0f, 1.4f, fg);
     }
 }
 
@@ -3361,12 +3497,13 @@ void DashboardUI::RenderQuickMenu() {
     // Spacious Aurora-style 2-Column System Menu
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
 
-    const float mx = 160.0f, my = 86.0f, mw = 960.0f, mh = 540.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(980.0f, 540.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
-    DrawText(mx + 28.0f, my + 22.0f, "360Central System Menu", 2.1f, kColTextPrimary);
-    DrawText(mx + 620.0f, my + 28.0f, "[LB/RB] Category   [A] Open   [B] Close", 1.3f, kColTextMuted);
+    DrawTextFitted(mx + 28.0f, my + 22.0f, "360Central System Menu", mw * 0.45f, 2.05f, kColTextPrimary);
+    DrawTextFitted(mx + mw * 0.52f, my + 28.0f, "[LB/RB] Category   [A] Open   [B] Close", mw * 0.45f, 1.3f, kColTextMuted);
     DrawRect(mx + 24.0f, my + 60.0f, mw - 48.0f, 1.0f, kColBorder);
 
     // Left Column: 5 Clean Categories
@@ -3376,7 +3513,7 @@ void DashboardUI::RenderQuickMenu() {
         bool sel = (c == quick_menu_cat_);
         DrawRect(left_x, cy, left_w, 50.0f, sel ? kColAccentSoft : kColBgElevated);
         if (sel) DrawRect(left_x, cy, 5.0f, 50.0f, kColAccent);
-        DrawText(left_x + 18.0f, cy + 17.0f, kQuickMenuCatLabels[c], 1.55f, sel ? kColTextPrimary : kColTextMuted);
+        DrawTextFitted(left_x + 18.0f, cy + 17.0f, kQuickMenuCatLabels[c], left_w - 28.0f, 1.5f, sel ? kColTextPrimary : kColTextMuted);
     }
 
     // Divider
@@ -3468,12 +3605,8 @@ void DashboardUI::RenderQuickMenu() {
         bool sel = (static_cast<int>(i) == quick_menu_index_);
         DrawRect(right_x, iy, right_w, 66.0f, sel ? kColAccentSoft : kColBgElevated);
         if (sel) DrawRect(right_x, iy, 5.0f, 66.0f, kColAccent);
-        DrawText(right_x + 18.0f, iy + 13.0f,
-                 BitmapFont::Truncate(titles[i], right_w - 36.0f, 1.55f),
-                 1.55f, sel ? kColTextPrimary : 0xFFC9D1D9);
-        DrawText(right_x + 18.0f, iy + 40.0f,
-                 BitmapFont::Truncate(descs[i], right_w - 36.0f, 1.2f),
-                 1.2f, sel ? 0xFFB8D4F8 : kColTextMuted);
+        DrawTextFitted(right_x + 18.0f, iy + 13.0f, titles[i], right_w - 36.0f, 1.52f, sel ? kColTextPrimary : 0xFFC9D1D9);
+        DrawTextFitted(right_x + 18.0f, iy + 40.0f, descs[i], right_w - 36.0f, 1.2f, sel ? 0xFFB8D4F8 : kColTextMuted);
     }
 
     // Bottom status bar inside System Menu
@@ -3484,23 +3617,24 @@ void DashboardUI::RenderQuickMenu() {
     std::string footer_info = "Salvia: " + salvia_backend_.status_label + "   |   Fan: " +
         (fan_policy_.manual_override ? "Manual" : "Stock Auto (Quiet)") + "   |   " +
         (ftp_running_ ? ("FTP: " + telemetry_.ip_address) : std::string("FTP: Off"));
-    DrawText(mx + 36.0f, my + mh - 36.0f, BitmapFont::Truncate(footer_info, mw - 72.0f, 1.28f), 1.28f, s_col);
+    DrawTextFitted(mx + 36.0f, my + mh - 36.0f, footer_info, mw - 72.0f, 1.28f, s_col);
 }
 
 void DashboardUI::RenderFileManager() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 48.0f, my = 56.0f, mw = 1184.0f, mh = 594.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(1184.0f, 594.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
-    DrawText(mx + 22.0f, my + 16.0f, "Dual-Pane File Manager", 2.0f, kColTextPrimary);
-    DrawText(mx + 340.0f, my + 22.0f,
-             "[A] Open/XEX [B] Up [LB/RB] Pane [X] Copy [Y] Move [LT] Ren [RT] Mkdir [Start] Del [Back] Close",
-             1.2f, kColTextMuted);
+    DrawTextFitted(mx + 22.0f, my + 16.0f, "Dual-Pane File Manager", 310.0f, 1.95f, kColTextPrimary);
+    DrawTextFitted(mx + 340.0f, my + 22.0f,
+                   "[A] Open [B] Up [LB/RB] Pane [X] Copy [Y] Move [LT] Ren [RT] Mkdir [Start] Del [Back] Close",
+                   mw - 364.0f, 1.2f, kColTextMuted);
 
     if (!file_manager_) return;
 
-    const float pane_w = 564.0f;
-    const float pane_h = 516.0f;
+    const float pane_w = (mw - 56.0f) * 0.5f;
+    const float pane_h = mh - 78.0f;
     for (int p = 0; p < 2; ++p) {
         const FilePane& pane = file_manager_->Pane(p);
         bool active = (file_manager_->ActivePaneIndex() == p);
@@ -3511,11 +3645,10 @@ void DashboardUI::RenderFileManager() {
         DrawRectOutline(px, py, pane_w, pane_h, active ? 2.5f : 1.0f, active ? kColAccent : kColBorder);
 
         DrawRect(px, py, pane_w, 38.0f, active ? kColAccentSoft : kColBgElevated);
-        std::string hdr = BitmapFont::Truncate(pane.drive_label, 380.0f, 1.4f);
-        DrawText(px + 12.0f, py + 11.0f, hdr, 1.4f, active ? kColTextPrimary : kColTextMuted);
+        DrawTextFitted(px + 12.0f, py + 11.0f, pane.drive_label, pane_w - 170.0f, 1.4f, active ? kColTextPrimary : kColTextMuted);
         if (pane.drive_total_bytes > 0) {
             std::string sp = FormatSizeHuman(pane.drive_free_bytes) + " free";
-            DrawText(px + pane_w - 150.0f, py + 12.0f, sp, 1.3f, kColXboxGreen);
+            DrawTextFitted(px + pane_w - 148.0f, py + 12.0f, sp, 138.0f, 1.28f, kColXboxGreen);
         }
 
         const int visible_rows = 12;
@@ -3529,11 +3662,9 @@ void DashboardUI::RenderFileManager() {
                 DrawRect(px + 6.0f, ry, pane_w - 12.0f, 34.0f, active ? kColAccentSoft : kColBgElevated);
             }
             std::string prefix = e.is_dir ? "[DIR] " : "      ";
-            DrawText(px + 14.0f, ry + 10.0f,
-                     BitmapFont::Truncate(prefix + e.name, 410.0f, 1.4f),
-                     1.4f, e.is_dir ? kColAccent : kColTextPrimary);
+            DrawTextFitted(px + 14.0f, ry + 10.0f, prefix + e.name, pane_w - 144.0f, 1.38f, e.is_dir ? kColAccent : kColTextPrimary);
             if (!e.is_dir) {
-                DrawText(px + pane_w - 120.0f, ry + 10.0f, FormatSizeHuman(e.size_bytes), 1.3f, kColTextMuted);
+                DrawTextFitted(px + pane_w - 118.0f, ry + 10.0f, FormatSizeHuman(e.size_bytes), 106.0f, 1.28f, kColTextMuted);
             }
         }
     }
@@ -3541,20 +3672,21 @@ void DashboardUI::RenderFileManager() {
 
 void DashboardUI::RenderSystemHardware() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 220.0f, my = 86.0f, mw = 840.0f, mh = 540.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(920.0f, 540.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
-    DrawText(mx + 26.0f, my + 22.0f, "Hardware Monitor, SMC Fan Control & FTP Server", 2.0f, kColTextPrimary);
+    DrawTextFitted(mx + 26.0f, my + 22.0f, "Hardware Monitor, SMC Fan Control & FTP Server", mw - 52.0f, 1.95f, kColTextPrimary);
 
-    // Live telemetry readout grid
-    char buf[160];
+    // Live telemetry readout grid (strictly fitted inside modal inner box!)
+    char buf[192];
     C360_SNPRINTF(
         buf, sizeof(buf),
-        "CPU: %.1f C    GPU: %.1f C    eDRAM: %.1f C    Case: %.1f C",
+        "CPU: %.1f C   GPU: %.1f C   eDRAM: %.1f C   Case: %.1f C",
         telemetry_.cpu_temp_c, telemetry_.gpu_temp_c, telemetry_.edram_temp_c, telemetry_.case_temp_c
     );
     DrawRect(mx + 24.0f, my + 66.0f, mw - 48.0f, 44.0f, kColBgPrimary);
-    DrawText(mx + 38.0f, my + 80.0f, buf, 1.55f, kColXboxGreen);
+    DrawTextFitted(mx + 38.0f, my + 80.0f, buf, mw - 76.0f, 1.5f, kColXboxGreen);
 
     char fan_str[32];
     if (!fan_policy_.manual_override) {
@@ -3564,7 +3696,7 @@ void DashboardUI::RenderSystemHardware() {
     }
     C360_SNPRINTF(
         buf, sizeof(buf),
-        "RAM Free: %u / %u MB    IP: %s    Active Fan: %s    FTP Clients: %d (%s)",
+        "RAM: %u/%u MB  |  IP: %s  |  Fan: %s  |  FTP: %d (%s)",
         static_cast<unsigned int>(telemetry_.ram_free_mb),
         static_cast<unsigned int>(telemetry_.ram_total_mb),
         telemetry_.ip_address.c_str(),
@@ -3573,7 +3705,7 @@ void DashboardUI::RenderSystemHardware() {
         FormatSizeHuman(ftp_bytes_).c_str()
     );
     DrawRect(mx + 24.0f, my + 118.0f, mw - 48.0f, 38.0f, kColBgPrimary);
-    DrawText(mx + 38.0f, my + 130.0f, buf, 1.38f, kColTextMuted);
+    DrawTextFitted(mx + 38.0f, my + 130.0f, buf, mw - 76.0f, 1.35f, kColTextMuted);
 
     std::string rows[6];
     rows[0] = std::string("Fan Control Mode       : ") + (fan_policy_.manual_override ? "Manual Override" : "Stock Xbox 360 Auto (Quiet)");
@@ -3591,7 +3723,7 @@ void DashboardUI::RenderSystemHardware() {
     } else if (!network_online_) {
         C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : WAITING FOR ETHERNET / WI-FI");
     } else if (!ftp_error_.empty()) {
-        C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : STOPPED (%s) — [A] Retry", ftp_error_.c_str());
+        C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : STOPPED (%s) - [A] Retry", ftp_error_.c_str());
     } else {
         C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : STOPPED  (press A to start on port %d)", ftp_port_);
     }
@@ -3602,35 +3734,37 @@ void DashboardUI::RenderSystemHardware() {
         bool sel = (i == hw_menu_index_);
         DrawRect(mx + 24.0f, iy, mw - 48.0f, 42.0f, sel ? kColAccentSoft : kColBgElevated);
         if (sel) DrawRect(mx + 24.0f, iy, 4.0f, 42.0f, kColAccent);
-        DrawText(mx + 40.0f, iy + 13.0f, BitmapFont::Truncate(rows[i], mw - 80.0f, 1.48f), 1.48f, sel ? kColTextPrimary : kColTextMuted);
+        DrawTextFitted(mx + 40.0f, iy + 13.0f, rows[i], mw - 84.0f, 1.44f, sel ? kColTextPrimary : kColTextMuted);
     }
 
-    DrawText(mx + 26.0f, my + mh - 36.0f,
-             "[Left/Right] Adjust Value   [A] Toggle   [B] Close (settings auto-saved)",
-             1.35f, kColTextMuted);
+    DrawTextFitted(mx + 26.0f, my + mh - 36.0f,
+                   "[Left/Right] Adjust Value   [A] Toggle   [B] Close (settings auto-saved)",
+                   mw - 52.0f, 1.32f, kColTextMuted);
 }
 
 void DashboardUI::RenderLaunchIniEditor() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 160.0f, my = 56.0f, mw = 960.0f, mh = 594.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(980.0f, 594.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
-    DrawText(mx + 26.0f, my + 18.0f, "DashLaunch (launch.ini) & Live Anti-Ban Editor", 1.95f, kColTextPrimary);
 
     if (!launch_ini_) return;
     LiveSafetyReport lsr = launch_ini_->EvaluateLiveSafety();
-    DrawPill(mx + mw - 220.0f, my + 18.0f, lsr.badge_text, 1.35f,
-             lsr.is_safe ? 0xFF193524 : 0xFF4A1515,
-             lsr.is_safe ? kColXboxGreen : kColDanger);
+    float badge_w = DrawPillRightAligned(mx + mw - 24.0f, my + 18.0f, lsr.badge_text, 240.0f, 1.32f,
+                                         lsr.is_safe ? 0xFF193524 : 0xFF4A1515,
+                                         lsr.is_safe ? kColXboxGreen : kColDanger);
+    DrawTextFitted(mx + 26.0f, my + 18.0f, "DashLaunch (launch.ini) & Live Anti-Ban Editor",
+                   mw - badge_w - 64.0f, 1.9f, kColTextPrimary);
 
-    DrawText(mx + 26.0f, my + 52.0f,
-             BitmapFont::Truncate(lsr.summary + "  (" + launch_ini_->SourcePath() + ")", mw - 52.0f, 1.32f),
-             1.32f, lsr.is_safe ? kColXboxGreen : kColDanger);
+    DrawTextFitted(mx + 26.0f, my + 52.0f,
+                   lsr.summary + "  (" + launch_ini_->SourcePath() + ")",
+                   mw - 52.0f, 1.3f, lsr.is_safe ? kColXboxGreen : kColDanger);
 
     std::string rows[15];
     rows[0]  = "Default Boot     : " + launch_ini_->DefaultBootPath();
     std::string p1 = launch_ini_->GetPlugin(1);
-    rows[1]  = "plugin1          : " + (p1.empty() ? std::string("(none — press A for hidmouse.xex)") : p1);
+    rows[1]  = "plugin1          : " + (p1.empty() ? std::string("(none - press A for hidmouse.xex)") : p1);
     rows[2]  = std::string("liveblock        : ") + (launch_ini_->LiveBlock()   ? "true  (Anti-Ban ON)" : "FALSE (BAN RISK!)");
     rows[3]  = std::string("livestrong       : ") + (launch_ini_->LiveStrong()  ? "true  (Blocks Online Covers/LiNK!)" : "false (Recommended - Covers & LiNK ON)");
     rows[4]  = std::string("noupdater        : ") + (launch_ini_->NoUpdater()   ? "true  (Updates Blocked)" : "FALSE (BRICK/UPDATE RISK!)");
@@ -3657,12 +3791,12 @@ void DashboardUI::RenderLaunchIniEditor() {
         u32 fg = sel ? (i == 14 ? kColBgPrimary : kColTextPrimary) : (is_danger ? kColDanger : kColTextMuted);
         DrawRect(mx + 24.0f, iy, mw - 48.0f, 38.0f, bg);
         if (sel && i != 14) DrawRect(mx + 24.0f, iy, 4.0f, 38.0f, is_danger ? kColDanger : kColAccent);
-        DrawText(mx + 40.0f, iy + 11.0f, BitmapFont::Truncate(rows[i], mw - 96.0f, 1.42f), 1.42f, fg);
+        DrawTextFitted(mx + 40.0f, iy + 11.0f, rows[i], mw - 88.0f, 1.4f, fg);
     }
 
-    DrawText(mx + 26.0f, my + mh - 36.0f,
-             "[A / Left / Right] Toggle   [Y] Harden Anti-Ban Defaults & Save   [B] Close",
-             1.35f, kColTextMuted);
+    DrawTextFitted(mx + 26.0f, my + mh - 36.0f,
+                   "[A / Left / Right] Toggle   [Y] Harden Anti-Ban Defaults & Save   [B] Close",
+                   mw - 52.0f, 1.32f, kColTextMuted);
 }
 
 void DashboardUI::RenderConsoleFilters(const LibraryDb& db) {
@@ -3670,40 +3804,41 @@ void DashboardUI::RenderConsoleFilters(const LibraryDb& db) {
     // Aurora-style interactive Per-Console Checkboxes & Sort Filter Drawer
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, 0xA806090Fu);
 
-    const float mx = 270.0f, my = 74.0f, mw = 740.0f, mh = 568.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(780.0f, 568.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
-    DrawText(mx + 28.0f, my + 22.0f, "Filter Games by Console", 2.1f, kColTextPrimary);
     char cnt_buf[64];
     C360_SNPRINTF(cnt_buf, sizeof(cnt_buf), "Showing %u title(s)",
                   static_cast<unsigned int>(filtered_indices_.size()));
-    float cw = BitmapFont::MeasureWidth(cnt_buf, 1.4f) + 18.0f;
-    DrawPill(mx + mw - cw - 24.0f, my + 20.0f, cnt_buf, 1.4f, kColAccentSoft, kColAccent);
+    float cw = DrawPillRightAligned(mx + mw - 24.0f, my + 20.0f, cnt_buf, 220.0f, 1.38f, kColAccentSoft, kColAccent);
+    DrawTextFitted(mx + 28.0f, my + 22.0f, "Filter Games by Console", mw - cw - 64.0f, 2.0f, kColTextPrimary);
 
-    // Quick toggle chips row (Favorites, Recent, Sort, Search)
+    // Quick toggle chips row (Favorites, Recent, Sort) strictly fitted inside mw - 56
+    const float chip_avail = (mw - 56.0f - 24.0f) / 3.0f;
     float qx = mx + 28.0f;
     std::string fav_chip = std::string(filter_favorites_only_ ? "[X] Favorites" : "[ ] Favorites") + " (LT)";
-    DrawPill(qx, my + 64.0f, fav_chip, 1.3f,
-             filter_favorites_only_ ? kColAccentSoft : kColBgElevated,
-             filter_favorites_only_ ? kColWarning : kColTextMuted);
-    qx += BitmapFont::MeasureWidth(fav_chip, 1.3f) + 26.0f;
+    DrawPillFitted(qx, my + 64.0f, fav_chip, chip_avail, 1.28f,
+                   filter_favorites_only_ ? kColAccentSoft : kColBgElevated,
+                   filter_favorites_only_ ? kColWarning : kColTextMuted);
+    qx += chip_avail + 12.0f;
 
     std::string rec_chip = std::string(filter_recent_only_ ? "[X] Recent" : "[ ] Recent") + " (RT)";
-    DrawPill(qx, my + 64.0f, rec_chip, 1.3f,
-             filter_recent_only_ ? kColAccentSoft : kColBgElevated,
-             filter_recent_only_ ? kColAccent : kColTextMuted);
-    qx += BitmapFont::MeasureWidth(rec_chip, 1.3f) + 26.0f;
+    DrawPillFitted(qx, my + 64.0f, rec_chip, chip_avail, 1.28f,
+                   filter_recent_only_ ? kColAccentSoft : kColBgElevated,
+                   filter_recent_only_ ? kColAccent : kColTextMuted);
+    qx += chip_avail + 12.0f;
 
     std::string sort_chip = "Sort: " + sort_mode_ + " (LB/RB)";
-    DrawPill(qx, my + 64.0f, sort_chip, 1.3f, kColBgElevated, kColTextPrimary);
+    DrawPillFitted(qx, my + 64.0f, sort_chip, chip_avail, 1.28f, kColBgElevated, kColTextPrimary);
 
     DrawRect(mx + 24.0f, my + 104.0f, mw - 48.0f, 1.0f, kColBorder);
 
     // Scrollable Per-Console Checkbox List
     int total = static_cast<int>(console_options_.size());
     if (total == 0) {
-        DrawTextCentered(mx + mw * 0.5f, my + 270.0f, "No consoles scanned yet.", 1.8f, kColTextMuted);
+        DrawTextCenteredFitted(mx + mw * 0.5f, my + 270.0f, "No consoles scanned yet.", mw - 80.0f, 1.75f, kColTextMuted);
     } else {
         const int visible = 8;
         int start = (filter_drawer_index_ >= visible) ? (filter_drawer_index_ - visible + 1) : 0;
@@ -3728,23 +3863,22 @@ void DashboardUI::RenderConsoleFilters(const LibraryDb& db) {
             }
 
             // Console color dot + full console name + count
-            DrawText(mx + 80.0f, iy + 13.0f,
-                     BitmapFont::Truncate(opt.name, mw - 230.0f, 1.55f),
-                     1.55f, checked ? kColTextPrimary : kColTextMuted);
+            DrawTextFitted(mx + 80.0f, iy + 13.0f, opt.name, mw - 230.0f, 1.5f, checked ? kColTextPrimary : kColTextMuted);
 
             char nbuf[32];
             C360_SNPRINTF(nbuf, sizeof(nbuf), "%u game%s",
                           static_cast<unsigned int>(opt.count), opt.count == 1 ? "" : "s");
-            float nw = BitmapFont::MeasureWidth(nbuf, 1.35f);
-            DrawText(mx + mw - 42.0f - nw, iy + 14.0f, nbuf, 1.35f, checked ? con_ac : kColTextMuted);
+            float ns = 1.32f * ScreenTextFactor();
+            float nw = BitmapFont::MeasureWidth(nbuf, ns);
+            DrawText(mx + mw - 42.0f - nw, iy + 14.0f, nbuf, ns, checked ? con_ac : kColTextMuted);
         }
     }
 
-    // Bottom hint strip inside drawer
+    // Bottom hint strip inside drawer (strictly fitted!)
     DrawRect(mx + 24.0f, my + mh - 52.0f, mw - 48.0f, 34.0f, kColBgPrimary);
-    DrawText(mx + 36.0f, my + mh - 40.0f,
-             "[A] Check/Uncheck   [X] Only This / All   [Y] Search   [Start] Reset   [B] Done",
-             1.25f, kColTextMuted);
+    DrawTextFitted(mx + 36.0f, my + mh - 40.0f,
+                   "[A] Check/Uncheck   [X] Only This / All   [Y] Search   [Start] Reset   [B] Done",
+                   mw - 72.0f, 1.22f, kColTextMuted);
 }
 
 void DashboardUI::RenderWelcomeGuide(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives) {
@@ -3848,11 +3982,12 @@ void DashboardUI::RenderWelcomeGuide(const LibraryDb& db, const std::vector<Moun
 
 void DashboardUI::RenderThemePicker() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 340.0f, my = 110.0f, mw = 600.0f, mh = 480.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(680.0f, 480.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
-    DrawText(mx + 24.0f, my + 20.0f, "Themes & Layouts (Live Preview)", 2.0f, kColTextPrimary);
-    DrawText(mx + 24.0f, my + 50.0f, "Apps/360Central/themes/*.json   |   [A] Apply   [B] Cancel", 1.3f, kColTextMuted);
+    DrawTextFitted(mx + 24.0f, my + 20.0f, "Themes & Layouts (Live Preview)", mw - 48.0f, 1.95f, kColTextPrimary);
+    DrawTextFitted(mx + 24.0f, my + 50.0f, "Apps/360Central/themes/*.json   |   [A] Apply   [B] Cancel", mw - 48.0f, 1.28f, kColTextMuted);
 
     if (!theme_mgr_) return;
     const std::vector<ThemeDefinition>& list = theme_mgr_->Themes();
@@ -3864,71 +3999,71 @@ void DashboardUI::RenderThemePicker() {
         DrawRect(mx + 34.0f, iy + 10.0f, 20.0f, 20.0f, list[i].col_accent);
         DrawRect(mx + 58.0f, iy + 10.0f, 20.0f, 20.0f, list[i].col_bg_primary);
         std::string line = list[i].name + "   [" + list[i].default_layout + "]";
-        DrawText(mx + 90.0f, iy + 13.0f, BitmapFont::Truncate(line, 460.0f, 1.5f),
-                 1.5f, sel ? kColTextPrimary : kColTextMuted);
+        DrawTextFitted(mx + 90.0f, iy + 13.0f, line, mw - 120.0f, 1.48f, sel ? kColTextPrimary : kColTextMuted);
     }
 }
 
 void DashboardUI::RenderTitleUpdatesDlc() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 140.0f, my = 72.0f, mw = 1000.0f, mh = 568.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(1000.0f, 568.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
     char hdr[160];
-    C360_SNPRINTF(hdr, sizeof(hdr), "Title Updates & DLC — %s (%08X / %08X)",
+    C360_SNPRINTF(hdr, sizeof(hdr), "Title Updates & DLC - %s (%08X / %08X)",
                   tu_title_.c_str(), tu_title_id_, tu_media_id_);
-    DrawText(mx + 24.0f, my + 18.0f, BitmapFont::Truncate(hdr, mw - 48.0f, 1.85f), 1.85f, kColTextPrimary);
+    DrawTextFitted(mx + 24.0f, my + 18.0f, hdr, mw - 48.0f, 1.82f, kColTextPrimary);
 
     const char* sec_labels[3] = {
         "Installed TUs (000B0000)",
         "XboxUnity Online TUs",
         "Installed DLC (00000002)"
     };
+    const float tab_gap = 12.0f;
+    const float tab_w = (mw - 48.0f - tab_gap * 2.0f) / 3.0f;
     for (int s = 0; s < 3; ++s) {
-        float sx = mx + 24.0f + s * 316.0f;
+        float sx = mx + 24.0f + s * (tab_w + tab_gap);
         bool active = (s == tu_dlc_section_);
-        DrawRect(sx, my + 56.0f, 304.0f, 36.0f, active ? kColAccentSoft : kColBgElevated);
-        if (active) DrawRect(sx, my + 89.0f, 304.0f, 3.0f, kColAccent);
-        DrawTextCentered(sx + 152.0f, my + 67.0f, sec_labels[s], 1.4f, active ? kColTextPrimary : kColTextMuted);
+        DrawRect(sx, my + 56.0f, tab_w, 36.0f, active ? kColAccentSoft : kColBgElevated);
+        if (active) DrawRect(sx, my + 89.0f, tab_w, 3.0f, kColAccent);
+        DrawTextCenteredFitted(sx + tab_w * 0.5f, my + 67.0f, sec_labels[s], tab_w - 16.0f, 1.38f, active ? kColTextPrimary : kColTextMuted);
     }
 
     const float list_y = my + 106.0f;
     if (tu_dlc_section_ == 0) {
         if (tu_installed_.empty()) {
-            DrawTextCentered(mx + mw * 0.5f, list_y + 140.0f, "No installed Title Updates found. Press [X] to query XboxUnity.", 1.55f, kColTextMuted);
+            DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 140.0f, "No installed Title Updates found. Press [X] to query XboxUnity.", mw - 64.0f, 1.52f, kColTextMuted);
         } else {
             for (size_t i = 0; i < tu_installed_.size() && i < 9; ++i) {
                 const InstalledTitleUpdate& tu = tu_installed_[i];
                 float ry = list_y + static_cast<float>(i) * 42.0f;
                 bool sel = (static_cast<int>(i) == tu_dlc_index_);
                 DrawRect(mx + 24.0f, ry, mw - 48.0f, 36.0f, sel ? kColAccentSoft : kColBgElevated);
-                DrawPill(mx + 34.0f, ry + 6.0f, tu.enabled ? "ACTIVE" : "OFF", 1.2f,
-                         kColBgPrimary, tu.enabled ? kColXboxGreen : kColWarning);
+                DrawPillFitted(mx + 34.0f, ry + 6.0f, tu.enabled ? "ACTIVE" : "OFF", 80.0f, 1.2f,
+                               kColBgPrimary, tu.enabled ? kColXboxGreen : kColWarning);
                 std::string label = tu.display_name + " (" + tu.filename + ")  " + FormatSizeHuman(tu.size_bytes);
-                DrawText(mx + 122.0f, ry + 11.0f, BitmapFont::Truncate(label, mw - 160.0f, 1.4f),
-                         1.4f, sel ? kColTextPrimary : kColTextMuted);
+                DrawTextFitted(mx + 122.0f, ry + 11.0f, label, mw - 160.0f, 1.4f, sel ? kColTextPrimary : kColTextMuted);
             }
         }
     } else if (tu_dlc_section_ == 1) {
         if (tu_remote_.empty()) {
-            DrawTextCentered(mx + mw * 0.5f, list_y + 140.0f, "Press [X] to fetch available Title Updates from XboxUnity.", 1.55f, kColTextMuted);
+            DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 140.0f, "Press [X] to fetch available Title Updates from XboxUnity.", mw - 64.0f, 1.52f, kColTextMuted);
         } else {
             for (size_t i = 0; i < tu_remote_.size() && i < 9; ++i) {
                 const RemoteTitleUpdate& rtu = tu_remote_[i];
                 float ry = list_y + static_cast<float>(i) * 42.0f;
                 bool sel = (static_cast<int>(i) == tu_dlc_index_);
                 DrawRect(mx + 24.0f, ry, mw - 48.0f, 36.0f, sel ? kColAccentSoft : kColBgElevated);
-                DrawPill(mx + 34.0f, ry + 6.0f, rtu.media_id_match ? "MATCH" : "OTHER", 1.2f,
-                         kColBgPrimary, rtu.media_id_match ? kColXboxGreen : kColTextMuted);
+                DrawPillFitted(mx + 34.0f, ry + 6.0f, rtu.media_id_match ? "MATCH" : "OTHER", 80.0f, 1.2f,
+                               kColBgPrimary, rtu.media_id_match ? kColXboxGreen : kColTextMuted);
                 std::string label = rtu.display_name + "  v" + rtu.version + "  " + FormatSizeHuman(rtu.size_bytes);
-                DrawText(mx + 122.0f, ry + 11.0f, BitmapFont::Truncate(label, mw - 160.0f, 1.4f),
-                         1.4f, sel ? kColTextPrimary : kColTextMuted);
+                DrawTextFitted(mx + 122.0f, ry + 11.0f, label, mw - 160.0f, 1.4f, sel ? kColTextPrimary : kColTextMuted);
             }
         }
     } else {
         if (dlc_installed_.empty()) {
-            DrawTextCentered(mx + mw * 0.5f, list_y + 140.0f, "No installed DLC packages found in 00000002.", 1.55f, kColTextMuted);
+            DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 140.0f, "No installed DLC packages found in 00000002.", mw - 64.0f, 1.52f, kColTextMuted);
         } else {
             for (size_t i = 0; i < dlc_installed_.size() && i < 9; ++i) {
                 const InstalledDlcItem& dlc = dlc_installed_[i];
@@ -3936,33 +4071,33 @@ void DashboardUI::RenderTitleUpdatesDlc() {
                 bool sel = (static_cast<int>(i) == tu_dlc_index_);
                 DrawRect(mx + 24.0f, ry, mw - 48.0f, 36.0f, sel ? kColAccentSoft : kColBgElevated);
                 std::string label = dlc.display_name + "   (" + FormatSizeHuman(dlc.size_bytes) + ")";
-                DrawText(mx + 36.0f, ry + 11.0f, BitmapFont::Truncate(label, mw - 72.0f, 1.45f),
-                         1.45f, sel ? kColTextPrimary : kColTextMuted);
+                DrawTextFitted(mx + 36.0f, ry + 11.0f, label, mw - 72.0f, 1.42f, sel ? kColTextPrimary : kColTextMuted);
             }
         }
     }
 
     if (!tu_status_note_.empty()) {
-        DrawText(mx + 24.0f, my + mh - 68.0f, BitmapFont::Truncate(tu_status_note_, mw - 48.0f, 1.35f), 1.35f, kColXboxGreen);
+        DrawTextFitted(mx + 24.0f, my + mh - 68.0f, tu_status_note_, mw - 48.0f, 1.32f, kColXboxGreen);
     }
-    DrawText(mx + 24.0f, my + mh - 38.0f,
-             "[LB/RB] Switch Tab   [X] Query XboxUnity   [A] Toggle / Download & Install   [B] Back",
-             1.35f, kColTextMuted);
+    DrawTextFitted(mx + 24.0f, my + mh - 38.0f,
+                   "[LB/RB] Switch Tab   [X] Query XboxUnity   [A] Toggle / Download & Install   [B] Back",
+                   mw - 48.0f, 1.32f, kColTextMuted);
 }
 
 void DashboardUI::RenderCompanionOverlay() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 140.0f, my = 66.0f, mw = 1000.0f, mh = 576.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(1020.0f, 576.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
-    DrawText(mx + 26.0f, my + 18.0f, "Windows & macOS PC Companion Bridge", 2.0f, kColTextPrimary);
     std::string state_badge = companion_status_.connected
         ? (companion_status_.badge_text.empty() ? std::string("PC Connected") : companion_status_.badge_text)
         : "Not Connected";
-    DrawPill(mx + mw - 280.0f, my + 18.0f, state_badge, 1.4f,
-             companion_status_.connected ? 0xFF193524 : kColBgElevated,
-             companion_status_.connected ? kColXboxGreen : kColWarning);
+    float bw = DrawPillRightAligned(mx + mw - 24.0f, my + 18.0f, state_badge, 280.0f, 1.38f,
+                                    companion_status_.connected ? 0xFF193524 : kColBgElevated,
+                                    companion_status_.connected ? kColXboxGreen : kColWarning);
+    DrawTextFitted(mx + 26.0f, my + 18.0f, "Windows & macOS PC Companion Bridge", mw - bw - 64.0f, 1.95f, kColTextPrimary);
 
     // Paired host status box
     DrawRect(mx + 24.0f, my + 62.0f, mw - 48.0f, 82.0f, kColBgPrimary);
@@ -3978,36 +4113,36 @@ void DashboardUI::RenderCompanionOverlay() {
             companion_status_.ai_enabled ? "Ready" : "Off",
             companion_status_.ai_model.empty() ? "none" : companion_status_.ai_model.c_str()
         );
-        DrawText(mx + 38.0f, my + 74.0f, BitmapFont::Truncate(info, mw - 80.0f, 1.45f), 1.45f, kColXboxGreen);
+        DrawTextFitted(mx + 38.0f, my + 74.0f, info, mw - 76.0f, 1.42f, kColXboxGreen);
     } else {
         C360_SNPRINTF(
             info, sizeof(info),
-            "Configured Host: %s:%d   (Enable Companion Server on Windows/macOS 360Central & press [X] to scan LAN)",
+            "Configured Host: %s:%d  (Enable Companion Server on PC & press [X] to scan LAN)",
             companion_configured_host_.empty() ? "(none)" : companion_configured_host_.c_str(),
             companion_configured_port_
         );
-        DrawText(mx + 38.0f, my + 74.0f, BitmapFont::Truncate(info, mw - 80.0f, 1.38f), 1.38f, kColTextMuted);
+        DrawTextFitted(mx + 38.0f, my + 74.0f, info, mw - 76.0f, 1.35f, kColTextMuted);
     }
 
     char wline[160];
     C360_SNPRINTF(
         wline, sizeof(wline),
-        "Offline PC Wishlist (pending_pc_queue.json): %d queued item(s)   |   Press [LB] to Sync & Start on PC",
+        "Offline PC Wishlist: %d queued item(s)  |  Press [LB] to Sync & Start on PC",
         wishlist_count_
     );
-    DrawText(mx + 38.0f, my + 108.0f, wline, 1.4f, wishlist_count_ > 0 ? kColWarning : kColTextMuted);
+    DrawTextFitted(mx + 38.0f, my + 108.0f, wline, mw - 76.0f, 1.36f, wishlist_count_ > 0 ? kColWarning : kColTextMuted);
 
     // Discovered LAN hosts list
-    DrawText(mx + 26.0f, my + 160.0f, "Discovered 360Central PC/Mac Hosts on LAN (UDP 36000):", 1.55f, kColTextPrimary);
+    DrawTextFitted(mx + 26.0f, my + 160.0f, "Discovered 360Central PC/Mac Hosts on LAN (UDP 36000):", mw - 52.0f, 1.5f, kColTextPrimary);
     const float list_y = my + 194.0f;
     if (discovered_hosts_.empty()) {
         DrawRect(mx + 24.0f, list_y, mw - 48.0f, 250.0f, kColBgPrimary);
-        DrawTextCentered(mx + mw * 0.5f, list_y + 92.0f,
-                         "No LAN hosts scanned yet. Press [X] to Auto-Discover or [Y] for Manual IP.",
-                         1.5f, kColTextMuted);
-        DrawTextCentered(mx + mw * 0.5f, list_y + 128.0f,
-                         "Then press [A] and enter the 6-digit PIN shown in 360Central on your Windows or macOS PC.",
-                         1.35f, kColAccent);
+        DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 92.0f,
+                               "No LAN hosts scanned yet. Press [X] to Auto-Discover or [Y] for Manual IP.",
+                               mw - 84.0f, 1.48f, kColTextMuted);
+        DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 128.0f,
+                               "Then press [A] and enter the 6-digit PIN shown in 360Central on your PC/Mac.",
+                               mw - 84.0f, 1.34f, kColAccent);
     } else {
         for (size_t i = 0; i < discovered_hosts_.size() && i < 6; ++i) {
             const DiscoveredCompanionHost& h = discovered_hosts_[i];
@@ -4015,56 +4150,56 @@ void DashboardUI::RenderCompanionOverlay() {
             bool sel = (static_cast<int>(i) == companion_host_index_);
             DrawRect(mx + 24.0f, ry, mw - 48.0f, 38.0f, sel ? kColAccentSoft : kColBgElevated);
             if (sel) DrawRect(mx + 24.0f, ry, 4.0f, 38.0f, kColAccent);
-            DrawPill(mx + 36.0f, ry + 7.0f, h.os_name.empty() ? "PC" : h.os_name, 1.25f, kColBgPrimary, kColXboxGreen);
+            DrawPillFitted(mx + 36.0f, ry + 7.0f, h.os_name.empty() ? "PC" : h.os_name, 102.0f, 1.22f, kColBgPrimary, kColXboxGreen);
             char hline[200];
             C360_SNPRINTF(hline, sizeof(hline), "%s   (%s:%d)   AI: %s",
                           h.name.c_str(), h.host_ip.c_str(), h.http_port,
                           h.ai_enabled ? h.ai_model.c_str() : "Off");
-            DrawText(mx + 148.0f, ry + 11.0f, BitmapFont::Truncate(hline, mw - 188.0f, 1.45f),
-                     1.45f, sel ? kColTextPrimary : kColTextMuted);
+            DrawTextFitted(mx + 148.0f, ry + 11.0f, hline, mw - 188.0f, 1.42f, sel ? kColTextPrimary : kColTextMuted);
         }
     }
 
     if (!companion_note_.empty()) {
-        DrawText(mx + 26.0f, my + mh - 70.0f, BitmapFont::Truncate(companion_note_, mw - 52.0f, 1.38f), 1.38f, kColAccent);
+        DrawTextFitted(mx + 26.0f, my + mh - 70.0f, companion_note_, mw - 52.0f, 1.35f, kColAccent);
     }
-    DrawText(mx + 26.0f, my + mh - 36.0f,
-             "[X] Scan LAN   [Y] Manual IP   [A] Pair 6-Digit PIN   [LB] Sync Wishlist   [Start] Unpair   [B] Close",
-             1.32f, kColTextMuted);
+    DrawTextFitted(mx + 26.0f, my + mh - 36.0f,
+                   "[X] Scan LAN   [Y] Manual IP   [A] Pair 6-Digit PIN   [LB] Sync Wishlist   [Start] Unpair   [B] Close",
+                   mw - 52.0f, 1.28f, kColTextMuted);
 }
 
 void DashboardUI::RenderDiscoverOverlay() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 90.0f, my = 56.0f, mw = 1100.0f, mh = 594.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(1100.0f, 594.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
+
+    std::string sys_pill = std::string("Console [LB/RB]: ") + kDiscoverConsoleLabels[discover_console_idx_];
+    float sw = DrawPillRightAligned(mx + mw - 24.0f, my + 16.0f, sys_pill, 310.0f, 1.32f, kColAccentSoft, kColAccent);
 
     std::string mode_lbl = (discover_view_level_ == 0) ? "Search"
         : (discover_view_level_ == 1 ? ("Files: " + discover_active_id_)
                                      : ("ZIP Pack: " + discover_active_archive_));
-    DrawText(mx + 24.0f, my + 16.0f, "Discover (Internet Archive) - " + BitmapFont::Truncate(mode_lbl, 520.0f, 1.85f),
-             1.85f, kColTextPrimary);
+    DrawTextFitted(mx + 24.0f, my + 16.0f, "Discover (Internet Archive) - " + mode_lbl,
+                   mw - sw - 64.0f, 1.82f, kColTextPrimary);
 
-    std::string sys_pill = std::string("Console [LB/RB]: ") + kDiscoverConsoleLabels[discover_console_idx_];
-    DrawPill(mx + mw - 310.0f, my + 16.0f, sys_pill, 1.35f, kColAccentSoft, kColAccent);
-
+    float pw = DrawPillRightAligned(mx + mw - 24.0f, my + 48.0f,
+                                    companion_status_.connected ? "PC Companion Ready" : "PC Offline (Heavy Files Gated)",
+                                    320.0f, 1.22f,
+                                    companion_status_.connected ? 0xFF193524 : 0xFF3A2D12,
+                                    companion_status_.connected ? kColXboxGreen : kColWarning);
     std::string qline = "Query: " + (discover_query_.empty() ? std::string("(Press [Y] to search)") : discover_query_);
-    DrawText(mx + 24.0f, my + 52.0f, BitmapFont::Truncate(qline, 700.0f, 1.4f), 1.4f, kColTextMuted);
-    DrawPill(mx + mw - 270.0f, my + 48.0f,
-             companion_status_.connected ? "PC Companion Ready" : "PC Offline (Heavy Files Gated)",
-             1.25f,
-             companion_status_.connected ? 0xFF193524 : 0xFF3A2D12,
-             companion_status_.connected ? kColXboxGreen : kColWarning);
+    DrawTextFitted(mx + 24.0f, my + 52.0f, qline, mw - pw - 64.0f, 1.38f, kColTextMuted);
 
     const float list_y = my + 88.0f;
     if (discover_items_.empty()) {
         DrawRect(mx + 24.0f, list_y, mw - 48.0f, 410.0f, kColBgPrimary);
-        DrawTextCentered(mx + mw * 0.5f, list_y + 165.0f,
-                         "Press [Y] to search Internet Archive titles, ROM packs & ISOs.",
-                         1.65f, kColTextMuted);
-        DrawTextCentered(mx + mw * 0.5f, list_y + 205.0f,
-                         "Heavy Xbox 360 / OG Xbox ISOs, .7z/.rar & >= 150 MB files require a Windows/macOS PC Companion (or Save to Wishlist).",
-                         1.32f, kColAccent);
+        DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 165.0f,
+                               "Press [Y] to search Internet Archive titles, ROM packs & ISOs.",
+                               mw - 84.0f, 1.6f, kColTextMuted);
+        DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 205.0f,
+                               "Heavy ISOs, .7z/.rar & >= 150 MB files use your PC Companion (or Save to Wishlist).",
+                               mw - 84.0f, 1.32f, kColAccent);
     } else {
         const int visible = 10;
         int start = (discover_item_index_ >= visible) ? (discover_item_index_ - visible + 1) : 0;
@@ -4080,62 +4215,65 @@ void DashboardUI::RenderDiscoverOverlay() {
                 : (it.is_file_entry ? (it.size_bytes >= kStandaloneMaxBytes ? "PC REQ" : "FILE") : "ITEM");
             u32 bcol = it.is_archive_pack ? kColAccent
                 : ((it.size_bytes >= kStandaloneMaxBytes && !companion_status_.connected) ? kColWarning : kColXboxGreen);
-            DrawPill(mx + 34.0f, ry + 6.0f, badge, 1.15f, kColBgPrimary, bcol);
+            DrawPillFitted(mx + 34.0f, ry + 6.0f, badge, 90.0f, 1.15f, kColBgPrimary, bcol);
 
             std::string name = !it.filename.empty() ? it.filename : it.title;
-            DrawText(mx + 132.0f, ry + 11.0f, BitmapFont::Truncate(name, mw - 310.0f, 1.42f),
-                     1.42f, sel ? kColTextPrimary : kColTextMuted);
+            DrawTextFitted(mx + 132.0f, ry + 11.0f, name, mw - 310.0f, 1.4f, sel ? kColTextPrimary : kColTextMuted);
             if (it.size_bytes > 0) {
-                DrawText(mx + mw - 155.0f, ry + 11.0f, FormatSizeHuman(it.size_bytes), 1.32f, kColTextMuted);
+                DrawTextFitted(mx + mw - 155.0f, ry + 11.0f, FormatSizeHuman(it.size_bytes), 125.0f, 1.3f, kColTextMuted);
             }
         }
     }
 
     if (!discover_note_.empty()) {
-        DrawText(mx + 24.0f, my + mh - 68.0f, BitmapFont::Truncate(discover_note_, mw - 48.0f, 1.35f), 1.35f, kColXboxGreen);
+        DrawTextFitted(mx + 24.0f, my + mh - 68.0f, discover_note_, mw - 48.0f, 1.32f, kColXboxGreen);
     }
-    DrawText(mx + 24.0f, my + mh - 36.0f,
-             "[Y] Search   [LB/RB] Console   [A] Open / Browse Pack / Download   [X] Queue/Wishlist   [B] Back",
-             1.32f, kColTextMuted);
+    DrawTextFitted(mx + 24.0f, my + mh - 36.0f,
+                   "[Y] Search   [LB/RB] Console   [A] Open / Browse Pack / Download   [X] Queue/Wishlist   [B] Back",
+                   mw - 48.0f, 1.28f, kColTextMuted);
 
     // Heavy-File Gate modal overlay when a heavy ISO / .7z / >= 150 MB file is selected without a PC Companion
     if (discover_gate_active_) {
-        const float gx = 210.0f, gy = 190.0f, gw = 860.0f, gh = 300.0f;
+        float gx, gy, gw, gh;
+        ComputeModalBox(860.0f, 300.0f, gx, gy, gw, gh);
         DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, 0xBB06090F);
         DrawRect(gx, gy, gw, gh, kColBgSecondary);
         DrawRectOutline(gx, gy, gw, gh, 3.0f, kColWarning);
-        DrawText(gx + 26.0f, gy + 22.0f, "Windows / macOS PC Companion Required", 2.0f, kColWarning);
-        DrawText(gx + 26.0f, gy + 66.0f,
-                 BitmapFont::Truncate(discover_gate_item_.filename + " (" + FormatSizeHuman(discover_gate_item_.size_bytes) + ")", gw - 52.0f, 1.5f),
-                 1.5f, kColTextPrimary);
-        DrawText(gx + 26.0f, gy + 106.0f,
-                 BitmapFont::Truncate(discover_gate_decision_.reason, gw - 52.0f, 1.38f),
-                 1.38f, kColTextMuted);
-        DrawText(gx + 26.0f, gy + 144.0f,
-                 "Save this title to your Xbox 360 PC Wishlist so 360Central on Windows/macOS downloads, converts & pushes it automatically next time it connects.",
-                 1.32f, kColAccent);
+        DrawTextFitted(gx + 26.0f, gy + 22.0f, "Windows / macOS PC Companion Required", gw - 52.0f, 1.95f, kColWarning);
+        DrawTextFitted(gx + 26.0f, gy + 66.0f,
+                       discover_gate_item_.filename + " (" + FormatSizeHuman(discover_gate_item_.size_bytes) + ")",
+                       gw - 52.0f, 1.48f, kColTextPrimary);
+        DrawTextFitted(gx + 26.0f, gy + 106.0f, discover_gate_decision_.reason, gw - 52.0f, 1.35f, kColTextMuted);
+        DrawTextFitted(gx + 26.0f, gy + 144.0f,
+                       "Save to PC Wishlist so 360Central on PC/Mac downloads, converts & pushes it automatically.",
+                       gw - 52.0f, 1.32f, kColAccent);
 
-        DrawRect(gx + 26.0f, gy + gh - 74.0f, 280.0f, 44.0f, kColXboxGreen);
-        DrawTextCentered(gx + 166.0f, gy + gh - 58.0f, "[A] Save to PC Wishlist", 1.5f, kColBgPrimary);
-        DrawRect(gx + 324.0f, gy + gh - 74.0f, 280.0f, 44.0f, kColAccent);
-        DrawTextCentered(gx + 464.0f, gy + gh - 58.0f, "[X] Pair PC Companion", 1.5f, kColBgPrimary);
-        DrawRect(gx + 622.0f, gy + gh - 74.0f, 212.0f, 44.0f, kColBgElevated);
-        DrawTextCentered(gx + 728.0f, gy + gh - 58.0f, "[B] Cancel", 1.5f, kColTextPrimary);
+        const float g_gap = 16.0f;
+        const float gb1 = (gw - 52.0f - g_gap * 2.0f) * 0.36f;
+        const float gb2 = gb1;
+        const float gb3 = (gw - 52.0f - g_gap * 2.0f) - gb1 - gb2;
+        DrawRect(gx + 26.0f, gy + gh - 74.0f, gb1, 44.0f, kColXboxGreen);
+        DrawTextCenteredFitted(gx + 26.0f + gb1 * 0.5f, gy + gh - 58.0f, "[A] Save to PC Wishlist", gb1 - 14.0f, 1.45f, kColBgPrimary);
+        DrawRect(gx + 26.0f + gb1 + g_gap, gy + gh - 74.0f, gb2, 44.0f, kColAccent);
+        DrawTextCenteredFitted(gx + 26.0f + gb1 + g_gap + gb2 * 0.5f, gy + gh - 58.0f, "[X] Pair PC Companion", gb2 - 14.0f, 1.45f, kColBgPrimary);
+        DrawRect(gx + 26.0f + gb1 + gb2 + g_gap * 2.0f, gy + gh - 74.0f, gb3, 44.0f, kColBgElevated);
+        DrawTextCenteredFitted(gx + 26.0f + gb1 + gb2 + g_gap * 2.0f + gb3 * 0.5f, gy + gh - 58.0f, "[B] Cancel", gb3 - 14.0f, 1.45f, kColTextPrimary);
     }
 }
 
 void DashboardUI::RenderQueueOverlay() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 120.0f, my = 66.0f, mw = 1040.0f, mh = 576.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(1040.0f, 576.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
-    DrawText(mx + 26.0f, my + 18.0f, "Live PC Download, Conversion & FTP Queue", 2.0f, kColTextPrimary);
-    DrawPill(mx + mw - 210.0f, my + 18.0f,
-             queue_snap_.paused ? "QUEUE PAUSED" : "QUEUE ACTIVE",
-             1.4f,
-             queue_snap_.paused ? 0xFF3A2D12 : 0xFF193524,
-             queue_snap_.paused ? kColWarning : kColXboxGreen);
+    float bw = DrawPillRightAligned(mx + mw - 24.0f, my + 18.0f,
+                                    queue_snap_.paused ? "QUEUE PAUSED" : "QUEUE ACTIVE",
+                                    210.0f, 1.38f,
+                                    queue_snap_.paused ? 0xFF3A2D12 : 0xFF193524,
+                                    queue_snap_.paused ? kColWarning : kColXboxGreen);
+    DrawTextFitted(mx + 26.0f, my + 18.0f, "Live PC Download, Conversion & FTP Queue", mw - bw - 64.0f, 1.95f, kColTextPrimary);
 
     char summary[160];
     C360_SNPRINTF(
@@ -4144,16 +4282,16 @@ void DashboardUI::RenderQueueOverlay() {
         queue_snap_.active_count, queue_snap_.queued_count,
         queue_snap_.completed_count, queue_snap_.error_count, wishlist_count_
     );
-    DrawText(mx + 26.0f, my + 58.0f, summary, 1.42f, kColTextMuted);
+    DrawTextFitted(mx + 26.0f, my + 58.0f, summary, mw - 52.0f, 1.4f, kColTextMuted);
 
     const float list_y = my + 94.0f;
     if (queue_snap_.items.empty()) {
         DrawRect(mx + 24.0f, list_y, mw - 48.0f, 380.0f, kColBgPrimary);
-        DrawTextCentered(mx + mw * 0.5f, list_y + 165.0f,
-                         companion_status_.connected
-                             ? "PC Companion download queue is empty. Use Discover or AI Chat to enqueue titles!"
-                             : "Not connected to a Windows/macOS PC Companion. Pair via Quick Menu -> PC Companion.",
-                         1.5f, kColTextMuted);
+        DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 165.0f,
+                               companion_status_.connected
+                                   ? "PC Companion download queue is empty. Use Discover or AI Chat to enqueue titles!"
+                                   : "Not connected to a Windows/macOS PC Companion. Pair via Quick Menu -> PC Companion.",
+                               mw - 84.0f, 1.46f, kColTextMuted);
     } else {
         const int visible = 9;
         int start = (queue_item_index_ >= visible) ? (queue_item_index_ - visible + 1) : 0;
@@ -4165,9 +4303,8 @@ void DashboardUI::RenderQueueOverlay() {
             DrawRect(mx + 24.0f, ry, mw - 48.0f, 38.0f, sel ? kColAccentSoft : kColBgElevated);
             u32 scol = (qi.status == "done" || qi.status == "completed") ? kColXboxGreen
                 : ((qi.status == "error" || qi.status == "failed") ? kColDanger : kColAccent);
-            DrawPill(mx + 34.0f, ry + 7.0f, qi.status.empty() ? "queued" : qi.status, 1.2f, kColBgPrimary, scol);
-            DrawText(mx + 148.0f, ry + 11.0f, BitmapFont::Truncate(qi.display_name, 490.0f, 1.42f),
-                     1.42f, sel ? kColTextPrimary : kColTextMuted);
+            DrawPillFitted(mx + 34.0f, ry + 7.0f, qi.status.empty() ? "queued" : qi.status, 104.0f, 1.2f, kColBgPrimary, scol);
+            DrawTextFitted(mx + 148.0f, ry + 11.0f, qi.display_name, mw - 510.0f, 1.4f, sel ? kColTextPrimary : kColTextMuted);
             std::string right_txt = qi.stage;
             if (qi.bytes_total > 0) {
                 int pct = static_cast<int>((qi.bytes_done * 100ULL) / qi.bytes_total);
@@ -4175,55 +4312,56 @@ void DashboardUI::RenderQueueOverlay() {
                 C360_SNPRINTF(pbuf, sizeof(pbuf), " %d%% (%s)", pct, FormatSizeHuman(qi.bytes_total).c_str());
                 right_txt += pbuf;
             }
-            DrawText(mx + mw - 350.0f, ry + 11.0f, BitmapFont::Truncate(right_txt, 315.0f, 1.3f), 1.3f, scol);
+            DrawTextFitted(mx + mw - 348.0f, ry + 11.0f, right_txt, 314.0f, 1.28f, scol);
         }
     }
 
     if (!queue_note_.empty()) {
-        DrawText(mx + 26.0f, my + mh - 68.0f, BitmapFont::Truncate(queue_note_, mw - 52.0f, 1.35f), 1.35f, kColAccent);
+        DrawTextFitted(mx + 26.0f, my + mh - 68.0f, queue_note_, mw - 52.0f, 1.32f, kColAccent);
     }
-    DrawText(mx + 26.0f, my + mh - 36.0f,
-             "[A] Pause / Resume Queue   [X] Refresh Queue   [B] Close",
-             1.38f, kColTextMuted);
+    DrawTextFitted(mx + 26.0f, my + mh - 36.0f,
+                   "[A] Pause / Resume Queue   [X] Refresh Queue   [B] Close",
+                   mw - 52.0f, 1.35f, kColTextMuted);
 }
 
 void DashboardUI::RenderAiChatOverlay() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 100.0f, my = 56.0f, mw = 1080.0f, mh = 594.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(1080.0f, 594.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
-    DrawText(mx + 26.0f, my + 18.0f, "360Central AI Chat Assistant (PC Companion)", 2.0f, kColTextPrimary);
     std::string ai_badge = !companion_status_.connected
         ? "PC Offline"
         : (companion_status_.ai_enabled ? ("AI: " + companion_status_.ai_model) : "AI Disabled on PC");
-    DrawPill(mx + mw - 270.0f, my + 18.0f, ai_badge, 1.35f,
-             (companion_status_.connected && companion_status_.ai_enabled) ? 0xFF193524 : 0xFF3A2D12,
-             (companion_status_.connected && companion_status_.ai_enabled) ? kColXboxGreen : kColWarning);
+    float bw = DrawPillRightAligned(mx + mw - 24.0f, my + 18.0f, ai_badge, 290.0f, 1.32f,
+                                    (companion_status_.connected && companion_status_.ai_enabled) ? 0xFF193524 : 0xFF3A2D12,
+                                    (companion_status_.connected && companion_status_.ai_enabled) ? kColXboxGreen : kColWarning);
+    DrawTextFitted(mx + 26.0f, my + 18.0f, "360Central AI Chat Assistant (PC Companion)", mw - bw - 64.0f, 1.95f, kColTextPrimary);
 
     // Left column: Controller quick presets
-    DrawText(mx + 26.0f, my + 64.0f, "Quick Controller Presets ([A] Run, [Y] Custom Prompt):", 1.42f, kColTextPrimary);
+    const float left_w = (mw - 74.0f) * 0.44f;
+    DrawTextFitted(mx + 26.0f, my + 64.0f, "Quick Presets ([A] Run, [Y] Custom Prompt):", left_w, 1.38f, kColTextPrimary);
     for (int i = 0; i < kAiPresetCount; ++i) {
         float ry = my + 96.0f + i * 48.0f;
         bool sel = (i == ai_preset_index_);
-        DrawRect(mx + 24.0f, ry, 460.0f, 40.0f, sel ? kColAccentSoft : kColBgElevated);
+        DrawRect(mx + 24.0f, ry, left_w, 40.0f, sel ? kColAccentSoft : kColBgElevated);
         if (sel) DrawRect(mx + 24.0f, ry, 4.0f, 40.0f, kColAccent);
-        DrawText(mx + 38.0f, ry + 13.0f, BitmapFont::Truncate(kAiQuickPresets[i], 430.0f, 1.4f),
-                 1.4f, sel ? kColTextPrimary : kColTextMuted);
+        DrawTextFitted(mx + 38.0f, ry + 13.0f, kAiQuickPresets[i], left_w - 28.0f, 1.38f, sel ? kColTextPrimary : kColTextMuted);
     }
 
     // Right column: Live AI progress & TV-readable wrapped reply
-    const float rx = mx + 510.0f, ry = my + 64.0f, rw = mw - 534.0f, rh = 456.0f;
+    const float rx = mx + 24.0f + left_w + 22.0f, ry = my + 64.0f, rw = mw - (rx - mx) - 24.0f, rh = mh - 138.0f;
     DrawRect(rx, ry, rw, rh, kColBgPrimary);
     DrawRectOutline(rx, ry, rw, rh, 1.5f, kColBorder);
 
     std::string st_hdr = "Status: " + (ai_run_state_.status.empty() ? std::string("Idle") : ai_run_state_.status);
     if (!ai_run_state_.stage.empty()) st_hdr += "  -  " + ai_run_state_.stage;
-    DrawText(rx + 16.0f, ry + 14.0f, BitmapFont::Truncate(st_hdr, rw - 32.0f, 1.42f), 1.42f,
-             ai_run_state_.status == "error" ? kColDanger : (ai_run_state_.status == "completed" ? kColXboxGreen : kColAccent));
+    DrawTextFitted(rx + 16.0f, ry + 14.0f, st_hdr, rw - 32.0f, 1.4f,
+                   ai_run_state_.status == "error" ? kColDanger : (ai_run_state_.status == "completed" ? kColXboxGreen : kColAccent));
 
     if (!ai_last_prompt_.empty()) {
-        DrawText(rx + 16.0f, ry + 44.0f, BitmapFont::Truncate("You: " + ai_last_prompt_, rw - 32.0f, 1.35f), 1.35f, kColTextMuted);
+        DrawTextFitted(rx + 16.0f, ry + 44.0f, "You: " + ai_last_prompt_, rw - 32.0f, 1.32f, kColTextMuted);
     }
 
     std::string body = !ai_run_state_.error.empty() ? ai_run_state_.error : ai_run_state_.reply;
@@ -4233,10 +4371,12 @@ void DashboardUI::RenderAiChatOverlay() {
             : "Connect a Windows or macOS PC running 360Central (press [X]) to use the AI assistant on your TV.";
     }
 
-    // Simple word wrap for 10ft TV readability inside reply panel
+    // Dynamic width-based word wrap strictly bounded by rw - 32
     float ty = ry + 80.0f;
     size_t pos = 0;
-    const size_t max_chars = 46;
+    const float line_scale = 1.36f * ScreenTextFactor();
+    size_t max_chars = static_cast<size_t>((rw - 36.0f) / (8.0f * line_scale));
+    if (max_chars < 18) max_chars = 18;
     for (int line_i = 0; line_i < 13 && pos < body.size(); ++line_i) {
         size_t nl = body.find('\n', pos);
         size_t take = (nl != std::string::npos && nl - pos <= max_chars) ? (nl - pos) : max_chars;
@@ -4245,7 +4385,7 @@ void DashboardUI::RenderAiChatOverlay() {
             if (sp != std::string::npos && sp > pos) take = sp - pos;
         }
         std::string seg = body.substr(pos, take);
-        DrawText(rx + 16.0f, ty, seg, 1.4f, kColTextPrimary);
+        DrawTextFitted(rx + 16.0f, ty, seg, rw - 32.0f, 1.36f, kColTextPrimary);
         ty += 25.0f;
         pos += take;
         while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\n' || body[pos] == '\r')) ++pos;
@@ -4254,36 +4394,37 @@ void DashboardUI::RenderAiChatOverlay() {
     if (ai_run_state_.download_batches > 0) {
         char bbuf[96];
         C360_SNPRINTF(bbuf, sizeof(bbuf), "AI started %d download batch(es) -> Check Download Queue", ai_run_state_.download_batches);
-        DrawPill(rx + 16.0f, ry + rh - 44.0f, bbuf, 1.3f, 0xFF193524, kColXboxGreen);
+        DrawPillFitted(rx + 16.0f, ry + rh - 44.0f, bbuf, rw - 32.0f, 1.28f, 0xFF193524, kColXboxGreen);
     }
 
-    DrawText(mx + 26.0f, my + mh - 36.0f,
-             companion_status_.connected
-                 ? "[A] Run Selected Preset   [Y] Custom Prompt (OSK)   [B] Close"
-                 : "[X] Pair Windows/macOS PC Companion   [B] Close",
-             1.38f, kColTextMuted);
+    DrawTextFitted(mx + 26.0f, my + mh - 36.0f,
+                   companion_status_.connected
+                       ? "[A] Run Selected Preset   [Y] Custom Prompt (OSK)   [B] Close"
+                       : "[X] Pair Windows/macOS PC Companion   [B] Close",
+                   mw - 52.0f, 1.35f, kColTextMuted);
 }
 
 void DashboardUI::RenderTrainersCheatsOverlay() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 140.0f, my = 66.0f, mw = 1000.0f, mh = 576.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(1000.0f, 576.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
     std::string hdr = tc_is_xbox360_mode_
         ? ("Xbox 360 Trainers - " + tc_title_)
         : ("Salvia 360 Cheats (.cht) - " + tc_title_);
-    DrawText(mx + 26.0f, my + 18.0f, BitmapFont::Truncate(hdr, mw - 220.0f, 1.9f), 1.9f, kColTextPrimary);
+    DrawTextFitted(mx + 26.0f, my + 18.0f, hdr, mw - 52.0f, 1.85f, kColTextPrimary);
 
     const float list_y = my + 72.0f;
     if (tc_is_xbox360_mode_) {
         if (tc_trainers_.empty()) {
             DrawRect(mx + 24.0f, list_y, mw - 48.0f, 400.0f, kColBgPrimary);
-            DrawTextCentered(mx + mw * 0.5f, list_y + 170.0f,
-                             "No Xbox 360 trainers found for this Title ID.", 1.6f, kColTextMuted);
-            DrawTextCentered(mx + mw * 0.5f, list_y + 206.0f,
-                             "Place trainer .xex files in Trainers/<TitleID>/ or Apps/360Central/trainers/.",
-                             1.35f, kColAccent);
+            DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 170.0f,
+                                   "No Xbox 360 trainers found for this Title ID.", mw - 84.0f, 1.58f, kColTextMuted);
+            DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 206.0f,
+                                   "Place trainer .xex files in Trainers/<TitleID>/ or Apps/360Central/trainers/.",
+                                   mw - 84.0f, 1.32f, kColAccent);
         } else {
             const int visible = 9;
             int start = (tc_index_ >= visible) ? (tc_index_ - visible + 1) : 0;
@@ -4293,21 +4434,20 @@ void DashboardUI::RenderTrainersCheatsOverlay() {
                 float ry = list_y + static_cast<float>(r) * 44.0f;
                 bool sel = (idx == tc_index_);
                 DrawRect(mx + 24.0f, ry, mw - 48.0f, 38.0f, sel ? kColAccentSoft : kColBgElevated);
-                DrawPill(mx + 34.0f, ry + 7.0f, tr.enabled ? "ACTIVE" : "OFF", 1.2f,
-                         kColBgPrimary, tr.enabled ? kColXboxGreen : kColTextMuted);
+                DrawPillFitted(mx + 34.0f, ry + 7.0f, tr.enabled ? "ACTIVE" : "OFF", 84.0f, 1.2f,
+                               kColBgPrimary, tr.enabled ? kColXboxGreen : kColTextMuted);
                 std::string line = tr.name + "  (" + tr.author + ")  -  " + tr.description;
-                DrawText(mx + 126.0f, ry + 11.0f, BitmapFont::Truncate(line, mw - 165.0f, 1.4f),
-                         1.4f, sel ? kColTextPrimary : kColTextMuted);
+                DrawTextFitted(mx + 126.0f, ry + 11.0f, line, mw - 165.0f, 1.38f, sel ? kColTextPrimary : kColTextMuted);
             }
         }
     } else {
         if (tc_cheat_doc_.entries.empty()) {
             DrawRect(mx + 24.0f, list_y, mw - 48.0f, 400.0f, kColBgPrimary);
-            DrawTextCentered(mx + mw * 0.5f, list_y + 170.0f,
-                             "No Libretro .cht cheat file found for this ROM.", 1.6f, kColTextMuted);
-            DrawTextCentered(mx + mw * 0.5f, list_y + 206.0f,
-                             "Place <GameName>.cht inside Apps/Salvia/cheats/<console>/ to toggle cheats here.",
-                             1.35f, kColAccent);
+            DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 170.0f,
+                                   "No Libretro .cht cheat file found for this ROM.", mw - 84.0f, 1.58f, kColTextMuted);
+            DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 206.0f,
+                                   "Place <GameName>.cht inside Apps/Salvia/cheats/<console>/ to toggle cheats here.",
+                                   mw - 84.0f, 1.32f, kColAccent);
         } else {
             const int visible = 9;
             int start = (tc_index_ >= visible) ? (tc_index_ - visible + 1) : 0;
@@ -4317,72 +4457,69 @@ void DashboardUI::RenderTrainersCheatsOverlay() {
                 float ry = list_y + static_cast<float>(r) * 44.0f;
                 bool sel = (idx == tc_index_);
                 DrawRect(mx + 24.0f, ry, mw - 48.0f, 38.0f, sel ? kColAccentSoft : kColBgElevated);
-                DrawPill(mx + 34.0f, ry + 7.0f, ce.enabled ? "ON" : "OFF", 1.2f,
-                         kColBgPrimary, ce.enabled ? kColXboxGreen : kColTextMuted);
-                DrawText(mx + 112.0f, ry + 11.0f, BitmapFont::Truncate(ce.desc, 560.0f, 1.42f),
-                         1.42f, sel ? kColTextPrimary : kColTextMuted);
-                DrawText(mx + mw - 270.0f, ry + 12.0f, BitmapFont::Truncate(ce.code, 230.0f, 1.25f),
-                         1.25f, kColTextMuted);
+                DrawPillFitted(mx + 34.0f, ry + 7.0f, ce.enabled ? "ON" : "OFF", 68.0f, 1.2f,
+                               kColBgPrimary, ce.enabled ? kColXboxGreen : kColTextMuted);
+                DrawTextFitted(mx + 112.0f, ry + 11.0f, ce.desc, mw - 395.0f, 1.4f, sel ? kColTextPrimary : kColTextMuted);
+                DrawTextFitted(mx + mw - 270.0f, ry + 12.0f, ce.code, 232.0f, 1.25f, kColTextMuted);
             }
         }
     }
 
     if (!tc_note_.empty()) {
-        DrawText(mx + 26.0f, my + mh - 68.0f, BitmapFont::Truncate(tc_note_, mw - 52.0f, 1.35f), 1.35f, kColXboxGreen);
+        DrawTextFitted(mx + 26.0f, my + mh - 68.0f, tc_note_, mw - 52.0f, 1.32f, kColXboxGreen);
     }
-    DrawText(mx + 26.0f, my + mh - 36.0f,
-             "[A] Toggle Trainer / Cheat (Auto-Saved)   [B] Back to Details",
-             1.38f, kColTextMuted);
+    DrawTextFitted(mx + 26.0f, my + mh - 36.0f,
+                   "[A] Toggle Trainer / Cheat (Auto-Saved)   [B] Back to Details",
+                   mw - 52.0f, 1.35f, kColTextMuted);
 }
 
 void DashboardUI::RenderSystemLinkOverlay() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 100.0f, my = 56.0f, mw = 1080.0f, mh = 594.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(1080.0f, 594.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
+    float pw = DrawPillRightAligned(mx + mw - 24.0f, my + 16.0f,
+                                    sl_readiness_.ping_patch_enabled ? "pingpatch: ON" : "pingpatch: OFF",
+                                    210.0f, 1.28f,
+                                    sl_readiness_.ping_patch_enabled ? 0xFF193524 : 0xFF3A2D12,
+                                    sl_readiness_.ping_patch_enabled ? kColXboxGreen : kColWarning);
     std::string hdr = "LiNK & XLink Kai System Link";
     if (!sl_title_name_.empty()) hdr += " - " + sl_title_name_;
-    DrawText(mx + 26.0f, my + 18.0f, BitmapFont::Truncate(hdr, mw - 270.0f, 1.8f), 1.8f, kColTextPrimary);
-    DrawPill(mx + mw - 216.0f, my + 16.0f,
-             sl_readiness_.ping_patch_enabled ? "pingpatch: ON" : "pingpatch: OFF",
-             1.28f,
-             sl_readiness_.ping_patch_enabled ? 0xFF193524 : 0xFF3A2D12,
-             sl_readiness_.ping_patch_enabled ? kColXboxGreen : kColWarning);
+    DrawTextFitted(mx + 26.0f, my + 18.0f, hdr, mw - pw - 64.0f, 1.78f, kColTextPrimary);
 
     // Plain-English explainer for new users (what LiNK & XLink Kai actually do!)
     DrawRect(mx + 24.0f, my + 56.0f, mw - 48.0f, 56.0f, kColBgElevated);
     DrawRect(mx + 24.0f, my + 56.0f, 4.0f, 56.0f, kColAccent);
-    DrawText(mx + 38.0f, my + 65.0f,
-             BitmapFont::Truncate("What is this? Play System Link games (Halo, CoD, Gears...) online for FREE — no Xbox Live needed.", mw - 80.0f, 1.25f),
-             1.25f, kColTextPrimary);
-    DrawText(mx + 38.0f, my + 89.0f,
-             BitmapFont::Truncate("LiNK joins XboxUnity rooms directly on Xbox 360; XLink Kai connects through the XLink Kai app on PC/Mac.", mw - 80.0f, 1.2f),
-             1.2f, kColTextMuted);
+    DrawTextFitted(mx + 38.0f, my + 65.0f,
+                   "What is this? Play System Link games (Halo, CoD, Gears...) online for FREE - no Xbox Live needed.",
+                   mw - 80.0f, 1.24f, kColTextPrimary);
+    DrawTextFitted(mx + 38.0f, my + 89.0f,
+                   "LiNK joins XboxUnity rooms directly on Xbox 360; XLink Kai connects through the XLink Kai app on PC/Mac.",
+                   mw - 80.0f, 1.2f, kColTextMuted);
 
     // Readiness & XLink Kai LAN Relay bar
     DrawRect(mx + 24.0f, my + 122.0f, mw - 48.0f, 66.0f, kColBgPrimary);
-    DrawText(mx + 38.0f, my + 132.0f, BitmapFont::Truncate(sl_readiness_.summary, mw - 80.0f, 1.32f),
-             1.32f, sl_readiness_.ping_patch_enabled ? kColXboxGreen : kColWarning);
+    DrawTextFitted(mx + 38.0f, my + 132.0f, sl_readiness_.summary, mw - 80.0f, 1.3f,
+                   sl_readiness_.ping_patch_enabled ? kColXboxGreen : kColWarning);
     std::string kai_line = sl_readiness_.xlink_engine_found
         ? ("XLink Kai Relay: " + sl_readiness_.xlink_engine_name + " (" + sl_readiness_.xlink_host_ip + ")")
         : (network_online_
             ? "XLink Kai Relay: Not detected on LAN yet (press [LB] to scan UDP 34522)"
-            : "Console is offline — connect Ethernet or Wi-Fi to browse online System Link rooms.");
+            : "Console is offline - connect Ethernet or Wi-Fi to browse online System Link rooms.");
     if (!sl_joined_room_.empty()) kai_line += "  |  Room: " + sl_joined_room_;
-    DrawText(mx + 38.0f, my + 160.0f, BitmapFont::Truncate(kai_line, mw - 80.0f, 1.25f),
-             1.25f, sl_readiness_.xlink_engine_found ? kColAccent : kColTextMuted);
+    DrawTextFitted(mx + 38.0f, my + 160.0f, kai_line, mw - 80.0f, 1.24f,
+                   sl_readiness_.xlink_engine_found ? kColAccent : kColTextMuted);
 
     // Active LiNK Rooms list (clean non-overlapping 3-column layout)
     const float list_y = my + 200.0f;
     if (sl_rooms_.empty()) {
         DrawRect(mx + 24.0f, list_y, mw - 48.0f, 290.0f, kColBgPrimary);
-        DrawTextCentered(mx + mw * 0.5f, list_y + 112.0f,
-                         BitmapFont::Truncate("No rooms loaded yet.", mw - 96.0f, 1.65f),
-                         1.65f, kColTextPrimary);
-        DrawTextCentered(mx + mw * 0.5f, list_y + 150.0f,
-                         BitmapFont::Truncate("Press [Y] to load XboxUnity LiNK rooms or [LB] to scan for XLink Kai on LAN.", mw - 96.0f, 1.3f),
-                         1.3f, kColTextMuted);
+        DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 112.0f, "No rooms loaded yet.", mw - 96.0f, 1.62f, kColTextPrimary);
+        DrawTextCenteredFitted(mx + mw * 0.5f, list_y + 150.0f,
+                               "Press [Y] to load XboxUnity LiNK rooms or [LB] to scan for XLink Kai on LAN.",
+                               mw - 96.0f, 1.3f, kColTextMuted);
     } else {
         const int visible = 6;
         int start = (sl_room_index_ >= visible) ? (sl_room_index_ - visible + 1) : 0;
@@ -4392,57 +4529,53 @@ void DashboardUI::RenderSystemLinkOverlay() {
             float ry = list_y + static_cast<float>(r) * 46.0f;
             bool sel = (idx == sl_room_index_);
             DrawRect(mx + 24.0f, ry, mw - 48.0f, 40.0f, sel ? kColAccentSoft : kColBgElevated);
-            DrawPill(mx + 34.0f, ry + 8.0f, BitmapFont::Truncate(rm.backend, 86.0f, 1.15f), 1.15f, kColBgPrimary, kColAccent);
-            DrawText(mx + 148.0f, ry + 13.0f, BitmapFont::Truncate(rm.name, 440.0f, 1.38f),
-                     1.38f, sel ? kColTextPrimary : kColTextMuted);
+            DrawPillFitted(mx + 34.0f, ry + 8.0f, rm.backend, 100.0f, 1.15f, kColBgPrimary, kColAccent);
+            DrawTextFitted(mx + 146.0f, ry + 13.0f, rm.name, mw - 590.0f, 1.36f, sel ? kColTextPrimary : kColTextMuted);
             char meta[128];
             C360_SNPRINTF(meta, sizeof(meta), "%s  |  %d/%d  |  %dms",
                           rm.host_gamertag.c_str(), rm.players_current, rm.players_max, rm.ping_ms);
-            DrawText(mx + 608.0f, ry + 13.0f, BitmapFont::Truncate(meta, 430.0f, 1.28f),
-                     1.28f, kColXboxGreen);
+            DrawTextFitted(mx + mw - 426.0f, ry + 13.0f, meta, 392.0f, 1.26f, kColXboxGreen);
         }
     }
 
     if (!sl_note_.empty()) {
-        DrawText(mx + 26.0f, my + mh - 66.0f, BitmapFont::Truncate(sl_note_, mw - 52.0f, 1.28f), 1.28f, kColAccent);
+        DrawTextFitted(mx + 26.0f, my + mh - 66.0f, sl_note_, mw - 52.0f, 1.26f, kColAccent);
     }
-    DrawText(mx + 26.0f, my + mh - 36.0f,
-             BitmapFont::Truncate(
-                 sl_readiness_.ping_patch_enabled
-                     ? "[Y] Query LiNK Rooms   [LB] Scan XLink Kai LAN   [A] Join Room   [B] Close"
-                     : "[X] Enable pingpatch   [Y] Query LiNK Rooms   [LB] Scan XLink Kai   [B] Close",
-                 mw - 52.0f, 1.28f),
-             1.28f, kColTextMuted);
+    DrawTextFitted(mx + 26.0f, my + mh - 36.0f,
+                   sl_readiness_.ping_patch_enabled
+                       ? "[Y] Query LiNK Rooms   [LB] Scan XLink Kai LAN   [A] Join Room   [B] Close"
+                       : "[X] Enable pingpatch   [Y] Query LiNK Rooms   [LB] Scan XLink Kai   [B] Close",
+                   mw - 52.0f, 1.26f, kColTextMuted);
 }
 
 void DashboardUI::RenderStreamingOverlay() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
-    const float mx = 120.0f, my = 56.0f, mw = 1040.0f, mh = 594.0f;
+    float mx, my, mw, mh;
+    ComputeModalBox(1040.0f, 594.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
-    DrawText(mx + 26.0f, my + 18.0f,
-             BitmapFont::Truncate("PC Audio, Video Stream, Bluetooth Pad & Guide Home", mw - 240.0f, 1.72f),
-             1.72f, kColTextPrimary);
-    DrawPill(mx + mw - 184.0f, my + 16.0f,
-             (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) ? "STREAMING ON" : "STREAM OFF",
-             1.3f,
-             (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) ? 0xFF193524 : kColBgElevated,
-             (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) ? kColXboxGreen : kColTextMuted);
+    float bw = DrawPillRightAligned(mx + mw - 24.0f, my + 16.0f,
+                                    (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) ? "STREAMING ON" : "STREAM OFF",
+                                    190.0f, 1.28f,
+                                    (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) ? 0xFF193524 : kColBgElevated,
+                                    (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) ? kColXboxGreen : kColTextMuted);
+    DrawTextFitted(mx + 26.0f, my + 18.0f, "PC Audio, Video Stream, Bluetooth Pad & Guide Home",
+                   mw - bw - 64.0f, 1.72f, kColTextPrimary);
 
     DrawRect(mx + 24.0f, my + 56.0f, mw - 48.0f, 54.0f, kColBgPrimary);
     char sinfo[240];
     C360_SNPRINTF(
         sinfo, sizeof(sinfo),
         "PC/Mac IP: %s  |  Audio: %d  |  Video: %d  |  BT Pad (UDP %d): %s",
-        stream_cfg_.target_ip.empty() ? "(not set — pre-config in Drive Builder or enter IP)" : stream_cfg_.target_ip.c_str(),
+        stream_cfg_.target_ip.empty() ? "(not set - pre-config in Drive Builder or enter IP)" : stream_cfg_.target_ip.c_str(),
         stream_cfg_.audio_port,
         stream_cfg_.video_port,
         kStreamDefaultPadUdpPort,
         remote_pad_active_ ? "CONNECTED" : (network_online_ ? "Listening" : "Offline")
     );
-    DrawText(mx + 36.0f, my + 75.0f, BitmapFont::Truncate(sinfo, mw - 72.0f, 1.28f), 1.28f,
-             remote_pad_active_ ? kColXboxGreen : kColAccent);
+    DrawTextFitted(mx + 36.0f, my + 75.0f, sinfo, mw - 72.0f, 1.28f,
+                   remote_pad_active_ ? kColXboxGreen : kColAccent);
 
     char qbuf[64];
     C360_SNPRINTF(qbuf, sizeof(qbuf), "%dx%d @ %dfps (RGB565)", stream_cfg_.video_width, stream_cfg_.video_height, stream_cfg_.video_fps);
@@ -4454,7 +4587,7 @@ void DashboardUI::RenderStreamingOverlay() {
     rows[3] = std::string("Xbox Guide Button Label             : ") + (stream_cfg_.guide_home_branding ? "360Central Home (ON)" : "Stock Xbox Home (OFF)");
     rows[4] = std::string("Target Windows/macOS PC IP          : ") + (stream_cfg_.target_ip.empty() ? std::string("(press A to enter IP)") : stream_cfg_.target_ip);
     rows[5] = std::string("Resident In-Game Plugin (plugin2)   : ") + (stream_plugin2_registered_ ? "Enabled in launch.ini (In-Game Audio + Guide HUD)" : "Disabled (press A to register in launch.ini)");
-    rows[6] = "Send Audio Test Chime to PC Bluetooth Headphones Now [X]";
+    rows[6] = "Send Audio Test Chime to PC / OBS Now  [A or X]";
 
     for (int i = 0; i < 7; ++i) {
         float iy = my + 126.0f + i * 50.0f;
@@ -4463,15 +4596,15 @@ void DashboardUI::RenderStreamingOverlay() {
         u32 fg = sel ? (i == 6 ? kColBgPrimary : kColTextPrimary) : kColTextMuted;
         DrawRect(mx + 24.0f, iy, mw - 48.0f, 42.0f, bg);
         if (sel && i != 6) DrawRect(mx + 24.0f, iy, 4.0f, 42.0f, kColAccent);
-        DrawText(mx + 40.0f, iy + 13.0f, BitmapFont::Truncate(rows[i], mw - 88.0f, 1.45f), 1.45f, fg);
+        DrawTextFitted(mx + 40.0f, iy + 13.0f, rows[i], mw - 88.0f, 1.42f, fg);
     }
 
     if (!stream_note_.empty()) {
-        DrawText(mx + 26.0f, my + mh - 68.0f, BitmapFont::Truncate(stream_note_, mw - 52.0f, 1.35f), 1.35f, kColXboxGreen);
+        DrawTextFitted(mx + 26.0f, my + mh - 68.0f, stream_note_, mw - 52.0f, 1.32f, kColXboxGreen);
     }
-    DrawText(mx + 26.0f, my + mh - 36.0f,
-             "[A / Left / Right] Toggle / Edit   [X] Send Audio Test Chime   [B] Close",
-             1.35f, kColTextMuted);
+    DrawTextFitted(mx + 26.0f, my + mh - 36.0f,
+                   "[A / Left / Right] Toggle / Edit   [X] Send Audio Test Chime   [B] Close",
+                   mw - 52.0f, 1.32f, kColTextMuted);
 }
 
 void DashboardUI::RenderFooter(const std::string& toast_message) {
@@ -4479,12 +4612,12 @@ void DashboardUI::RenderFooter(const std::string& toast_message) {
     DrawRect(0.0f, 672.0f, 1280.0f, 1.0f, kColBorder);
 
     if (!toast_message.empty()) {
-        DrawText(42.0f, 690.0f, BitmapFont::Truncate(toast_message, 1196.0f, 1.5f), 1.5f, kColXboxGreen);
+        DrawTextFitted(42.0f, 690.0f, toast_message, 1196.0f, 1.48f, kColXboxGreen);
     } else {
-        DrawText(
+        DrawTextFitted(
             42.0f, 690.0f,
             "[A] Play    [X] Details    [Y] Filter Consoles    [LB/RB] Console    [LT/RT] A-Z    [Start/Back] Menu",
-            1.4f, kColTextMuted
+            1196.0f, 1.38f, kColTextMuted
         );
     }
 
@@ -4500,7 +4633,8 @@ void DashboardUI::Render(
     const LibraryDb& db,
     const std::vector<MountedDriveInfo>& drives,
     const ScanProgress& scan_progress,
-    const std::string& toast_message
+    const std::string& toast_message,
+    StreamBridgeClient* video_capture_client
 ) {
 #ifdef _XBOX
     if (!device_ || !vs_) return;
@@ -4570,12 +4704,55 @@ void DashboardUI::Render(
     RenderFooter(toast_message);
 
 #ifdef _XBOX
+    (void)video_capture_client;
     device_->EndScene();
     device_->Present(NULL, NULL, NULL, NULL);
 #else
     FlushBatch();
     xsdk_gpu_resolve(fb_addr, disp_w_, disp_h_, kColBgPrimary);
-    xsdk_present_end();
+    if (video_capture_client != NULL && disp_w_ > 0u && disp_h_ > 0u) {
+        // Wait for resolve fence, then read downsampled BGRA rows straight from the resolved tiled frontbuffer!
+        uint32_t cap_fence = xsdk_gpu_fence();
+        xsdk_present_end();
+        if (NT_SUCCESS(xsdk_gpu_wait(cap_fence, 40))) {
+            XsdkTexture fb_tex;
+            std::memset(&fb_tex, 0, sizeof(fb_tex));
+            if (NT_SUCCESS(xsdk_texture_init(&fb_tex, XSDK_FORMAT_B8G8R8A8, disp_w_, disp_h_, 1, true))) {
+                volatile uint32_t* px_ptr = xsdk_present_pixels(fb_addr);
+                if (px_ptr != NULL) {
+                    xsdk_texture_attach(&fb_tex, px_ptr);
+                    u16 out_w = static_cast<u16>(video_capture_client->Config().video_width > 0 ? video_capture_client->Config().video_width : 480);
+                    u16 out_h = static_cast<u16>(video_capture_client->Config().video_height > 0 ? video_capture_client->Config().video_height : 270);
+                    if (out_w > 640) out_w = 640;
+                    if (out_h > 360) out_h = 360;
+                    std::vector<u8> row_bgra(static_cast<size_t>(disp_w_) * 4u);
+                    std::vector<u8> rgb565(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 2u);
+                    for (u16 y = 0; y < out_h; ++y) {
+                        uint32_t sy = (static_cast<uint32_t>(y) * disp_h_) / static_cast<uint32_t>(out_h);
+                        if (sy >= disp_h_) sy = disp_h_ - 1u;
+                        xsdk_texture_download_rows(&fb_tex, 0, sy, 1, &row_bgra[0], disp_w_ * 4u);
+                        for (u16 x = 0; x < out_w; ++x) {
+                            uint32_t sx = (static_cast<uint32_t>(x) * disp_w_) / static_cast<uint32_t>(out_w);
+                            if (sx >= disp_w_) sx = disp_w_ - 1u;
+                            const size_t si = static_cast<size_t>(sx) * 4u;
+                            u16 b5 = static_cast<u16>(row_bgra[si + 0u] >> 3);
+                            u16 g6 = static_cast<u16>(row_bgra[si + 1u] >> 2);
+                            u16 r5 = static_cast<u16>(row_bgra[si + 2u] >> 3);
+                            u16 px = static_cast<u16>((r5 << 11) | (g6 << 5) | b5);
+                            const size_t di = (static_cast<size_t>(y) * static_cast<size_t>(out_w) + static_cast<size_t>(x)) * 2u;
+                            rgb565[di]     = static_cast<u8>(px & 0xFFu);
+                            rgb565[di + 1] = static_cast<u8>((px >> 8) & 0xFFu);
+                        }
+                    }
+                    video_capture_client->SendVideoFrame(
+                        kStreamVideoCodecRgb565, out_w, out_h, &rgb565[0], static_cast<u32>(rgb565.size())
+                    );
+                }
+            }
+        }
+    } else {
+        xsdk_present_end();
+    }
 #endif
 }
 #endif

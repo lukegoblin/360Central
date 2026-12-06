@@ -20,6 +20,7 @@ struct ScanProgress {
 };
 
 typedef void (*ScanProgressCallback)(void* ctx, const ScanProgress& progress);
+typedef void (*ScanPartialCallback)(void* ctx, const std::vector<LibraryItem>& snapshot);
 
 // Synchronous unified library scan across all mounted drives:
 //  - Xbox 360 GOD & XBLA (Content/0000000000000000 + Games Xbox360 + Games/Xbox360/XBLA) + DLC/TU counts
@@ -35,11 +36,12 @@ void ScanAllMountedDrives(
     ScanProgress* progress_out = NULL,
     const std::vector<std::string>* custom_scan_paths = NULL,
     ScanProgressCallback on_progress = NULL,
-    void* progress_ctx = NULL
+    void* progress_ctx = NULL,
+    ScanPartialCallback on_partial = NULL
 );
 
 // Non-blocking background library scanner so 60fps UI boots instantly from library.db
-// and merges newly scanned items cleanly when complete.
+// and streams incremental batches + merges final results cleanly when complete.
 class AsyncLibraryScanner {
 public:
     AsyncLibraryScanner();
@@ -54,9 +56,13 @@ public:
 
     bool IsRunning() const;
     bool HasFinishedResults() const;
+    bool HasPartialResults() const;
     ScanProgress GetProgress() const;
 
-    // Harvest scanned results into out_items (clears finished flag)
+    // Harvest intermediate scanned items while a massive scan is still running
+    bool TakePartialResults(std::vector<LibraryItem>& out_items);
+
+    // Harvest final scanned results into out_items (clears finished flag)
     bool TakeResults(std::vector<LibraryItem>& out_items);
 
     void WaitForCompletion();

@@ -19,6 +19,20 @@ class Central360 {
         this.targetMode = 'local';
         this.downloadHistory = [];
         this.libraryItems = [];
+        this._libraryByAssetKey = new Map();
+        this._libraryFiltered = [];
+        this._libraryRenderedCount = 0;
+        this._libraryChunkSize = 60;
+        this._libraryObserver = null;
+        this._librarySearchTimer = null;
+        this._libraryLoadInFlight = false;
+        this._libraryLoadQueued = false;
+        this._libraryLoadQueuedForce = false;
+        this._libraryThrottleTimer = null;
+        this._lastLibraryAutoRefresh = 0;
+        this._libraryScanPollTimer = null;
+        this._libraryScanVersion = 0;
+        this._prefetchedAssetKeys = new Set();
         this.selectedLibraryItem = null;
 
         this.selectedItems = new Map(); // identifier -> Map(filename -> { console, searchConsole, size })
@@ -293,11 +307,19 @@ class Central360 {
         modalBody.addEventListener('click', (e) => this.handleModalClick(e));
 
         // Unified Library events
-        document.getElementById('refreshLibraryBtn').addEventListener('click', () => this.loadLibrary(true));
+        document.getElementById('refreshLibraryBtn').addEventListener('click', () => this.loadLibrary(true, true));
         document.getElementById('reloadCoversBtn')?.addEventListener('click', () => this.reloadLibraryCovers());
-        document.getElementById('libSearchInput').addEventListener('input', () => this.renderLibrary());
+        document.getElementById('libSearchInput').addEventListener('input', () => {
+            clearTimeout(this._librarySearchTimer);
+            this._librarySearchTimer = setTimeout(() => this.renderLibrary(), 120);
+        });
         document.getElementById('libCategoryFilter').addEventListener('change', () => this.renderLibrary());
         document.getElementById('libraryGrid').addEventListener('click', (e) => {
+            const loadMoreBtn = e.target.closest('#libraryLoadMoreBtn');
+            if (loadMoreBtn) {
+                this._appendNextLibraryChunk();
+                return;
+            }
             const card = e.target.closest('.lib-card');
             if (card) this.openLibraryItemModal(card.dataset.itemId);
         });
@@ -397,15 +419,31 @@ class Central360 {
         document.getElementById('companionToggleBtn')?.addEventListener('click', () => this.toggleCompanionServer());
         document.getElementById('companionRegenPinBtn')?.addEventListener('click', () => this.regenerateCompanionPin());
         document.getElementById('companionSyncWishlistBtn')?.addEventListener('click', () => this.syncCompanionWishlist());
-        document.getElementById('streamRxToggleBtn')?.addEventListener('click', () => this.toggleStreamReceiver());
+        document.getElementById('companionAutoFindXboxBtn')?.addEventListener('click', () => this.autoFindXboxOnLan('companion'));
         document.getElementById('streamListenAudioBtn')?.addEventListener('click', () => this.toggleWebAudioPlayback());
         document.getElementById('streamMuteAudioBtn')?.addEventListener('click', () => this.toggleWebAudioMute());
         document.getElementById('streamVolumeSlider')?.addEventListener('input', (e) => this.setWebAudioVolume(Number(e.target.value) / 100));
         document.getElementById('streamToggleVideoBtn')?.addEventListener('click', () => this.toggleStreamVideoFeed());
+        document.getElementById('streamObsToggleBtn')?.addEventListener('click', () => this.toggleObsStreamSource());
         document.getElementById('streamFullscreenVideoBtn')?.addEventListener('click', () => {
             document.getElementById('streamVideoImg')?.requestFullscreen?.();
         });
+        document.querySelectorAll('[data-copy-input]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const inp = document.getElementById(btn.dataset.copyInput);
+                if (!inp || !inp.value) return;
+                navigator.clipboard?.writeText(inp.value).catch(() => {
+                    inp.select();
+                    document.execCommand('copy');
+                });
+                const prev = btn.textContent;
+                btn.textContent = 'Copied!';
+                setTimeout(() => { btn.textContent = prev; }, 1400);
+            });
+        });
         document.getElementById('btPadToggleBtn')?.addEventListener('click', () => this.toggleBtControllerBridge());
+        document.getElementById('btPadAutoFindBtn')?.addEventListener('click', () => this.autoFindXboxOnLan('btpad'));
+        document.getElementById('ftpAutoFindBtn')?.addEventListener('click', () => this.autoFindXboxOnLan('ftp'));
 
         // History modal
         document.getElementById('historyFilterInput').addEventListener('input', () => this.renderDownloadHistory());
@@ -1645,8 +1683,11 @@ class Central360 {
             }
         }
         if (anyNewlyFinished) {
-            this.loadLibrary();
-            this.loadDownloadHistory(true);
+            this.scheduleLibraryRefresh(inProgressCount === 0);
+            if (inProgressCount === 0 || (Date.now() - (this._lastHistoryAutoRefresh || 0)) > 3500) {
+                this._lastHistoryAutoRefresh = Date.now();
+                this.loadDownloadHistory(true);
+            }
         }
         if (newNotices.length > 0) {
             this.showNoticePopup('Extraction & Validation Notice', newNotices);
@@ -2045,6 +2086,7 @@ class Central360 {
         try {
             this.stopAssetPoll();
             this._hydratedAssetKeys.clear();
+            this._prefetchedAssetKeys.clear();
             await fetch('/api/library/refresh-assets', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -2053,7 +2095,6 @@ class Central360 {
             this.libraryItems.forEach(it => { it.has_cached_cover = false; });
             this.assetCacheBust = Date.now();
             this.renderLibrary();
-            this.prefetchMissingCovers(this.libraryItems);
         } catch (err) {
             console.error('Failed to reload covers:', err);
         } finally {
@@ -2061,14 +2102,107 @@ class Central360 {
         }
     }
 
-    async loadLibrary(retryMissedCovers = false) {
-        const grid = document.getElementById('libraryGrid');
-        if (this.activeView === 'library') {
-            grid.innerHTML = '<div class="loading-box" style="grid-column: 1 / -1;"><span class="spinner"></span><p>Scanning library...</p></div>';
+    /** Coalesce/throttle rapid library refreshes during mass downloads so the UI & USB drive never stall. */
+    scheduleLibraryRefresh(immediate = false) {
+        if (immediate) {
+            clearTimeout(this._libraryThrottleTimer);
+            this._libraryThrottleTimer = null;
+            this._lastLibraryAutoRefresh = Date.now();
+            this.loadLibrary(false, true);
+            return;
         }
+        const elapsed = Date.now() - this._lastLibraryAutoRefresh;
+        if (elapsed >= 3500 && !this._libraryLoadInFlight) {
+            this._lastLibraryAutoRefresh = Date.now();
+            this.loadLibrary(false, true);
+            return;
+        }
+        if (this._libraryThrottleTimer) return;
+        const delay = Math.max(400, 3500 - elapsed);
+        this._libraryThrottleTimer = setTimeout(() => {
+            this._libraryThrottleTimer = null;
+            this._lastLibraryAutoRefresh = Date.now();
+            this.loadLibrary(false, true);
+        }, delay);
+    }
+
+    updateScanStatusChip(scanning, stage = '', foundCount = 0) {
+        const chip = document.getElementById('libScanStatusChip');
+        if (!chip) return;
+        if (scanning) {
+            const label = stage || 'Scanning library...';
+            chip.textContent = foundCount > 0 ? `${label} (${foundCount})` : label;
+            chip.style.display = 'inline-flex';
+        } else {
+            chip.textContent = '';
+            chip.style.display = 'none';
+        }
+    }
+
+    startLibraryScanPoll() {
+        if (this._libraryScanPollTimer) return;
+        this._libraryScanPollTimer = setInterval(async () => {
+            try {
+                const res = await fetch('/api/library/status');
+                if (!res.ok) { this.stopLibraryScanPoll(); return; }
+                const st = await res.json();
+                this.updateScanStatusChip(Boolean(st.scanning), st.stage, st.found_count || 0);
+                if (!st.scanning) {
+                    this.stopLibraryScanPoll();
+                    if ((st.scan_version || 0) !== this._libraryScanVersion) {
+                        this.loadLibrary(false, false);
+                    }
+                }
+            } catch (_) {
+                this.stopLibraryScanPoll();
+            }
+        }, 700);
+    }
+
+    stopLibraryScanPoll() {
+        if (this._libraryScanPollTimer) {
+            clearInterval(this._libraryScanPollTimer);
+            this._libraryScanPollTimer = null;
+        }
+        this.updateScanStatusChip(false);
+    }
+
+    _rebuildLibraryIndex() {
+        this._libraryByAssetKey.clear();
+        for (const it of this.libraryItems) {
+            if (it && it.asset_key) {
+                const list = this._libraryByAssetKey.get(it.asset_key);
+                if (list) list.push(it);
+                else this._libraryByAssetKey.set(it.asset_key, [it]);
+            }
+        }
+    }
+
+    async loadLibrary(retryMissedCovers = false, forceRefresh = false) {
+        if (this._libraryLoadInFlight) {
+            this._libraryLoadQueued = true;
+            this._libraryLoadQueuedForce = this._libraryLoadQueuedForce || Boolean(forceRefresh || retryMissedCovers);
+            return;
+        }
+        this._libraryLoadInFlight = true;
+        const grid = document.getElementById('libraryGrid');
+        const refreshBtn = document.getElementById('refreshLibraryBtn');
+        const wantForce = Boolean(forceRefresh || retryMissedCovers);
+
+        // Only show full-grid spinner when we have zero items yet; otherwise keep existing cards interactive!
+        if (this.activeView === 'library' && this.libraryItems.length === 0) {
+            grid.innerHTML = '<div class="loading-box" style="grid-column: 1 / -1;"><span class="spinner"></span><p>Scanning library...</p></div>';
+        } else if (wantForce) {
+            this.updateScanStatusChip(true, 'Refreshing library...');
+        }
+        if (refreshBtn && wantForce) {
+            refreshBtn.disabled = true;
+        }
+
         try {
             if (retryMissedCovers) {
                 this._hydratedAssetKeys.clear();
+                this._prefetchedAssetKeys.clear();
                 await fetch('/api/library/refresh-assets', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -2076,10 +2210,20 @@ class Central360 {
                 });
                 this.assetCacheBust = Date.now();
             }
-            const res = await fetch('/api/library');
+
+            const url = wantForce ? '/api/library?refresh=1' : '/api/library';
+            const res = await fetch(url);
             if (!res.ok) return;
             const data = await res.json();
-            this.libraryItems = data.items || [];
+
+            const nextVersion = data.scan_version || 0;
+            const versionChanged = nextVersion !== this._libraryScanVersion || this.libraryItems.length !== (data.items || []).length;
+            this._libraryScanVersion = nextVersion;
+
+            if (versionChanged || this.libraryItems.length === 0 || retryMissedCovers) {
+                this.libraryItems = data.items || [];
+                this._rebuildLibraryIndex();
+            }
 
             const badge = document.getElementById('libraryCountBadge');
             badge.textContent = String(this.libraryItems.length);
@@ -2089,7 +2233,8 @@ class Central360 {
             const summary = document.getElementById('libTargetSummary');
             const spaceEl = document.getElementById('libSpaceChip');
             if (t.connected) {
-                summary.textContent = `Target: ${t.path || 'Local'}`;
+                const msNote = data.scan_elapsed_ms > 0 ? ` • ${this.libraryItems.length.toLocaleString()} titles` : '';
+                summary.textContent = `Target: ${t.path || 'Local'}${msNote}`;
                 spaceEl.textContent = t.space && t.space.total > 0 ? `${this.formatSize(t.space.free)} free` : '';
                 spaceEl.style.display = spaceEl.textContent ? 'inline-flex' : 'none';
             } else if (t.error) {
@@ -2097,30 +2242,54 @@ class Central360 {
                 spaceEl.style.display = 'none';
             }
 
-            this.renderLibrary();
-            if (this.activeView === 'library') {
-                this.prefetchMissingCovers(this.libraryItems);
+            if (data.scanning) {
+                this.updateScanStatusChip(true, data.scan_stage || 'Scanning library...', data.scan_found || 0);
+                this.startLibraryScanPoll();
+            } else {
+                this.stopLibraryScanPoll();
+            }
+
+            if (this.activeView === 'library' || this.libraryItems.length === 0) {
+                if (data.scanning && this.libraryItems.length === 0) {
+                    grid.innerHTML = `<div class="loading-box" style="grid-column: 1 / -1;"><span class="spinner"></span><p>${this.escapeHtml(data.scan_stage || 'Scanning library in background...')}</p></div>`;
+                } else {
+                    this.renderLibrary();
+                }
             }
         } catch (err) {
-            if (this.activeView === 'library') {
+            if (this.activeView === 'library' && this.libraryItems.length === 0) {
                 grid.innerHTML = `<div class="error-box" style="grid-column: 1 / -1;">${this.escapeHtml(err.message)}</div>`;
+            }
+        } finally {
+            this._libraryLoadInFlight = false;
+            if (refreshBtn) refreshBtn.disabled = false;
+            if (this._libraryLoadQueued) {
+                const nextForce = this._libraryLoadQueuedForce;
+                this._libraryLoadQueued = false;
+                this._libraryLoadQueuedForce = false;
+                this.loadLibrary(false, nextForce);
             }
         }
     }
 
-    /** Enqueue missing boxart covers in one non-blocking batch request and poll until hydrated. */
+    /** Enqueue missing boxart covers in one non-blocking batch (deduplicated, visible items prioritized first). */
     async prefetchMissingCovers(itemsList) {
-        const missing = (itemsList || [])
-            .filter(it => !it.has_cached_cover)
-            .map(it => ({
+        const missing = [];
+        for (const it of (itemsList || [])) {
+            if (it.has_cached_cover) continue;
+            const k = `${it.console_key}:${it.asset_key}:boxart`;
+            if (this._prefetchedAssetKeys.has(k)) continue;
+            this._prefetchedAssetKeys.add(k);
+            missing.push({
                 console_key: it.console_key,
                 asset_key: it.asset_key,
                 asset_type: 'boxart',
                 title: it.title,
                 ext: (it.formats && it.formats[0]) || '',
-            }));
+            });
+            if (missing.length >= 200) break;
+        }
         if (missing.length === 0) {
-            this.updateCoverStatusChip(0, 0);
             return;
         }
         try {
@@ -2183,8 +2352,10 @@ class Central360 {
             const assetKey = parts.pop();
 
             if (assetType === 'boxart') {
-                const item = this.libraryItems.find(it => it.asset_key === assetKey);
-                if (item) item.has_cached_cover = true;
+                const matched = this._libraryByAssetKey.get(assetKey);
+                if (matched) {
+                    for (const item of matched) item.has_cached_cover = true;
+                }
                 document.querySelectorAll(`img[data-asset-key="${CSS.escape(assetKey)}"][data-asset-type="boxart"]`).forEach(img => {
                     const base = img.dataset.assetBaseUrl;
                     if (base) img.src = `${base}&v=${ts}`;
@@ -2200,8 +2371,112 @@ class Central360 {
         }
     }
 
+    _buildInlineCoverPlaceholder(item) {
+        const label = (item.console_name || 'GAME').toUpperCase().slice(0, 16).replace(/[<>&"']/g, '');
+        const sub = (item.title || item.asset_key || '').replace(/[^0-9A-Za-z ._-]/g, '').slice(0, 22);
+        const accent = (item.console_key === 'xbox360' || item.console_key === 'xbox_og') ? '%23238636' : '%231f6feb';
+        return (
+            `data:image/svg+xml;utf8,` +
+            `<svg xmlns='http://www.w3.org/2000/svg' width='220' height='300' viewBox='0 0 220 300'>` +
+            `<rect width='220' height='300' rx='10' fill='%23161b22'/>` +
+            `<rect x='8' y='8' width='204' height='284' rx='6' fill='none' stroke='%2330363d' stroke-width='2'/>` +
+            `<rect x='8' y='8' width='204' height='32' rx='6' fill='${accent}'/>` +
+            `<text x='110' y='29' fill='%23ffffff' font-family='sans-serif' font-size='12' font-weight='bold' text-anchor='middle'>${encodeURIComponent(label)}</text>` +
+            `<text x='110' y='155' fill='%23c9d1d9' font-family='sans-serif' font-size='12' text-anchor='middle'>${encodeURIComponent(sub)}</text>` +
+            `<text x='110' y='180' fill='%236e7681' font-family='sans-serif' font-size='10' text-anchor='middle'>Loading Cover...</text>` +
+            `</svg>`
+        );
+    }
+
+    _buildLibraryCardHtml(item) {
+        const extParam = item.formats && item.formats[0] ? `&ext=${encodeURIComponent(item.formats[0])}` : '';
+        const baseBoxartUrl = `/api/library/asset/${encodeURIComponent(item.console_key)}/${encodeURIComponent(item.asset_key)}/boxart?title=${encodeURIComponent(item.title)}${extParam}&enqueue=0`;
+        const bustParam = this.assetCacheBust ? `&v=${this.assetCacheBust}` : '';
+        // Only issue an HTTP image request when cover is already cached; pending covers use a zero-latency inline SVG!
+        const imgSrc = item.has_cached_cover ? `${baseBoxartUrl}${bustParam}` : this._buildInlineCoverPlaceholder(item);
+        const badges = (item.formats || []).slice(0, 2).map(f => `<span class="badge badge-accent">${this.escapeHtml(f)}</span>`).join('');
+        return `
+            <div class="lib-card ${item.dlc_only_warning ? 'lib-card-warn' : ''}" data-item-id="${this.escapeHtml(item.id)}">
+                <div class="lib-cover-wrap">
+                    <img src="${imgSrc}"
+                         data-asset-key="${this.escapeHtml(item.asset_key)}"
+                         data-asset-type="boxart"
+                         data-asset-base-url="${this.escapeHtml(baseBoxartUrl)}"
+                         alt="${this.escapeHtml(item.title)}" loading="lazy" decoding="async">
+                    <span class="lib-console-tag">${this.escapeHtml(item.console_name)}</span>
+                    ${item.dlc_only_warning ? '<span class="badge badge-pack lib-warn-tag">DLC ONLY</span>' : ''}
+                </div>
+                <div class="lib-info">
+                    <div class="lib-title" title="${this.escapeHtml(item.title)}">${this.escapeHtml(item.title)}</div>
+                    <div class="lib-sub">
+                        <span>${item.title_id ? this.escapeHtml(item.title_id) : this.formatSize(item.total_size)}</span>
+                        ${item.title_id && item.total_size > 0 ? `<span>${this.formatSize(item.total_size)}</span>` : ''}
+                    </div>
+                    <div class="lib-badges">
+                        ${badges}
+                        ${item.dlcs.length > 0 ? `<span class="badge badge-guest">${item.dlcs.length} DLC</span>` : ''}
+                        ${item.tus.length > 0 ? `<span class="badge badge-guest">${item.tus.length} TU</span>` : ''}
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    _disconnectLibraryObserver() {
+        if (this._libraryObserver) {
+            this._libraryObserver.disconnect();
+            this._libraryObserver = null;
+        }
+    }
+
+    _appendNextLibraryChunk() {
+        const grid = document.getElementById('libraryGrid');
+        if (!grid) return;
+        const total = this._libraryFiltered.length;
+        if (this._libraryRenderedCount >= total) return;
+
+        const oldSentinel = document.getElementById('libraryLoadMoreWrap');
+        if (oldSentinel) oldSentinel.remove();
+
+        const start = this._libraryRenderedCount;
+        const end = Math.min(total, start + this._libraryChunkSize);
+        const slice = this._libraryFiltered.slice(start, end);
+
+        const fragHtml = slice.map(it => this._buildLibraryCardHtml(it)).join('');
+        grid.insertAdjacentHTML('beforeend', fragHtml);
+        this._libraryRenderedCount = end;
+
+        if (this.activeView === 'library') {
+            this.prefetchMissingCovers(slice);
+        }
+
+        if (this._libraryRenderedCount < total) {
+            const remaining = total - this._libraryRenderedCount;
+            grid.insertAdjacentHTML(
+                'beforeend',
+                `<div id="libraryLoadMoreWrap" class="lib-load-more-wrap">` +
+                `<span>Showing ${this._libraryRenderedCount.toLocaleString()} of ${total.toLocaleString()} titles</span>` +
+                `<button type="button" id="libraryLoadMoreBtn" class="btn btn-sm btn-outline">Load ${Math.min(this._libraryChunkSize, remaining)} More</button>` +
+                `</div>`
+            );
+            const sentinel = document.getElementById('libraryLoadMoreWrap');
+            if (sentinel && typeof IntersectionObserver !== 'undefined') {
+                this._disconnectLibraryObserver();
+                this._libraryObserver = new IntersectionObserver((entries) => {
+                    if (entries.some(e => e.isIntersecting)) {
+                        this._appendNextLibraryChunk();
+                    }
+                }, { rootMargin: '420px' });
+                this._libraryObserver.observe(sentinel);
+            }
+        } else {
+            this._disconnectLibraryObserver();
+        }
+    }
+
     renderLibrary() {
         const grid = document.getElementById('libraryGrid');
+        if (!grid) return;
         const q = (document.getElementById('libSearchInput')?.value || '').trim().toLowerCase();
         const cat = document.getElementById('libCategoryFilter')?.value || 'all';
 
@@ -2219,43 +2494,17 @@ class Central360 {
             );
         });
 
+        this._disconnectLibraryObserver();
+        this._libraryFiltered = filtered;
+        this._libraryRenderedCount = 0;
+
         if (filtered.length === 0) {
             grid.innerHTML = `<div class="empty-box" style="grid-column: 1 / -1;"><p>${this.libraryItems.length === 0 ? 'Your library is empty. Download games in Discover or import local files.' : 'No installed games match your filter.'}</p></div>`;
             return;
         }
 
-        grid.innerHTML = filtered.map(item => {
-            const extParam = item.formats && item.formats[0] ? `&ext=${encodeURIComponent(item.formats[0])}` : '';
-            const baseBoxartUrl = `/api/library/asset/${encodeURIComponent(item.console_key)}/${encodeURIComponent(item.asset_key)}/boxart?title=${encodeURIComponent(item.title)}${extParam}&enqueue=0`;
-            const bustParam = this.assetCacheBust ? `&v=${this.assetCacheBust}` : '';
-            const boxartUrl = `${baseBoxartUrl}${bustParam}`;
-            const badges = (item.formats || []).slice(0, 2).map(f => `<span class="badge badge-accent">${this.escapeHtml(f)}</span>`).join('');
-            return `
-                <div class="lib-card ${item.dlc_only_warning ? 'lib-card-warn' : ''}" data-item-id="${this.escapeHtml(item.id)}">
-                    <div class="lib-cover-wrap">
-                        <img src="${boxartUrl}"
-                             data-asset-key="${this.escapeHtml(item.asset_key)}"
-                             data-asset-type="boxart"
-                             data-asset-base-url="${this.escapeHtml(baseBoxartUrl)}"
-                             alt="${this.escapeHtml(item.title)}" loading="lazy">
-                        <span class="lib-console-tag">${this.escapeHtml(item.console_name)}</span>
-                        ${item.dlc_only_warning ? '<span class="badge badge-pack lib-warn-tag">DLC ONLY</span>' : ''}
-                    </div>
-                    <div class="lib-info">
-                        <div class="lib-title" title="${this.escapeHtml(item.title)}">${this.escapeHtml(item.title)}</div>
-                        <div class="lib-sub">
-                            <span>${item.title_id ? this.escapeHtml(item.title_id) : this.formatSize(item.total_size)}</span>
-                            ${item.title_id && item.total_size > 0 ? `<span>${this.formatSize(item.total_size)}</span>` : ''}
-                        </div>
-                        <div class="lib-badges">
-                            ${badges}
-                            ${item.dlcs.length > 0 ? `<span class="badge badge-guest">${item.dlcs.length} DLC</span>` : ''}
-                            ${item.tus.length > 0 ? `<span class="badge badge-guest">${item.tus.length} TU</span>` : ''}
-                        </div>
-                    </div>
-                </div>
-            `;
-        }).join('');
+        grid.innerHTML = '';
+        this._appendNextLibraryChunk();
     }
 
     openLibraryItemModal(itemId) {
@@ -2886,6 +3135,11 @@ class Central360 {
 
             if (data.job_id) {
                 this.driveBuildJobId = data.job_id;
+                if (document.getElementById('drvPreconfigPc')?.checked ?? true) {
+                    // PC Companion Bridge & Stream Receiver auto-started on the backend — refresh live badges!
+                    this.loadCompanionServerConfig();
+                    this.loadStreamReceiverStatus();
+                }
                 this.renderDriveBuildProgress(data);
                 this.pollDriveBuild();
                 return;
@@ -3654,31 +3908,43 @@ class Central360 {
     async loadStreamReceiverStatus() {
         const badge = document.getElementById('streamRxBadge');
         const box = document.getElementById('streamRxStatusBox');
-        const toggleBtn = document.getElementById('streamRxToggleBtn');
         const vu = document.getElementById('streamAudioVuFill');
+        const obsBtn = document.getElementById('streamObsToggleBtn');
+        const obsBox = document.getElementById('streamObsBox');
         if (!badge || !box) return;
         try {
             const res = await fetch('/api/stream/status');
             const st = await res.json();
             if (!res.ok) throw new Error(st.error || 'Stream status failed');
             this.streamRxState = st;
+            this._obsStreamEnabled = Boolean(st.obs_enabled);
             this._updateBuilderCompanionDot();
 
             if (st.audio_active || st.video_active) {
                 badge.textContent = st.audio_active && st.video_active ? 'Audio + Video Live'
                     : (st.audio_active ? 'Audio Live' : 'Video Live');
                 badge.className = 'dash-toolchain-badge ready';
-            } else if (st.running) {
-                badge.textContent = 'Listening';
+            } else if (st.running || this._obsStreamEnabled || this._audioPlayActive || this._videoFeedActive) {
+                badge.textContent = this._obsStreamEnabled ? 'OBS Ready' : 'Listening';
                 badge.className = 'dash-toolchain-badge ready';
             } else {
-                badge.textContent = 'Stopped';
+                badge.textContent = 'Off';
                 badge.className = 'dash-toolchain-badge';
             }
 
-            if (toggleBtn) {
-                toggleBtn.textContent = st.running ? 'Stop Receiver' : 'Start Receiver';
-                toggleBtn.className = st.running ? 'btn btn-sm btn-outline' : 'btn btn-sm btn-primary';
+            if (obsBtn) {
+                obsBtn.textContent = this._obsStreamEnabled ? 'OBS Source: ON' : 'OBS Source: OFF';
+                obsBtn.className = this._obsStreamEnabled ? 'btn btn-sm btn-primary' : 'btn btn-sm btn-outline';
+            }
+            if (obsBox) {
+                obsBox.style.display = this._obsStreamEnabled ? 'block' : 'none';
+                const urls = st.obs_urls || {};
+                const combEl = document.getElementById('obsCombinedUrl');
+                const vidEl = document.getElementById('obsVideoUrl');
+                const audEl = document.getElementById('obsAudioUrl');
+                if (combEl && urls.browser_source) combEl.value = urls.browser_source;
+                if (vidEl && urls.video_mjpg) vidEl.value = urls.video_mjpg;
+                if (audEl && urls.audio_wav) audEl.value = urls.audio_wav;
             }
             if (vu) {
                 const pct = Math.min(100, Math.round((st.audio_level || 0) * 100));
@@ -3696,8 +3962,8 @@ class Central360 {
             box.innerHTML = `
                 <div class="list-row-top" style="gap: 8px; flex-wrap: wrap; margin-bottom: 6px;">${chips.join('')}</div>
                 <p class="subtitle">${st.running
-                    ? 'On your Xbox 360, open <strong>Quick Menu &rarr; Audio (Bluetooth Bridge) &amp; Video Stream</strong> and toggle Audio ON. Click <strong>Listen on PC / Bluetooth Output</strong> to route sound to your Bluetooth headphones/speakers.'
-                    : 'Click <strong>Start Receiver</strong> (or toggle Streaming ON from a paired Xbox 360 to auto-start).'
+                    ? 'Receiver active! On your Xbox 360, open <strong>[Start] &rarr; System &rarr; Audio &amp; Video Stream</strong> to stream sound &amp; live preview to this PC/Mac or OBS Studio.'
+                    : 'Toggle <strong>Audio Stream</strong>, <strong>Video Stream</strong>, or <strong>OBS Source</strong> ON — the receiver starts automatically.'
                 }</p>
             `;
 
@@ -3705,17 +3971,92 @@ class Central360 {
             if (btIpInput && !btIpInput.value.trim() && st.paired_xbox_ip) {
                 btIpInput.value = st.paired_xbox_ip;
             }
-            if (st.running && !this._streamStatusTimer) {
+            if ((st.running || this._audioPlayActive || this._videoFeedActive || this._obsStreamEnabled) && !this._streamStatusTimer) {
                 this._streamStatusTimer = setInterval(() => {
                     if (this.activeView === 'builder') this.loadStreamReceiverStatus();
                 }, 1000);
-            } else if (!st.running && this._streamStatusTimer) {
+            } else if (!st.running && !this._audioPlayActive && !this._videoFeedActive && !this._obsStreamEnabled && this._streamStatusTimer) {
                 clearInterval(this._streamStatusTimer);
                 this._streamStatusTimer = null;
             }
         } catch (err) {
             badge.textContent = 'Error';
             badge.className = 'dash-toolchain-badge missing';
+        }
+    }
+
+    async _maybeStopStreamReceiverIfIdle() {
+        if (this._audioPlayActive || this._videoFeedActive || this._obsStreamEnabled) return;
+        try {
+            await fetch('/api/stream/toggle', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: false }),
+            });
+            await this.loadStreamReceiverStatus();
+        } catch (_) {}
+    }
+
+    async autoFindXboxOnLan(sourceMode = 'ftp') {
+        const ftpFeedback = document.getElementById('targetFeedback');
+        const compOut = document.getElementById('companionActionOutput');
+        const btStatus = document.getElementById('btPadStatusText');
+        const btn = sourceMode === 'ftp'
+            ? document.getElementById('ftpAutoFindBtn')
+            : (sourceMode === 'btpad' ? document.getElementById('btPadAutoFindBtn') : document.getElementById('companionAutoFindXboxBtn'));
+        const origLabel = btn ? btn.textContent : '';
+        if (btn) { btn.disabled = true; btn.textContent = 'Scanning LAN...'; }
+        if (sourceMode === 'ftp' && ftpFeedback) ftpFeedback.textContent = 'Scanning your local network for Xbox 360 consoles (FTP 21/2121 & paired devices)...';
+        if (sourceMode === 'companion' && compOut) compOut.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Scanning your LAN for Xbox 360 consoles...</div>';
+        if (sourceMode === 'btpad' && btStatus) btStatus.textContent = 'Scanning LAN for Xbox 360...';
+
+        try {
+            const res = await fetch('/api/target/discover', { method: 'POST' });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Network scan failed');
+            const devices = data.devices || [];
+            if (devices.length === 0) {
+                const msg = `No Xbox 360 found on LAN (${data.scanned_hosts || 0} hosts checked). Make sure Ethernet/Wi-Fi is connected and 360Central/Aurora FTP is running on the console.`;
+                if (sourceMode === 'ftp' && ftpFeedback) ftpFeedback.textContent = msg;
+                if (sourceMode === 'companion' && compOut) compOut.innerHTML = `<div class="error-inline">${this.escapeHtml(msg)}</div>`;
+                if (sourceMode === 'btpad' && btStatus) btStatus.textContent = 'No Xbox 360 found on LAN — check Ethernet/Wi-Fi';
+                return;
+            }
+
+            const best = devices[0];
+            const ftpHostEl = document.getElementById('ftpHost');
+            const ftpPortEl = document.getElementById('ftpPort');
+            const btIpEl = document.getElementById('btPadXboxIp');
+            if (ftpHostEl && (sourceMode === 'ftp' || !ftpHostEl.value.trim() || ftpHostEl.value.trim() === '192.168.1.100')) {
+                ftpHostEl.value = best.ip;
+            }
+            if (ftpPortEl && sourceMode === 'ftp' && best.port) {
+                ftpPortEl.value = String(best.port);
+            }
+            if (btIpEl && (sourceMode === 'btpad' || !btIpEl.value.trim())) {
+                btIpEl.value = best.ip;
+            }
+
+            if (sourceMode === 'ftp' && ftpFeedback) {
+                ftpFeedback.textContent = `Found ${best.label} at ${best.ip}:${best.port}${devices.length > 1 ? ` (+${devices.length - 1} more)` : ''}! Click Connect to link.`;
+            }
+            if (sourceMode === 'btpad' && btStatus) {
+                btStatus.textContent = `Found ${best.label} (${best.ip}) — click Start BT Controller`;
+            }
+            if (sourceMode === 'companion' && compOut) {
+                compOut.innerHTML = `
+                    <div class="success-box">
+                        Found <strong>${devices.length}</strong> LAN device(s):
+                        ${devices.slice(0, 4).map(d => `<span class="badge ${d.is_xbox ? 'badge-accent' : 'badge-guest'}" style="margin-left:6px;">${this.escapeHtml(d.label)}: ${this.escapeHtml(d.ip)}:${d.port}</span>`).join('')}
+                    </div>
+                `;
+            }
+        } catch (err) {
+            if (sourceMode === 'ftp' && ftpFeedback) ftpFeedback.textContent = `Auto-Find failed: ${err.message}`;
+            if (sourceMode === 'companion' && compOut) compOut.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+            if (sourceMode === 'btpad' && btStatus) btStatus.textContent = `Auto-Find error: ${err.message}`;
+        } finally {
+            if (btn) { btn.disabled = false; btn.textContent = origLabel || 'Auto-Find Xbox'; }
         }
     }
 
@@ -3804,23 +4145,27 @@ class Central360 {
         }, 33);
     }
 
-    async toggleStreamReceiver() {
+    async toggleObsStreamSource() {
         const out = document.getElementById('streamRxOutput');
-        const nextEnabled = !(this.streamRxState && this.streamRxState.running);
+        const nextEnabled = !this._obsStreamEnabled;
         try {
-            const res = await fetch('/api/stream/toggle', {
+            const res = await fetch('/api/stream/obs/toggle', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ enabled: nextEnabled }),
+                body: JSON.stringify({
+                    enabled: nextEnabled,
+                    stop_receiver_if_idle: !nextEnabled && !this._audioPlayActive && !this._videoFeedActive,
+                }),
             });
             const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'Toggle failed');
-            if (!data.running) {
-                this.stopWebAudioPlayback();
-                this.hideStreamVideoFeed();
-            }
+            if (!res.ok) throw new Error(data.error || 'OBS source toggle failed');
+            this._obsStreamEnabled = Boolean(data.obs_enabled);
             await this.loadStreamReceiverStatus();
-            if (out) out.innerHTML = `<div class="success-box">Xbox 360 Stream Receiver ${data.running ? `listening on UDP ${data.audio_port} / TCP ${data.video_port}` : 'stopped'}.</div>`;
+            if (out) {
+                out.innerHTML = this._obsStreamEnabled
+                    ? `<div class="success-box">OBS Source enabled! Paste <code>${this.escapeHtml(data.obs_urls?.browser_source || '/obs/stream')}</code> into an OBS Browser Source (Video + Audio).</div>`
+                    : '<div class="success-box">OBS Source disabled.</div>';
+            }
         } catch (err) {
             if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
         }
@@ -3829,9 +4174,11 @@ class Central360 {
     async toggleWebAudioPlayback() {
         if (this._audioPlayActive) {
             this.stopWebAudioPlayback();
+            await this._maybeStopStreamReceiverIfIdle();
             return;
         }
         const btn = document.getElementById('streamListenAudioBtn');
+        const muteBtn = document.getElementById('streamMuteAudioBtn');
         const out = document.getElementById('streamRxOutput');
         try {
             if (!this.streamRxState || !this.streamRxState.running) {
@@ -3858,9 +4205,11 @@ class Central360 {
             this._audioAbort = new AbortController();
             this._audioPlayActive = true;
             if (btn) {
-                btn.textContent = 'Stop Listening';
+                btn.textContent = 'Audio Stream: ON';
                 btn.className = 'btn btn-sm btn-outline';
             }
+            if (muteBtn) muteBtn.style.display = 'inline-flex';
+            if (out) out.innerHTML = '<div class="success-box">Audio Stream ON — listening on UDP 36002 and routing live Xbox 360 audio to PC / Bluetooth output.</div>';
 
             const resp = await fetch('/api/stream/audio.pcm', { signal: this._audioAbort.signal });
             if (!resp.ok || !resp.body) throw new Error('Audio stream unavailable');
@@ -3917,10 +4266,12 @@ class Central360 {
         this._audioCtx = null;
         this._audioGain = null;
         const btn = document.getElementById('streamListenAudioBtn');
+        const muteBtn = document.getElementById('streamMuteAudioBtn');
         if (btn) {
-            btn.textContent = 'Listen on PC / Bluetooth Output';
+            btn.textContent = 'Audio Stream: OFF';
             btn.className = 'btn btn-sm btn-primary';
         }
+        if (muteBtn) muteBtn.style.display = 'none';
     }
 
     toggleWebAudioMute() {
@@ -3939,28 +4290,54 @@ class Central360 {
         }
     }
 
-    toggleStreamVideoFeed() {
+    async toggleStreamVideoFeed() {
         const wrap = document.getElementById('streamVideoWrap');
         const img = document.getElementById('streamVideoImg');
         const btn = document.getElementById('streamToggleVideoBtn');
+        const fsBtn = document.getElementById('streamFullscreenVideoBtn');
+        const out = document.getElementById('streamRxOutput');
         if (!wrap || !img) return;
-        const visible = wrap.style.display !== 'none';
+        const visible = Boolean(this._videoFeedActive) || wrap.style.display !== 'none';
         if (visible) {
             this.hideStreamVideoFeed();
+            await this._maybeStopStreamReceiverIfIdle();
+            if (out) out.innerHTML = '<div class="success-box">Video Stream turned OFF.</div>';
         } else {
+            if (!this.streamRxState || !this.streamRxState.running) {
+                try {
+                    await fetch('/api/stream/toggle', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ enabled: true }),
+                    });
+                    await this.loadStreamReceiverStatus();
+                } catch (_) {}
+            }
+            this._videoFeedActive = true;
             wrap.style.display = 'block';
             img.src = `/api/stream/video.mjpg?t=${Date.now()}`;
-            if (btn) btn.textContent = 'Hide Video Feed';
+            if (btn) {
+                btn.textContent = 'Video Stream: ON';
+                btn.className = 'btn btn-sm btn-outline';
+            }
+            if (fsBtn) fsBtn.style.display = 'inline-flex';
+            if (out) out.innerHTML = '<div class="success-box">Video Stream ON — listening on TCP 36003 for live Xbox 360 video frames.</div>';
         }
     }
 
     hideStreamVideoFeed() {
+        this._videoFeedActive = false;
         const wrap = document.getElementById('streamVideoWrap');
         const img = document.getElementById('streamVideoImg');
         const btn = document.getElementById('streamToggleVideoBtn');
+        const fsBtn = document.getElementById('streamFullscreenVideoBtn');
         if (wrap) wrap.style.display = 'none';
         if (img) img.removeAttribute('src');
-        if (btn) btn.textContent = 'Show Video Feed';
+        if (btn) {
+            btn.textContent = 'Video Stream: OFF';
+            btn.className = 'btn btn-sm btn-primary';
+        }
+        if (fsBtn) fsBtn.style.display = 'none';
     }
 
     async cleanSystemUpdates() {

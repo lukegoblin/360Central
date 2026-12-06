@@ -132,7 +132,8 @@ public:
         const LibraryDb& db,
         const std::vector<MountedDriveInfo>& drives,
         const ScanProgress& scan_progress,
-        const std::string& toast_message
+        const std::string& toast_message,
+        StreamBridgeClient* video_capture_client = NULL
     );
 #elif defined(__XSDK__)
     bool InitGraphics(uint32_t display_width, uint32_t display_height);
@@ -141,7 +142,8 @@ public:
         const LibraryDb& db,
         const std::vector<MountedDriveInfo>& drives,
         const ScanProgress& scan_progress,
-        const std::string& toast_message
+        const std::string& toast_message,
+        StreamBridgeClient* video_capture_client = NULL
     );
 #endif
 
@@ -520,6 +522,12 @@ private:
     void DrawText(float x, float y, const std::string& text, float scale, u32 color);
     void DrawTextCentered(float cx, float y, const std::string& text, float scale, u32 color);
     void DrawPill(float x, float y, const std::string& label, float scale, u32 bg_col, u32 fg_col);
+    float ScreenTextFactor() const;
+    void ComputeModalBox(float pref_w, float pref_h, float& out_x, float& out_y, float& out_w, float& out_h) const;
+    void DrawTextFitted(float x, float y, const std::string& text, float max_w, float scale, u32 color);
+    void DrawTextCenteredFitted(float cx, float y, const std::string& text, float max_w, float scale, u32 color);
+    void DrawPillFitted(float x, float y, const std::string& label, float max_w, float scale, u32 bg_col, u32 fg_col);
+    float DrawPillRightAligned(float right_x, float y, const std::string& label, float max_w, float scale, u32 bg_col, u32 fg_col);
     static u32 ConsoleAccentColor(const LibraryItem& it);
     static u32 ConsoleBannerColor(const LibraryItem& it);
     static u32 ConsoleSpineColor(const LibraryItem& it);
