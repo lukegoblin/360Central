@@ -480,7 +480,7 @@ bool ListDirectoryFast(const std::string& dir_path, std::vector<DirEntry>& out_e
         e.name = name;
         e.full_path = JoinPath(base, name);
         bool resolved_type = false;
-#if defined(DT_DIR) && defined(DT_REG)
+#if defined(_DIRENT_HAVE_D_TYPE) && defined(DT_DIR) && defined(DT_REG)
         if (ent->d_type == DT_DIR) {
             e.is_dir = true;
             resolved_type = true;

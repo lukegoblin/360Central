@@ -164,7 +164,7 @@ jobs:
             --cache-copy "" 2>&1 | tee /tmp/xsdk_build.log
           rc=${PIPESTATUS[0]}
           if [ "$rc" -ne 0 ]; then
-            tail -n 25 /tmp/xsdk_build.log | while IFS= read -r line; do
+            grep -E "error:|undefined reference" /tmp/xsdk_build.log | head -n 10 | while IFS= read -r line; do
               echo "::error::$line"
             done
             exit "$rc"

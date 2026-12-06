@@ -753,7 +753,7 @@ int main(int argc, char** argv) {
                 stream_client.SendUiNavTone(1);
             } else if (frame_in.btn_b) {
                 stream_client.SendUiNavTone(2);
-            } else if (frame_in.dpad_up || frame_in.dpad_down || frame_in.dpad_left || frame_in.dpad_right ||
+            } else if (frame_in.nav_up || frame_in.nav_down || frame_in.nav_left || frame_in.nav_right ||
                        frame_in.btn_lb || frame_in.btn_rb) {
                 stream_client.SendUiNavTone(0);
             }

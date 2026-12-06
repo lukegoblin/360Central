@@ -4,6 +4,7 @@
 #include "xex_xbe_parser.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <map>
 #include <set>
 
@@ -127,7 +128,7 @@ static std::string ResolveCachedCover(
     const CoverIndex* salvia_box2d_cov = NULL,
     const std::string& raw_filename_stem = ""
 ) {
-    static const char* kExts[] = { ".png", ".jpg", ".jpeg", ".bmp", ".dds" };
+    static const char* const kExts[] = { ".png", ".jpg", ".jpeg", ".bmp", ".dds" };
 
     if (!primary_cov.empty() || !global_cov.empty()) {
         std::vector<std::string> stems;
