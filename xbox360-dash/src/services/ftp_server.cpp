@@ -34,6 +34,7 @@ static inline void CloseFtpSocket(FtpSocket s) { if (s != INVALID_SOCKET) closes
 #include <sys/types.h>
 #include <unistd.h>
 #ifdef __XSDK__
+#include "xsdk/log.h"
 #include "xsdk/net.h"
 #endif
 typedef int       FtpSocket;
@@ -283,52 +284,112 @@ bool FtpServer::Start(const FtpServerConfig& cfg) {
     }
 
 #ifdef __XSDK__
-    {
-        uint32_t link = 0;
-        struct in_addr ip_check;
-        std::memset(&ip_check, 0, sizeof(ip_check));
-        if (xsdk_net_link(&link) != 0 || (link & XSDK_NET_LINK_ACTIVE) == 0 ||
-            xsdk_net_address(&ip_check) != 0 || ip_check.s_addr == 0) {
-            last_error_ = "No Ethernet/Wi-Fi connection — FTP will auto-start when connected";
-            return false;
-        }
-    }
-#endif
-
-    FtpSocket sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock == kInvalidSock) {
-        last_error_ = "Network offline (connect Ethernet or Wi-Fi to start FTP)";
+    struct in_addr ip_check;
+    std::memset(&ip_check, 0, sizeof(ip_check));
+    int addr_rc = xsdk_net_address(&ip_check);
+    uint32_t link_bits = 0;
+    int link_rc = xsdk_net_link(&link_bits);
+    if (addr_rc != 0 && addr_rc != EAGAIN && (link_rc != 0 || (link_bits & XSDK_NET_LINK_ACTIVE) == 0)) {
+        last_error_ = "No Ethernet/Wi-Fi connection — FTP will auto-start when connected";
         return false;
     }
-
-    int reuse = 1;
-    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-
-    sockaddr_in addr;
-    std::memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<u16>(config_.port));
-    if (config_.bind_ip.empty() || config_.bind_ip == "0.0.0.0") {
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else {
-#ifdef __XSDK__
-        if (inet_pton(AF_INET, config_.bind_ip.c_str(), &addr.sin_addr) != 1) {
-            addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        }
-#else
-        addr.sin_addr.s_addr = inet_addr(config_.bind_ip.c_str());
 #endif
+
+    // Try requested port first (default 21); if another plugin/daemon holds port 21, fall back to 2121 / 2122
+    int candidate_ports[3];
+    int candidate_count = 0;
+    candidate_ports[candidate_count++] = config_.port;
+    if (config_.port == 21) {
+        candidate_ports[candidate_count++] = 2121;
+        candidate_ports[candidate_count++] = 2122;
     }
 
-    if (bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        CloseFtpSocket(sock);
+    FtpSocket sock = kInvalidSock;
+    int last_bind_err = 0;
+    for (int pi = 0; pi < candidate_count; ++pi) {
+        int try_port = candidate_ports[pi];
+        FtpSocket cand = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (cand == kInvalidSock) {
+#if !defined(_XBOX) && !defined(_WIN32)
+            int serr = errno;
+            char ebuf[128];
+            C360_SNPRINTF(ebuf, sizeof(ebuf), "socket() failed (errno %d: %s)", serr, std::strerror(serr));
+            last_error_ = ebuf;
+#ifdef __XSDK__
+            xsdk_log_write("360Central FTP: %s", ebuf);
+#endif
+#else
+            last_error_ = "socket() failed — network stack not ready";
+#endif
+            return false;
+        }
+
+        int reuse = 1;
+        setsockopt(cand, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+        sockaddr_in addr;
+        std::memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<u16>(try_port));
+        if (config_.bind_ip.empty() || config_.bind_ip == "0.0.0.0") {
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        } else {
+#ifdef __XSDK__
+            if (inet_pton(AF_INET, config_.bind_ip.c_str(), &addr.sin_addr) != 1) {
+                addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            }
+#else
+            addr.sin_addr.s_addr = inet_addr(config_.bind_ip.c_str());
+#endif
+        }
+
+        bool bound_ok = (bind(cand, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+#ifdef __XSDK__
+        // Fallback: if INADDR_ANY bind fails on this console, retry binding directly to the console's LAN IPv4
+        if (!bound_ok && addr.sin_addr.s_addr == htonl(INADDR_ANY) && addr_rc == 0 && ip_check.s_addr != 0) {
+            addr.sin_addr.s_addr = ip_check.s_addr;
+            bound_ok = (bind(cand, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        }
+#endif
+        if (bound_ok) {
+            sock = cand;
+            break;
+        }
+#if !defined(_XBOX) && !defined(_WIN32)
+        last_bind_err = errno;
+#endif
+        CloseFtpSocket(cand);
+    }
+
+    if (sock == kInvalidSock) {
+#if !defined(_XBOX) && !defined(_WIN32)
+        char ebuf[160];
+        C360_SNPRINTF(ebuf, sizeof(ebuf), "bind() failed on port %d (errno %d: %s)",
+                      config_.port, last_bind_err, std::strerror(last_bind_err));
+        last_error_ = ebuf;
+#ifdef __XSDK__
+        xsdk_log_write("360Central FTP: %s", ebuf);
+#endif
+#else
+        (void)last_bind_err;
         last_error_ = "bind() failed on FTP port";
+#endif
         return false;
     }
 
     if (listen(sock, 8) != 0) {
-        CloseFtpSocket(sock);
+#if !defined(_XBOX) && !defined(_WIN32)
+        int lerr = errno;
+        char ebuf[128];
+        C360_SNPRINTF(ebuf, sizeof(ebuf), "listen() failed (errno %d: %s)", lerr, std::strerror(lerr));
+        last_error_ = ebuf;
+#ifdef __XSDK__
+        xsdk_log_write("360Central FTP: %s", ebuf);
+#endif
+#else
         last_error_ = "listen() failed";
+#endif
+        CloseFtpSocket(sock);
         return false;
     }
 

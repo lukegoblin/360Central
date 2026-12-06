@@ -62,7 +62,7 @@ DashboardUI::DashboardUI()
       retro_filter_(""),
       sort_mode_("title"),
       search_query_(""),
-      layout_(LAYOUT_BLADES),
+      layout_(LAYOUT_COVERFLOW),
       overlay_(OVERLAY_NONE),
       selected_index_(0),
       detail_btn_index_(0),
@@ -164,8 +164,8 @@ int DashboardUI::QuickMenuCatItemCount(int cat) const {
 
 void DashboardUI::ApplySettings(const DashboardSettings& settings) {
     if (settings.layout_mode == "grid") layout_ = LAYOUT_GRID;
-    else if (settings.layout_mode == "coverflow") layout_ = LAYOUT_COVERFLOW;
-    else layout_ = LAYOUT_BLADES;
+    else if (settings.layout_mode == "blades") layout_ = LAYOUT_BLADES;
+    else layout_ = LAYOUT_COVERFLOW;
     sort_mode_ = settings.sort_mode.empty() ? std::string("title") : settings.sort_mode;
     salvia_auto_resume_ = settings.salvia_auto_resume;
     welcome_seen_ = settings.welcome_seen;
@@ -397,7 +397,8 @@ void DashboardUI::SetSystemTelemetry(
     int ftp_port,
     const std::string& ftp_user,
     int ftp_clients,
-    u64 ftp_bytes
+    u64 ftp_bytes,
+    const std::string& ftp_error
 ) {
     telemetry_ = telemetry;
     fan_policy_ = fan_policy;
@@ -406,6 +407,7 @@ void DashboardUI::SetSystemTelemetry(
     ftp_user_ = ftp_user;
     ftp_clients_ = ftp_clients;
     ftp_bytes_ = ftp_bytes;
+    ftp_error_ = ftp_error;
 }
 
 void DashboardUI::BindServices(
@@ -713,9 +715,9 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
         return act;
     }
 
-    // 0. Interactive 5-Step New-User Walkthrough Tour (moves live through dashboard regions)
+    // 0. Concise 4-Step New-User Walkthrough Tour (spotlights live dashboard regions)
     if (overlay_ == OVERLAY_WELCOME_GUIDE) {
-        static const int kTourSteps = 5;
+        static const int kTourSteps = 4;
         if (in.btn_b || in.btn_back) {
             overlay_ = OVERLAY_NONE;
             if (!welcome_seen_) {
@@ -3587,7 +3589,9 @@ void DashboardUI::RenderSystemHardware() {
         C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : RUNNING  (ftp://%s:%d, user %s)",
                       telemetry_.ip_address.c_str(), ftp_port_, ftp_user_.c_str());
     } else if (!network_online_) {
-        C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : WAITING FOR ETHERNET / WI-FI (Auto-starts online)");
+        C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : WAITING FOR ETHERNET / WI-FI");
+    } else if (!ftp_error_.empty()) {
+        C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : STOPPED (%s) — [A] Retry", ftp_error_.c_str());
     } else {
         C360_SNPRINTF(buf, sizeof(buf), "Built-in FTP Server    : STOPPED  (press A to start on port %d)", ftp_port_);
     }
@@ -3598,7 +3602,7 @@ void DashboardUI::RenderSystemHardware() {
         bool sel = (i == hw_menu_index_);
         DrawRect(mx + 24.0f, iy, mw - 48.0f, 42.0f, sel ? kColAccentSoft : kColBgElevated);
         if (sel) DrawRect(mx + 24.0f, iy, 4.0f, 42.0f, kColAccent);
-        DrawText(mx + 40.0f, iy + 13.0f, rows[i], 1.55f, sel ? kColTextPrimary : kColTextMuted);
+        DrawText(mx + 40.0f, iy + 13.0f, BitmapFont::Truncate(rows[i], mw - 80.0f, 1.48f), 1.48f, sel ? kColTextPrimary : kColTextMuted);
     }
 
     DrawText(mx + 26.0f, my + mh - 36.0f,
@@ -3628,7 +3632,7 @@ void DashboardUI::RenderLaunchIniEditor() {
     std::string p1 = launch_ini_->GetPlugin(1);
     rows[1]  = "plugin1          : " + (p1.empty() ? std::string("(none — press A for hidmouse.xex)") : p1);
     rows[2]  = std::string("liveblock        : ") + (launch_ini_->LiveBlock()   ? "true  (Anti-Ban ON)" : "FALSE (BAN RISK!)");
-    rows[3]  = std::string("livestrong       : ") + (launch_ini_->LiveStrong()  ? "true  (Telemetry Blocked)" : "FALSE (BAN RISK!)");
+    rows[3]  = std::string("livestrong       : ") + (launch_ini_->LiveStrong()  ? "true  (Blocks Online Covers/LiNK!)" : "false (Recommended - Covers & LiNK ON)");
     rows[4]  = std::string("noupdater        : ") + (launch_ini_->NoUpdater()   ? "true  (Updates Blocked)" : "FALSE (BRICK/UPDATE RISK!)");
     rows[5]  = std::string("xhttp            : ") + (launch_ini_->XHttp()       ? "true  (Allows XboxUnity/Homebrew HTTP)" : "false");
     rows[6]  = std::string("contpatch        : ") + (launch_ini_->ContPatch()   ? "true  (DLC & Content Patch)" : "false");
@@ -3648,7 +3652,6 @@ void DashboardUI::RenderLaunchIniEditor() {
         float iy = my + 84.0f + r * 43.0f;
         bool sel = (i == launch_ini_index_);
         bool is_danger = (i == 2 && !launch_ini_->LiveBlock()) ||
-                         (i == 3 && !launch_ini_->LiveStrong()) ||
                          (i == 4 && !launch_ini_->NoUpdater());
         u32 bg = sel ? (i == 14 ? kColXboxGreen : (is_danger ? 0xFF5A1D1D : kColAccentSoft)) : kColBgElevated;
         u32 fg = sel ? (i == 14 ? kColBgPrimary : kColTextPrimary) : (is_danger ? kColDanger : kColTextMuted);
@@ -3745,109 +3748,87 @@ void DashboardUI::RenderConsoleFilters(const LibraryDb& db) {
 }
 
 void DashboardUI::RenderWelcomeGuide(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives) {
-    // Interactive 5-Step Guided Tour that spotlights live dashboard regions (just like desktop Quick Start!)
-    static const int kTotalSteps = 5;
+    (void)db;
+    (void)drives;
+    // Clean, concise 4-Step Guided Tour (every line sized well inside the box so ZERO ellipses appear!)
+    static const int kTotalSteps = 4;
     int step = welcome_step_;
     if (step < 0) step = 0;
     if (step >= kTotalSteps) step = kTotalSteps - 1;
 
-    // Subtle dimming scrim leaving the spotlighted live area crystal clear
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, 0x8806090Fu);
 
-    // Draw live region spotlight ring matching the current tour step!
-    if (step == 1) {
-        // Spotlight: Main game browsing stage (Blades / 3D Boxes / Grid)
+    // Highlight the live dashboard region for each step
+    if (step == 0) {
         DrawRectOutline(32.0f, 106.0f, 1216.0f, 556.0f, 4.0f, kColXboxGreen);
-    } else if (step == 2) {
-        // Spotlight: Top Per-Console Filter Bar & [Y] Filter Consoles button
+    } else if (step == 1) {
         DrawRectOutline(32.0f, 56.0f, 1216.0f, 46.0f, 4.0f, kColAccent);
-    } else if (step == 3) {
-        // Spotlight: Top-Right Status Bar (Live CPU Temp, Online Covers, FTP)
+    } else if (step == 2) {
         DrawRectOutline(750.0f, 4.0f, 500.0f, 52.0f, 4.0f, kColAccent);
-    } else if (step == 4) {
-        // Spotlight: Bottom action bar & System Menu entry
+    } else {
         DrawRectOutline(32.0f, 670.0f, 1216.0f, 48.0f, 4.0f, 0xFFA371F7u);
     }
 
-    // Position the tour card cleanly so it never hides the spotlighted area
     const float cw = 820.0f;
-    const float ch = 330.0f;
+    const float ch = 326.0f;
     const float cx = (1280.0f - cw) * 0.5f;
-    const float cy = (step == 2 || step == 3) ? 180.0f : ((step == 4) ? 190.0f : 205.0f);
+    const float cy = (step == 1 || step == 2) ? 182.0f : 196.0f;
 
     DrawRect(cx, cy, cw, ch, kColBgSecondary);
     DrawRectOutline(cx, cy, cw, ch, 2.0f, kColXboxGreen);
     DrawRect(cx, cy, cw, 5.0f, kColXboxGreen);
 
     // Step indicator pill + progress dots
-    char step_badge[48];
+    char step_badge[32];
     C360_SNPRINTF(step_badge, sizeof(step_badge), "STEP %d OF %d", step + 1, kTotalSteps);
     DrawPill(cx + 28.0f, cy + 20.0f, step_badge, 1.3f, kColAccentSoft, kColAccent);
 
     for (int d = 0; d < kTotalSteps; ++d) {
-        float dx = cx + cw - 150.0f + d * 24.0f;
+        float dx = cx + cw - 126.0f + d * 24.0f;
         DrawRect(dx, cy + 26.0f, 16.0f, 8.0f, (d == step) ? kColXboxGreen : kColBgElevated);
     }
 
-    // Step content (every line strictly truncated to cw - 64 so ZERO text ever escapes!)
     const float tx = cx + 32.0f;
     const float max_w = cw - 64.0f;
-    std::string title;
-    std::string line1, line2, line3, highlight;
+    std::string title, line1, line2, line3, highlight;
 
     if (step == 0) {
-        int avail_drives = 0;
-        for (size_t i = 0; i < drives.size(); ++i) {
-            if (drives[i].available && ToLowerAscii(drives[i].mount_name) != "hddx:") ++avail_drives;
-        }
-        char st_line[160];
-        C360_SNPRINTF(st_line, sizeof(st_line),
-                      "Storage: %d drive(s)  |  Games: %u  |  Fans: Stock Auto  |  %s",
-                      avail_drives,
-                      static_cast<unsigned int>(db.Items().size()),
-                      network_online_ ? "Online" : "Offline");
-        title = "Welcome to 360Central for Xbox 360!";
-        line1 = "Your unified launcher for Xbox 360, XBLA, Original Xbox, and 40+ Retro systems.";
-        line2 = "Your console's quiet Stock Auto fan curve is active so it stays cool & quiet.";
-        line3 = "Let's take a quick 30-second tour of the dashboard right on screen.";
-        highlight = st_line;
+        title = "Welcome to 360Central!";
+        line1 = "Spin your 3D game boxes with D-Pad or Left Stick.";
+        line2 = "Press [A] to play Xbox 360, OG Xbox, or Retro games.";
+        line3 = "Press [X] on any game for Updates, DLC & Favorites.";
+        highlight = "Retro ROMs boot straight into gameplay via Salvia 360.";
     } else if (step == 1) {
-        title = "Browse & Launch Your Games (Blades, 3D Boxes, or Grid)";
-        line1 = "Use D-Pad or Left Stick to pick a game, then press [A] to play immediately.";
-        line2 = "Press [X] on any game for Details: Favorites, Title Updates, DLC, and Cheats.";
-        line3 = "Switch anytime between Classic Blades, 3D Rotating Boxes, and Box Grid in [Start].";
-        highlight = "Tip: Retro ROMs launch straight into gameplay via Salvia 360 Direct-Boot!";
+        title = "Console Filters & Quick Search";
+        line1 = "Tap [LB] or [RB] to hop between individual consoles.";
+        line2 = "Press [Y] to check any mix of systems or search.";
+        line3 = "Use [LT] / [RT] to jump A-Z across your library.";
+        highlight = "Xbox 360, N64, SNES, PS1 & more each get their own filter.";
     } else if (step == 2) {
-        title = "Filter by Specific Console & Instant Search";
-        line1 = "Look at the highlighted bar above: tap [LB] / [RB] to hop between consoles.";
-        line2 = "Press [Y] anytime to open Console Checkboxes and check any mix of systems.";
-        line3 = "Use [LT] / [RT] to jump alphabetically (A-Z) across large libraries.";
-        highlight = "No generic Retro bucket — Xbox 360, N64, SNES, PS1, GBA each have their own filter!";
-    } else if (step == 3) {
-        title = "Automatic Online Covers, Built-In FTP & PC Streaming";
-        line1 = "The moment Ethernet or Wi-Fi connects, 360Central downloads cover art over HTTPS.";
-        line2 = "Built-in FTP auto-starts when online so you can copy games from your PC/Mac.";
-        line3 = "Stream Xbox audio to PC Bluetooth headphones, view live video, or use a PC BT pad!";
+        title = "Auto Covers, Built-In FTP & PC Link";
+        line1 = "Connect Ethernet or Wi-Fi for automatic cover art.";
+        line2 = "Built-in FTP auto-starts online for PC game transfers.";
+        line3 = "Stream Xbox audio to PC Bluetooth or use a PC pad.";
         highlight = network_online_
-            ? ("Online now! IP: " + telemetry_.ip_address + "  (Covers & FTP ready)")
-            : "Currently offline — plug in Ethernet or connect Wi-Fi anytime to auto-enable.";
+            ? ("Online now (" + telemetry_.ip_address + ") - Covers & FTP ready.")
+            : "Plug in Ethernet or Wi-Fi anytime to auto-connect.";
     } else {
-        title = "System Menu, LiNK Multiplayer & Ready to Play!";
-        line1 = "Press [Start] or [Back] anytime for Themes, Temps/Fan, File Manager & launch.ini.";
-        line2 = "Open LiNK / XLink Kai to play System Link multiplayer online without Xbox Live.";
-        line3 = "Hold [Start + Back] briefly to exit back to the stock Xbox System Dashboard.";
-        highlight = "You can replay this tour anytime from [Start] -> View & Filters -> Quick Start Guide.";
+        title = "Where to Find More";
+        line1 = "Press [Start] for Layouts, Themes, FTP & Fan stats.";
+        line2 = "[Start] -> Online & PC: LiNK multiplayer & PC pairing.";
+        line3 = "[Start] -> System: File Manager & launch.ini safety.";
+        highlight = "Replay this guide anytime in [Start] -> View & Filters.";
     }
 
-    DrawText(tx, cy + 64.0f, BitmapFont::Truncate(title, max_w, 1.85f), 1.85f, kColTextPrimary);
-    DrawText(tx, cy + 108.0f, BitmapFont::Truncate(line1, max_w, 1.32f), 1.32f, 0xFFC9D1D9);
-    DrawText(tx, cy + 138.0f, BitmapFont::Truncate(line2, max_w, 1.32f), 1.32f, 0xFFC9D1D9);
-    DrawText(tx, cy + 168.0f, BitmapFont::Truncate(line3, max_w, 1.32f), 1.32f, 0xFFC9D1D9);
+    DrawText(tx, cy + 62.0f, BitmapFont::Truncate(title, max_w, 1.85f), 1.85f, kColTextPrimary);
+    DrawText(tx, cy + 108.0f, BitmapFont::Truncate(line1, max_w, 1.38f), 1.38f, 0xFFC9D1D9);
+    DrawText(tx, cy + 138.0f, BitmapFont::Truncate(line2, max_w, 1.38f), 1.38f, 0xFFC9D1D9);
+    DrawText(tx, cy + 168.0f, BitmapFont::Truncate(line3, max_w, 1.38f), 1.38f, 0xFFC9D1D9);
 
     // Highlight callout box
-    DrawRect(tx, cy + 206.0f, max_w, 40.0f, kColBgPrimary);
-    DrawRect(tx, cy + 206.0f, 4.0f, 40.0f, kColXboxGreen);
-    DrawText(tx + 14.0f, cy + 219.0f, BitmapFont::Truncate(highlight, max_w - 28.0f, 1.28f), 1.28f, kColXboxGreen);
+    DrawRect(tx, cy + 206.0f, max_w, 38.0f, kColBgPrimary);
+    DrawRect(tx, cy + 206.0f, 4.0f, 38.0f, kColXboxGreen);
+    DrawText(tx + 14.0f, cy + 218.0f, BitmapFont::Truncate(highlight, max_w - 28.0f, 1.32f), 1.32f, kColXboxGreen);
 
     // Navigation buttons at bottom of tour card
     const float by = cy + ch - 56.0f;
@@ -3861,7 +3842,7 @@ void DashboardUI::RenderWelcomeGuide(const LibraryDb& db, const std::vector<Moun
     const float next_w = 220.0f;
     DrawRect(cx + cw - 32.0f - next_w, by, next_w, 38.0f, kColXboxGreen);
     DrawTextCentered(cx + cw - 32.0f - next_w * 0.5f, by + 12.0f,
-                     (step + 1 < kTotalSteps) ? "[A] Next Step" : "[A] Start Playing!",
+                     (step + 1 < kTotalSteps) ? "[A] Next" : "[A] Start Playing!",
                      1.42f, kColBgPrimary);
 }
 

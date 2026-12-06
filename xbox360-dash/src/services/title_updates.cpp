@@ -34,6 +34,8 @@ typedef SOCKET c360_http_sock_t;
 #include <curl/curl.h>
 #endif
 #ifdef __XSDK__
+#include <errno.h>
+#include "xsdk/log.h"
 #include "xsdk/net.h"
 #endif
 typedef int c360_http_sock_t;
@@ -250,7 +252,8 @@ static size_t C360CurlWriteCb(char* ptr, size_t size, size_t nmemb, void* userda
 static int C360CurlSockOptCb(void* userdata, curl_socket_t fd, curlsocktype purpose) {
     (void)userdata;
     (void)purpose;
-    const int rcv = 256 * 1024;
+    // XAM caps per-socket SO_RCVBUF at 255 KB (xsdk docs/GUIDE.md)
+    const int rcv = 255 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
     return CURL_SOCKOPT_OK;
 }
@@ -271,16 +274,13 @@ void InitHttpSubsystem() {
 
 bool IsNetworkOnline() {
 #ifdef __XSDK__
-    uint32_t link = 0;
-    if (xsdk_net_link(&link) != 0 || (link & XSDK_NET_LINK_ACTIVE) == 0) {
-        return false;
-    }
     struct in_addr addr;
     std::memset(&addr, 0, sizeof(addr));
-    if (xsdk_net_address(&addr) != 0 || addr.s_addr == 0) {
-        return false;
+    int addr_rc = xsdk_net_address(&addr);
+    if (addr_rc == 0 && addr.s_addr != 0) {
+        return true;
     }
-    return true;
+    return false;
 #else
     return true;
 #endif
@@ -314,14 +314,16 @@ bool HttpGetBytes(
     char err_buf[CURL_ERROR_SIZE];
     err_buf[0] = '\0';
 
-    long tout_ms = (timeout_ms > 500) ? static_cast<long>(timeout_ms) : 10000L;
+    long tout_ms = (timeout_ms > 500) ? static_cast<long>(timeout_ms) : 12000L;
+    long conn_ms = (tout_ms < 12000L) ? 12000L : tout_ms;
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "360Central-Xbox360/0.5");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "360Central-Xbox360/0.7");
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, tout_ms);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, tout_ms * 2L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, conn_ms);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, conn_ms + tout_ms);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, C360CurlWriteCb);
@@ -342,9 +344,11 @@ bool HttpGetBytes(
     }
     if (res != CURLE_OK) {
         out_body.clear();
-        if (out_error) {
-            *out_error = err_buf[0] ? std::string(err_buf) : std::string(curl_easy_strerror(res));
-        }
+        std::string emsg = err_buf[0] ? std::string(err_buf) : std::string(curl_easy_strerror(res));
+#ifdef __XSDK__
+        xsdk_log_write("360Central HTTP fail (%d): %s -> %s", static_cast<int>(res), url.c_str(), emsg.c_str());
+#endif
+        if (out_error) *out_error = emsg;
         return false;
     }
     if (http_code < 200 || http_code >= 300) {

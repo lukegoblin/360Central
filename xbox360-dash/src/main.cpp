@@ -517,7 +517,8 @@ int main(int argc, char** argv) {
     ui.SetSystemTelemetry(
         telemetry, hw_monitor.GetFanPolicy(),
         ftp_server.IsRunning(), ftp_server.BoundPort() > 0 ? ftp_server.BoundPort() : ftp_cfg.port,
-        ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred()
+        ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred(),
+        ftp_server.LastError()
     );
     ui.SetCompanionState(
         companion_status,
@@ -569,6 +570,7 @@ int main(int argc, char** argv) {
     std::string last_focused_scrape_id;
     bool was_online = c360::IsNetworkOnline();
     bool prev_guide_open = false;
+    int ftp_boot_retries = 0;
 
     for (;;) {
         // Check network link every ~2 seconds (120 frames): the instant Ethernet/Wi-Fi connects,
@@ -576,7 +578,11 @@ int main(int argc, char** argv) {
         if ((loop_frame % 120) == 0) {
             bool now_online = c360::IsNetworkOnline();
             ui.SetNetworkOnline(now_online);
+            if (!now_online) {
+                ftp_boot_retries = 0;
+            }
             if (now_online && !was_online) {
+                ftp_boot_retries = 0;
                 if (settings.ftp_enabled && !ftp_server.IsRunning()) {
                     ftp_server.SetMountsFromDrives(drives);
                     ftp_server.Start(ftp_cfg);
@@ -596,10 +602,27 @@ int main(int argc, char** argv) {
                 ui.SetSystemTelemetry(
                     telemetry, hw_monitor.GetFanPolicy(),
                     ftp_server.IsRunning(), ftp_server.BoundPort() > 0 ? ftp_server.BoundPort() : ftp_cfg.port,
-                    ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred()
+                    ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred(),
+                    ftp_server.LastError()
                 );
                 toast_msg = "Network connected! Downloading covers & FTP active (" + telemetry.ip_address + ")";
                 toast_timer = 240;
+            } else if (now_online && settings.ftp_enabled && !ftp_server.IsRunning() && ftp_boot_retries < 6) {
+                // Retry FTP if boot-time DHCP was still settling (ADDRESS_PENDING) when Start() first ran
+                ++ftp_boot_retries;
+                ftp_server.SetMountsFromDrives(drives);
+                if (ftp_server.Start(ftp_cfg)) {
+                    telemetry = hw_monitor.Poll();
+                }
+                ui.SetSystemTelemetry(
+                    telemetry, hw_monitor.GetFanPolicy(),
+                    ftp_server.IsRunning(), ftp_server.BoundPort() > 0 ? ftp_server.BoundPort() : ftp_cfg.port,
+                    ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred(),
+                    ftp_server.LastError()
+                );
+            }
+            if (now_online && !remote_pad.IsListening()) {
+                remote_pad.Start(c360::kStreamDefaultPadUdpPort);
             }
             was_online = now_online;
         }
@@ -610,7 +633,8 @@ int main(int argc, char** argv) {
             ui.SetSystemTelemetry(
                 telemetry, hw_monitor.GetFanPolicy(),
                 ftp_server.IsRunning(), ftp_server.BoundPort() > 0 ? ftp_server.BoundPort() : ftp_cfg.port,
-                ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred()
+                ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred(),
+                ftp_server.LastError()
             );
         }
 
@@ -729,7 +753,8 @@ int main(int argc, char** argv) {
             ui.SetSystemTelemetry(
                 telemetry, hw_monitor.GetFanPolicy(),
                 ftp_server.IsRunning(), ftp_server.BoundPort() > 0 ? ftp_server.BoundPort() : ftp_cfg.port,
-                ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred()
+                ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred(),
+                ftp_server.LastError()
             );
         } else if (act.type == c360::ACTION_TOGGLE_FTP) {
             if (ftp_server.IsRunning()) {
@@ -753,7 +778,8 @@ int main(int argc, char** argv) {
             ui.SetSystemTelemetry(
                 telemetry, hw_monitor.GetFanPolicy(),
                 ftp_server.IsRunning(), ftp_server.BoundPort() > 0 ? ftp_server.BoundPort() : ftp_cfg.port,
-                ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred()
+                ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred(),
+                ftp_server.LastError()
             );
         } else if (act.type == c360::ACTION_SAVE_LAUNCH_INI) {
             std::string bak_path;
@@ -799,7 +825,9 @@ int main(int argc, char** argv) {
                 asset_scraper.ResetFailed();
                 const c360::LibraryItem* one = library.FindById(act.item_id);
                 if (one && asset_scraper.PrioritizeCover(*one)) {
-                    toast_msg = "Downloading cover online for " + one->title + "...";
+                    toast_msg = launch_ini.LiveStrong()
+                        ? ("Downloading cover for " + one->title + " (Tip: set livestrong=false in launch.ini if blocked)")
+                        : ("Downloading cover online for " + one->title + "...");
                 } else {
                     toast_msg = "Cover already cached locally.";
                 }
@@ -807,15 +835,20 @@ int main(int argc, char** argv) {
                 asset_scraper.ResetFailed();
                 size_t enq = asset_scraper.EnqueueMissingCovers(library.Items(), 256);
                 if (enq > 0) {
-                    char sbuf[112];
-                    C360_SNPRINTF(sbuf, sizeof(sbuf), "Downloading %u missing cover(s) online in background...",
-                                  static_cast<unsigned int>(enq));
+                    char sbuf[144];
+                    if (launch_ini.LiveStrong()) {
+                        C360_SNPRINTF(sbuf, sizeof(sbuf), "Downloading %u cover(s)... (Tip: set livestrong=false in launch.ini if blocked)",
+                                      static_cast<unsigned int>(enq));
+                    } else {
+                        C360_SNPRINTF(sbuf, sizeof(sbuf), "Downloading %u missing cover(s) online in background...",
+                                      static_cast<unsigned int>(enq));
+                    }
                     toast_msg = sbuf;
                 } else {
                     toast_msg = "All covers are already downloaded!";
                 }
             }
-            toast_timer = 210;
+            toast_timer = 240;
         } else if (act.type == c360::ACTION_ADD_SCAN_PATH_OSK) {
             std::string new_path;
             if (PromptXboxKeyboard("Add Custom Scan Path", "Enter folder path (e.g. Usb0:\\MyGames):", "Usb0:\\", new_path) && !new_path.empty()) {
@@ -1543,11 +1576,11 @@ int main(int argc, char** argv) {
                   << "\n";
     }
 
-    // Exercise UI controller state machine: 5-step welcome tour, console filter checkboxes, layout toggle
+    // Exercise UI controller state machine: 4-step welcome tour, console filter checkboxes, layout toggle
     {
         ui.OpenOverlay(c360::OVERLAY_WELCOME_GUIDE);
         c360::DashboardAction wact;
-        for (int step = 0; step < 5; ++step) {
+        for (int step = 0; step < 4; ++step) {
             c360::InputFrame win;
             win.btn_a = true;
             wact = ui.Update(win, reloaded);

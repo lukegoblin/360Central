@@ -29,9 +29,11 @@ struct TextureCache::AsyncDecoder {
         std::string cover_path;
         std::string launch_path;
         bool has_embedded_icon;
+        bool is_xbox_cover;
     };
     struct Decoded {
         std::string item_id;
+        std::string loaded_path;
         std::vector<u32> argb;
         int width;
         int height;
@@ -103,6 +105,7 @@ struct TextureCache::AsyncDecoder {
 
             Decoded out;
             out.item_id = job.item_id;
+            out.loaded_path = job.cover_path;
             std::vector<u8> img_bytes;
             bool loaded_bytes = false;
             if (!job.cover_path.empty() && FileExists(job.cover_path)) {
@@ -120,7 +123,22 @@ struct TextureCache::AsyncDecoder {
                     &src_w, &src_h, &comp, 4
                 );
                 if (rgba && src_w > 0 && src_h > 0) {
-                    int dst_w = src_w;
+                    // XboxUnity full-wrap DVD sleeves are 900x600 / 180x120 (aspect ~1.50 = [back|spine|front]).
+                    // Automatically crop the right 47.4% (front box art) so 3D disc cases look crisp and authentic!
+                    int crop_x0 = 0;
+                    int crop_w = src_w;
+                    float src_aspect = static_cast<float>(src_w) / static_cast<float>(src_h);
+                    if (job.is_xbox_cover && src_w >= 160 && src_h >= 100 &&
+                        src_aspect >= 1.40f && src_aspect <= 1.65f) {
+                        crop_x0 = (src_w * 526) / 1000;
+                        crop_w = src_w - crop_x0;
+                        if (crop_w < 32) {
+                            crop_x0 = 0;
+                            crop_w = src_w;
+                        }
+                    }
+
+                    int dst_w = crop_w;
                     int dst_h = src_h;
                     const int kMaxDim = 320;
                     if (dst_w > kMaxDim || dst_h > kMaxDim) {
@@ -142,7 +160,7 @@ struct TextureCache::AsyncDecoder {
                         const unsigned char* src_row = rgba + static_cast<size_t>(sy) * static_cast<size_t>(src_w) * 4;
                         u32* dst_row = &out.argb[static_cast<size_t>(y) * static_cast<size_t>(dst_w)];
                         for (int x = 0; x < dst_w; ++x) {
-                            int sx = (x * src_w) / dst_w;
+                            int sx = crop_x0 + (x * crop_w) / dst_w;
                             const unsigned char* p = src_row + static_cast<size_t>(sx) * 4;
                             dst_row[x] = (static_cast<u32>(p[3]) << 24) |
                                          (static_cast<u32>(p[0]) << 16) |
@@ -254,6 +272,7 @@ void TextureCache::DrainReadyUploads() {
 
     Entry e;
     e.last_used_frame = frame_counter_;
+    e.loaded_path = dec.loaded_path;
     if (!dec.failed && dec.width > 0 && dec.height > 0 && !dec.argb.empty()) {
         XsdkTexture* tex = new XsdkTexture();
         std::memset(tex, 0, sizeof(*tex));
@@ -447,6 +466,7 @@ TextureHandle TextureCache::GetOrLoadCover(const LibraryItem& item) {
 
     Entry e;
     e.last_used_frame = frame_counter_;
+    e.loaded_path = item.cover_path;
 
     if (loaded_bytes && !img_bytes.empty()) {
         D3DXIMAGE_INFO info;
@@ -491,8 +511,12 @@ TextureHandle TextureCache::GetOrLoadCover(const LibraryItem& item) {
 TextureHandle TextureCache::GetOrLoadCover(const LibraryItem& item) {
     std::map<std::string, Entry>::iterator found = entries_.find(item.id);
     if (found != entries_.end()) {
-        found->second.last_used_frame = frame_counter_;
-        return found->second.texture;
+        // If cover_path just became available (from background scrape or scan), reload automatically!
+        bool path_upgraded = !item.cover_path.empty() && (found->second.loaded_path != item.cover_path);
+        if (!path_upgraded) {
+            found->second.last_used_frame = frame_counter_;
+            return found->second.texture;
+        }
     }
 
     // Zero-stall async path: enqueue file read + stbi decode onto background thread 3
@@ -509,11 +533,12 @@ TextureHandle TextureCache::GetOrLoadCover(const LibraryItem& item) {
         job.cover_path = item.cover_path;
         job.launch_path = item.launch_path;
         job.has_embedded_icon = item.has_embedded_icon;
+        job.is_xbox_cover = (item.category == CAT_XBOX360 || item.category == CAT_XBLA || item.category == CAT_XBOX_OG);
         decoder_->queued_ids.insert(item.id);
         decoder_->pending.push_back(job);
     }
     pthread_mutex_unlock(&decoder_->lock);
-    return NULL;
+    return (found != entries_.end()) ? found->second.texture : NULL;
 }
 #else
 bool TextureCache::SimulateLoadCover(const LibraryItem& item) {
@@ -527,6 +552,7 @@ bool TextureCache::SimulateLoadCover(const LibraryItem& item) {
 
     Entry e;
     e.last_used_frame = frame_counter_;
+    e.loaded_path = item.cover_path;
     std::vector<u8> bytes;
     bool ok = false;
     if (!item.cover_path.empty() && FileExists(item.cover_path)) {

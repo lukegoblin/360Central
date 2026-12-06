@@ -52,9 +52,9 @@ bool LaunchIniDocument::Load(const std::string& path) {
             "; plugin1 = Usb:\\Apps\\Salvia\\plugins\\hidmouse.xex\n"
             "\n"
             "[Settings]\n"
-            "; Perfected Xbox Live anti-ban protection\n"
+            "; Perfected Xbox Live anti-ban protection (livestrong=false enables online covers & LiNK)\n"
             "liveblock = true\n"
-            "livestrong = true\n"
+            "livestrong = false\n"
             "noupdater = true\n"
             "signnotice = true\n"
             "xhttp = true\n"
@@ -266,20 +266,22 @@ void LaunchIniDocument::SetPlugin(int slot_1_to_5, const std::string& path) {
 
 LiveSafetyReport LaunchIniDocument::EvaluateLiveSafety() const {
     LiveSafetyReport rep;
-    // Strict: treat missing key on a loaded launch.ini as NOT explicitly hardened!
+    // liveblock + noupdater keep Xbox Live & updates 100% blocked; livestrong=false is recommended
+    // so XboxUnity/Libretro covers, Title Updates & LiNK work over Ethernet/Wi-Fi.
     rep.liveblock_ok  = GetBool("Settings", "liveblock", false);
     rep.livestrong_ok = GetBool("Settings", "livestrong", false);
     rep.noupdater_ok  = GetBool("Settings", "noupdater", false);
-    rep.is_safe = (rep.liveblock_ok && rep.livestrong_ok && rep.noupdater_ok);
+    rep.is_safe = (rep.liveblock_ok && rep.noupdater_ok);
 
     if (rep.is_safe) {
         rep.badge_text = "LIVE BLOCKED";
-        rep.summary = "Anti-Ban Active: liveblock=true, livestrong=true, noupdater=true.";
+        rep.summary = rep.livestrong_ok
+            ? "Anti-Ban Active (Note: set livestrong=false if online covers are blocked)."
+            : "Anti-Ban Active: liveblock=true, noupdater=true (Online Covers & LiNK ready).";
     } else {
         rep.badge_text = "LIVE UNBLOCKED!";
         std::string missing;
         if (!rep.liveblock_ok)  missing += "liveblock ";
-        if (!rep.livestrong_ok) missing += "livestrong ";
         if (!rep.noupdater_ok)  missing += "noupdater ";
         rep.summary = "BAN RISK! Disabled/missing in launch.ini: " + TrimAscii(missing) + "— press [Y] to Harden!";
     }
@@ -287,9 +289,9 @@ LiveSafetyReport LaunchIniDocument::EvaluateLiveSafety() const {
 }
 
 void LaunchIniDocument::ApplyHardenedAntiBanDefaults() {
-    // Enforce perfected Xbox Live anti-ban protection
+    // Enforce perfected Xbox Live anti-ban protection while keeping online covers & LiNK unblocked
     SetLiveBlock(true);
-    SetLiveStrong(true);
+    SetLiveStrong(false);
     SetNoUpdater(true);
     SetSignNotice(true);
     SetXHttp(true);

@@ -12,7 +12,7 @@ ThemeDefinition::ThemeDefinition()
     : id("360central-dark"),
       name("360Central Dark (Default)"),
       author("360Central"),
-      default_layout("blades"),
+      default_layout("coverflow"),
       grid_cols(4),
       col_bg_primary(0xFF0D1117),
       col_bg_secondary(0xFF161B22),
@@ -122,7 +122,7 @@ bool ParseThemeJson(const std::string& json_text, ThemeDefinition& out_theme) {
     if (out_theme.default_layout != "grid" &&
         out_theme.default_layout != "coverflow" &&
         out_theme.default_layout != "blades") {
-        out_theme.default_layout = "grid";
+        out_theme.default_layout = "coverflow";
     }
 
     int cols = 5;

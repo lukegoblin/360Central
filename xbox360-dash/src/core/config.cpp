@@ -88,7 +88,7 @@ DashboardSettings::DashboardSettings()
     : schema_version(1),
       theme("360central-dark"),
       default_view("all"),
-      layout_mode("blades"),
+      layout_mode("coverflow"),
       sort_mode("title"),
       last_item_id(""),
       salvia_handoff_path("Apps/Salvia/salvia_handoff.json"),
@@ -279,8 +279,9 @@ bool FileExists(const std::string& path) {
     DWORD attr = GetFileAttributesA(norm.c_str());
     return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
 #else
+    std::string norm = NormalizeSlashes(path);
     struct stat st;
-    return stat(path.c_str(), &st) == 0 && !S_ISDIR(st.st_mode);
+    return stat(norm.c_str(), &st) == 0 && !S_ISDIR(st.st_mode);
 #endif
 }
 

@@ -161,6 +161,11 @@ std::string BuildCoverCachePath(
     std::string filename = stem + ext;
     if (ToLowerAscii(target_drive).compare(0, 3, "hdd") == 0) {
         filename = SanitizeFatxName(filename);
+        // Reserve 5 chars for temporary ".part" suffix so FATX 42-char limit is never exceeded
+        if (filename.size() > 36) {
+            size_t stem_max = (ext.size() < 10) ? (36 - ext.size()) : 36;
+            filename = filename.substr(0, stem_max) + ext;
+        }
     }
     return JoinPath(assets_dir, filename);
 }
@@ -186,26 +191,34 @@ static bool SaveValidatedImage(
     EnsureDir(cfg.assets_cache_dir);
     std::string dest = BuildCoverCachePath(cfg.assets_cache_dir, cfg.target_drive, item, ext);
     std::string tmp = dest + ".part";
+    bool wrote_tmp = false;
     {
         std::ofstream ofs(tmp.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) return false;
-        ofs.write(reinterpret_cast<const char*>(&bytes[0]), static_cast<std::streamsize>(bytes.size()));
-        ofs.flush();
-        if (!ofs.good()) {
-            ofs.close();
-            DeleteFilePath(tmp);
-            return false;
+        if (ofs.is_open()) {
+            ofs.write(reinterpret_cast<const char*>(&bytes[0]), static_cast<std::streamsize>(bytes.size()));
+            ofs.flush();
+            if (ofs.good()) {
+                wrote_tmp = true;
+            } else {
+                ofs.close();
+                DeleteFilePath(tmp);
+            }
         }
     }
-    if (FileExists(dest)) DeleteFilePath(dest);
-    if (std::rename(tmp.c_str(), dest.c_str()) != 0) {
-        // Fallback direct write
+    if (wrote_tmp) {
+        if (FileExists(dest)) DeleteFilePath(dest);
+        if (std::rename(tmp.c_str(), dest.c_str()) == 0) {
+            out_saved_path = dest;
+            return true;
+        }
         DeleteFilePath(tmp);
-        std::ofstream fb(dest.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
-        if (!fb.is_open()) return false;
-        fb.write(reinterpret_cast<const char*>(&bytes[0]), static_cast<std::streamsize>(bytes.size()));
-        if (!fb.good()) return false;
     }
+    // Direct write fallback (handles FATX path length or rename quirks cleanly)
+    std::ofstream fb(dest.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!fb.is_open()) return false;
+    fb.write(reinterpret_cast<const char*>(&bytes[0]), static_cast<std::streamsize>(bytes.size()));
+    fb.flush();
+    if (!fb.good()) return false;
     out_saved_path = dest;
     return true;
 }
@@ -261,23 +274,93 @@ static std::string MoveLeadingTheForLibretro(const std::string& base_title) {
     return rest + ", The";
 }
 
+static std::string PickBestXboxUnityCoverId(const std::string& json_txt) {
+    // Parse CoverInfo.php JSON: {"Covers":[{"CoverID":"225","Official":"1",...}, ...]}
+    // Prefer an official cover ("Official":"1"), falling back to the first numeric CoverID.
+    std::string first_cid;
+    size_t pos = 0;
+    while (pos < json_txt.size()) {
+        size_t obj_open = json_txt.find('{', pos);
+        if (obj_open == std::string::npos) break;
+        size_t obj_close = json_txt.find('}', obj_open + 1);
+        if (obj_close == std::string::npos) break;
+        std::string blk = json_txt.substr(obj_open, obj_close - obj_open + 1);
+        std::string cid;
+        if (!ExtractJsonStringField(blk, "CoverID", cid)) {
+            int cid_i = 0;
+            if (ExtractJsonIntField(blk, "CoverID", cid_i) && cid_i > 0) {
+                char cbuf[32];
+                C360_SNPRINTF(cbuf, sizeof(cbuf), "%d", cid_i);
+                cid = cbuf;
+            }
+        }
+        if (!cid.empty()) {
+            if (first_cid.empty()) first_cid = cid;
+            std::string official;
+            int off_i = 0;
+            if ((ExtractJsonStringField(blk, "Official", official) && official == "1") ||
+                (ExtractJsonIntField(blk, "Official", off_i) && off_i == 1)) {
+                return cid;
+            }
+        }
+        pos = obj_close + 1;
+    }
+    return first_cid;
+}
+
+static std::string NormalizeTitleForLibretro(const std::string& raw) {
+    // Clean common ROM filename artifacts (_ -> space, ": " -> " - ", collapse spaces)
+    std::string tmp;
+    tmp.reserve(raw.size() + 4);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        char c = raw[i];
+        if (c == '_') {
+            tmp.push_back(' ');
+        } else if (c == ':' && i + 1 < raw.size() && raw[i + 1] == ' ') {
+            tmp += " - ";
+            ++i;
+        } else {
+            tmp.push_back(c);
+        }
+    }
+    std::string out;
+    out.reserve(tmp.size());
+    bool prev_sp = false;
+    for (size_t i = 0; i < tmp.size(); ++i) {
+        char c = tmp[i];
+        if (c == ' ' || c == '\t') {
+            if (!prev_sp && !out.empty()) out.push_back(' ');
+            prev_sp = true;
+        } else {
+            out.push_back(c);
+            prev_sp = false;
+        }
+    }
+    return TrimAscii(out);
+}
+
 static bool TryDownloadLibretroBoxart(
     const AssetScraperConfig& cfg,
     const LibraryItem& item,
     const std::string& sys_name,
-    std::string& out_saved_path
+    std::string& out_saved_path,
+    std::string* out_error
 ) {
     if (sys_name.empty()) return false;
+#ifdef C360_HAS_CURL
+    std::string gh_repo = PercentEncodePathSeg(MapSystemToLibretroGitHubRepo(sys_name));
+#else
     std::string base = cfg.libretro_base_url;
     while (!base.empty() && base[base.size() - 1] == '/') base.erase(base.size() - 1);
-
     std::string sys_enc = PercentEncodePathSeg(sys_name);
-    std::string gh_repo = PercentEncodePathSeg(MapSystemToLibretroGitHubRepo(sys_name));
+#endif
 
     std::vector<std::string> candidate_titles;
+    std::string norm_full = NormalizeTitleForLibretro(item.title);
     PushUniqueCandidate(candidate_titles, TrimAscii(item.title));
+    PushUniqueCandidate(candidate_titles, norm_full);
 
-    std::string base_title = StripRegionTagsForCover(item.title);
+    std::string base_title = StripRegionTagsForCover(norm_full);
     std::string the_swapped = MoveLeadingTheForLibretro(base_title);
     static const char* kSuffixes[] = { " (USA)", " (USA, Europe)", " (World)", " (Europe)", " (Japan)", "" };
 
@@ -297,29 +380,33 @@ static bool TryDownloadLibretroBoxart(
         std::string fn_enc = EncodeLibretroFilenameUrl(candidate_titles[i]) + ".png";
         std::vector<u8> img_bytes;
         int http_status = 0;
+        std::string req_err;
 #ifdef C360_HAS_CURL
         // Primary: Fast GitHub raw CDN over native Xbox 360 HTTPS TLS 1.2 (same as desktop app!)
         std::string gh_url = "https://raw.githubusercontent.com/libretro-thumbnails/" + gh_repo +
                              "/master/Named_Boxarts/" + fn_enc;
-        if (HttpGetBytes(gh_url, img_bytes, &http_status, NULL, 4 * 1024 * 1024, 7000)) {
+        if (HttpGetBytes(gh_url, img_bytes, &http_status, &req_err, 4 * 1024 * 1024, 12000)) {
             if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
                 return true;
             }
         } else if (http_status == 0) {
+            if (out_error && !req_err.empty()) *out_error = req_err;
             ++net_failures;
             if (net_failures >= 2) return false; // Host/network unreachable; stop immediately
         }
-#endif
+#else
         http_status = 0;
         std::string url = base + "/" + sys_enc + "/Named_Boxarts/" + fn_enc;
-        if (HttpGetBytes(url, img_bytes, &http_status, NULL, 4 * 1024 * 1024, 7000)) {
+        if (HttpGetBytes(url, img_bytes, &http_status, &req_err, 4 * 1024 * 1024, 12000)) {
             if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
                 return true;
             }
         } else if (http_status == 0) {
+            if (out_error && !req_err.empty()) *out_error = req_err;
             ++net_failures;
             if (net_failures >= 2) return false;
         }
+#endif
     }
     return false;
 }
@@ -327,12 +414,14 @@ static bool TryDownloadLibretroBoxart(
 bool AsyncAssetScraper::ScrapeSingleCover(
     const AssetScraperConfig& cfg,
     const LibraryItem& item,
-    std::string& out_saved_path
+    std::string& out_saved_path,
+    std::string* out_error
 ) {
     out_saved_path.clear();
+    if (out_error) out_error->clear();
     if (cfg.assets_cache_dir.empty()) return false;
 
-    // 1. Xbox 360 / XBLA / Original Xbox -> Direct Online XboxUnity API (just like Aurora!)
+    // 1. Xbox 360 / XBLA / Original Xbox -> Direct XboxUnity CoverInfo.php + Assets CDN (just like Aurora!)
     if (item.title_id != 0 &&
         (item.category == CAT_XBOX360 || item.category == CAT_XBLA || item.category == CAT_XBOX_OG)) {
         std::string base = cfg.xboxunity_base_url;
@@ -340,46 +429,38 @@ bool AsyncAssetScraper::ScrapeSingleCover(
         std::string tid_hex = FormatHexU32(item.title_id);
 
         std::vector<u8> info_body;
-        if (HttpGetBytes(base + "/Resources/Lib/TitleList.php?page=0&count=5&search=" + tid_hex +
-                         "&sort=3&direction=1&category=0&filter=0",
-                         info_body, NULL, NULL, 512 * 1024, 8000) &&
+        std::string req_err;
+        if (HttpGetBytes(base + "/Resources/Lib/CoverInfo.php?titleid=" + tid_hex,
+                         info_body, NULL, &req_err, 512 * 1024, 12000) &&
             !info_body.empty()) {
             std::string json_txt(reinterpret_cast<const char*>(&info_body[0]), info_body.size());
-            std::string cover_id;
-            if (!ExtractJsonStringField(json_txt, "CoverID", cover_id)) {
-                int cid_i = 0;
-                if (ExtractJsonIntField(json_txt, "CoverID", cid_i) && cid_i > 0) {
-                    char cbuf[32];
-                    C360_SNPRINTF(cbuf, sizeof(cbuf), "%d", cid_i);
-                    cover_id = cbuf;
-                }
-            }
+            std::string cover_id = PickBestXboxUnityCoverId(json_txt);
             if (!cover_id.empty()) {
-                std::vector<u8> img_bytes;
-                if (HttpGetBytes(base + "/Resources/Lib/Cover.php?size=large&cid=" + cover_id,
-                                 img_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
-                    if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
-                        return true;
-                    }
-                }
-                if (HttpGetBytes(base + "/Resources/Lib/Cover.php?size=small&cid=" + cover_id,
-                                 img_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
-                    if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
-                        return true;
+                // Use assets.xboxunity.net directly (Cover.php's 301 has a malformed single-slash "http:/assets...")
+                std::string cdn_base = "http://assets.xboxunity.net/web/Covers/" + tid_hex + "/" + cover_id;
+                static const char* kAssetFiles[3] = { "/Cover.jpg", "/Site.jpg", "/Thumb.jpg" };
+                for (int fi = 0; fi < 3; ++fi) {
+                    std::vector<u8> img_bytes;
+                    if (HttpGetBytes(cdn_base + kAssetFiles[fi], img_bytes, NULL, &req_err, 4 * 1024 * 1024, 15000)) {
+                        if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
+                            return true;
+                        }
                     }
                 }
             }
+        } else if (out_error && !req_err.empty()) {
+            *out_error = req_err;
         }
 
-        // Fallback: Libretro Microsoft - Xbox 360 / Microsoft - Xbox boxart over native HTTPS
-        if (TryDownloadLibretroBoxart(cfg, item, MapConsoleToLibretroSystem(item.console_key), out_saved_path)) {
+        // Fallback: Libretro boxart (especially helpful for Original Xbox titles)
+        if (TryDownloadLibretroBoxart(cfg, item, MapConsoleToLibretroSystem(item.console_key), out_saved_path, out_error)) {
             return true;
         }
 
         // Fallback: XboxUnity Title Icon endpoint
         std::vector<u8> icon_bytes;
         if (HttpGetBytes(base + "/Resources/Lib/Icon.php?tid=" + tid_hex,
-                         icon_bytes, NULL, NULL, 1024 * 1024, 8000)) {
+                         icon_bytes, NULL, &req_err, 1024 * 1024, 12000)) {
             if (SaveValidatedImage(icon_bytes, cfg, item, out_saved_path)) {
                 return true;
             }
@@ -388,7 +469,7 @@ bool AsyncAssetScraper::ScrapeSingleCover(
 
     // 2. Retro Consoles -> Direct Online HTTPS Libretro Thumbnails (standalone on Xbox 360!)
     if (item.category == CAT_RETRO) {
-        if (TryDownloadLibretroBoxart(cfg, item, MapConsoleToLibretroSystem(item.console_key), out_saved_path)) {
+        if (TryDownloadLibretroBoxart(cfg, item, MapConsoleToLibretroSystem(item.console_key), out_saved_path, out_error)) {
             return true;
         }
     }
@@ -405,7 +486,7 @@ bool AsyncAssetScraper::ScrapeSingleCover(
             comp_url += "&title_id=" + FormatHexU32(item.title_id);
         }
         std::vector<u8> comp_bytes;
-        if (HttpGetBytes(comp_url, comp_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
+        if (HttpGetBytes(comp_url, comp_bytes, NULL, out_error, 4 * 1024 * 1024, 12000)) {
             if (SaveValidatedImage(comp_bytes, cfg, item, out_saved_path)) {
                 return true;
             }
@@ -424,6 +505,7 @@ struct AsyncAssetScraper::Impl {
     std::vector<ScrapedAssetResult> completed;
     size_t completed_count;
     size_t failed_count;
+    std::string last_error;
     volatile bool running;
     volatile bool stop_requested;
     volatile bool busy;
@@ -519,7 +601,8 @@ void AsyncAssetScraper::WorkerLoop(AsyncAssetScraper::Impl* impl) {
         }
 
         std::string saved_path;
-        bool ok = AsyncAssetScraper::ScrapeSingleCover(cfg_copy, next_item, saved_path);
+        std::string err_msg;
+        bool ok = AsyncAssetScraper::ScrapeSingleCover(cfg_copy, next_item, saved_path, &err_msg);
 
         impl->Lock();
         if (ok && !saved_path.empty()) {
@@ -529,8 +612,10 @@ void AsyncAssetScraper::WorkerLoop(AsyncAssetScraper::Impl* impl) {
             res.ok = true;
             impl->completed.push_back(res);
             ++impl->completed_count;
+            impl->last_error.clear();
         } else {
             ++impl->failed_count;
+            if (!err_msg.empty()) impl->last_error = err_msg;
         }
         impl->busy = false;
         impl->Unlock();
@@ -716,6 +801,13 @@ size_t AsyncAssetScraper::FailedCount() const {
     size_t n = impl_->failed_count;
     impl_->Unlock();
     return n;
+}
+
+std::string AsyncAssetScraper::LastError() const {
+    impl_->Lock();
+    std::string e = impl_->last_error;
+    impl_->Unlock();
+    return e;
 }
 
 bool AsyncAssetScraper::IsRunning() const {

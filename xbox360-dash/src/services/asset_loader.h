@@ -78,12 +78,14 @@ public:
     static bool ScrapeSingleCover(
         const AssetScraperConfig& cfg,
         const LibraryItem& item,
-        std::string& out_saved_path
+        std::string& out_saved_path,
+        std::string* out_error = NULL
     );
 
     size_t PendingCount() const;
     size_t CompletedCount() const;
     size_t FailedCount() const;
+    std::string LastError() const;
     bool IsRunning() const;
 
 private:

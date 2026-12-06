@@ -4331,26 +4331,29 @@ def fetch_library_asset(console_key, asset_key, asset_type, cache_dir, title_nam
             return None
         try:
             r = requests.get(
-                'http://xboxunity.net/Resources/Lib/TitleList.php',
-                params={'page': 0, 'count': 5, 'search': tid, 'sort': 3, 'direction': 1, 'category': 0, 'filter': 0},
+                'http://xboxunity.net/Resources/Lib/CoverInfo.php',
+                params={'titleid': tid},
                 headers=_HTTP_HEADERS,
                 timeout=8,
             )
             if r.ok:
-                items = r.json().get('Items') or []
-                if items:
-                    cover_id = items[0].get('CoverID') or items[0].get('TitleID')
+                covers = r.json().get('Covers') or []
+                if covers:
+                    best = next((c for c in covers if str(c.get('Official')) == '1' and c.get('CoverID')), covers[0])
+                    cover_id = str(best.get('CoverID') or '').strip()
                     if cover_id:
-                        img_r = requests.get(
-                            f'http://xboxunity.net/Resources/Lib/Cover.php?size=large&cid={cover_id}',
-                            headers=_HTTP_HEADERS,
-                            timeout=8,
-                        )
-                        if img_r.ok and len(img_r.content) > 500 and img_r.headers.get('Content-Type', '').startswith('image/'):
-                            out = os.path.join(cache_dir, f'{console_key}_{safe_key}_{asset_type}.jpg')
-                            with open(out, 'wb') as f:
-                                f.write(img_r.content)
-                            return out
+                        for fname in ('Cover.jpg', 'Site.jpg', 'Thumb.jpg'):
+                            img_r = requests.get(
+                                f'http://assets.xboxunity.net/web/Covers/{tid}/{cover_id}/{fname}',
+                                headers=_HTTP_HEADERS,
+                                timeout=10,
+                            )
+                            if img_r.ok and len(img_r.content) > 500 and (img_r.content[:2] == b'\xff\xd8' or img_r.content[:4] == b'\x89PNG'):
+                                ext = 'png' if img_r.content[:4] == b'\x89PNG' else 'jpg'
+                                out = os.path.join(cache_dir, f'{console_key}_{safe_key}_{asset_type}.{ext}')
+                                with open(out, 'wb') as f:
+                                    f.write(img_r.content)
+                                return out
         except Exception:
             network_error[0] = True
         return None
@@ -6103,7 +6106,7 @@ def build_playable_drive(
             'dashboard_name': '360Central',
             'theme': '360central-dark',
             'default_view': 'all',
-            'layout_mode': 'blades',
+            'layout_mode': 'coverflow',
             'sort_mode': 'title',
             'auto_scrape_covers': True,
             'ftp_enabled': True,
@@ -6173,9 +6176,9 @@ def build_playable_drive(
         plugin2_line,
         "",
         "[Settings]",
-        "; Perfected Xbox Live anti-ban protection",
+        "; Perfected Xbox Live anti-ban protection (livestrong=false enables online covers & LiNK)",
         "liveblock = true",
-        "livestrong = true",
+        "livestrong = false",
         "noupdater = true",
         "signnotice = true",
         "xhttp = true",
@@ -6510,9 +6513,9 @@ def download_latest_dashboard_package(cache_dir, cancel_event=None, progress_cb=
     os.makedirs(cache_dir, exist_ok=True)
     direct_fallback = [
         (
-            'https://github.com/lukegoblin/360Central/releases/download/0.0.7-beta/360Central-Xbox360.zip',
+            'https://github.com/lukegoblin/360Central/releases/download/0.0.8-beta/360Central-Xbox360.zip',
             '360Central-Xbox360.zip',
-            '0.0.7-beta',
+            '0.0.8-beta',
         ),
         (
             'https://github.com/lukegoblin/360Central/releases/latest/download/360Central-Xbox360.zip',
@@ -6521,7 +6524,7 @@ def download_latest_dashboard_package(cache_dir, cancel_event=None, progress_cb=
         ),
     ]
     d_url, d_name, d_tag = _fetch_latest_github_asset(
-        ['lukegoblin/360Central@0.0.7-beta', 'lukegoblin/360Central'],
+        ['lukegoblin/360Central@0.0.8-beta', 'lukegoblin/360Central'],
         asset_hint='360central-xbox360',
         direct_urls=direct_fallback,
         require_hint=True,
@@ -6611,13 +6614,14 @@ def _package_compiled_dashboard_zip(
     dash_cfg = {
         'schema_version': 1,
         'dashboard_name': '360Central',
-        'dashboard_version': '0.0.7-beta',
+        'dashboard_version': '0.0.8-beta',
         'title_id': xex_meta.get('title_id') or '360C0001',
         'built_at_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         'theme': '360central-dark',
         'default_view': 'all',
-        'layout_mode': 'grid',
+        'layout_mode': 'coverflow',
         'auto_scrape_covers': True,
+        'ftp_enabled': True,
         'custom_scan_paths': [],
         'custom_categories': [],
         'salvia_handoff_path': 'Apps/Salvia/salvia_handoff.json',
@@ -6827,17 +6831,17 @@ def compile_dashboard_package(
 
 
 def _harden_launch_ini_antiban_text(text):
-    """Ensure mandatory Xbox Live anti-ban keys (liveblock, livestrong, noupdater, signnotice, xhttp)
-    are explicitly enabled = true inside [Settings], preserving all comments, plugins, and custom keys.
+    """Ensure mandatory Xbox Live anti-ban keys (liveblock, noupdater, signnotice, xhttp)
+    are explicitly enabled and livestrong=false so online covers & LiNK work, preserving all other keys.
     """
-    required_true = [
+    required_vals = [
         ('liveblock', 'true'),
-        ('livestrong', 'true'),
+        ('livestrong', 'false'),
         ('noupdater', 'true'),
         ('signnotice', 'true'),
         ('xhttp', 'true'),
     ]
-    required_keys = {k for k, _ in required_true}
+    required_map = dict(required_vals)
     lines = (text or '').splitlines()
     out_lines = []
     in_settings = False
@@ -6848,7 +6852,7 @@ def _harden_launch_ini_antiban_text(text):
         stripped = line.strip()
         if stripped.startswith('[') and stripped.endswith(']'):
             if in_settings:
-                for k, v in required_true:
+                for k, v in required_vals:
                     if k not in found_keys:
                         out_lines.append(f'{k} = {v}')
                         found_keys.add(k)
@@ -6861,15 +6865,15 @@ def _harden_launch_ini_antiban_text(text):
         if in_settings and '=' in stripped and not stripped.startswith((';', '#')):
             k_raw = stripped.split('=', 1)[0].strip()
             k_lo = k_raw.lower()
-            if k_lo in required_keys:
-                out_lines.append(f'{k_lo} = true')
+            if k_lo in required_map:
+                out_lines.append(f'{k_lo} = {required_map[k_lo]}')
                 found_keys.add(k_lo)
                 continue
 
         out_lines.append(line)
 
     if in_settings:
-        for k, v in required_true:
+        for k, v in required_vals:
             if k not in found_keys:
                 out_lines.append(f'{k} = {v}')
                 found_keys.add(k)
@@ -6878,7 +6882,7 @@ def _harden_launch_ini_antiban_text(text):
         if out_lines and out_lines[-1].strip():
             out_lines.append('')
         out_lines.append('[Settings]')
-        for k, v in required_true:
+        for k, v in required_vals:
             out_lines.append(f'{k} = {v}')
 
     return '\n'.join(out_lines) + '\n'
@@ -6886,7 +6890,7 @@ def _harden_launch_ini_antiban_text(text):
 
 def _rewrite_launch_ini_default_text(existing_text, new_default_value, enforce_antiban=True):
     """Rewrite [Paths] Default = ... inside launch.ini text, preserving all comments,
-    plugins ([Plugins]), and custom settings, while enforcing anti-ban LiveBlock/LiveStrong/NoUpdater."""
+    plugins ([Plugins]), and custom settings, while enforcing anti-ban LiveBlock/NoUpdater."""
     existing_lines = (existing_text or '').splitlines()
     if not existing_lines:
         lines = [
@@ -6894,9 +6898,9 @@ def _rewrite_launch_ini_default_text(existing_text, new_default_value, enforce_a
             f'Default = {new_default_value}',
             '',
             '[Settings]',
-            '; Perfected Xbox Live anti-ban protection',
+            '; Perfected Xbox Live anti-ban protection (livestrong=false enables online covers & LiNK)',
             'liveblock = true',
-            'livestrong = true',
+            'livestrong = false',
             'noupdater = true',
             'signnotice = true',
             'xhttp = true',

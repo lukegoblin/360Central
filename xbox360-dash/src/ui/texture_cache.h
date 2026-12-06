@@ -65,6 +65,7 @@ private:
         int width;
         int height;
         bool load_failed;
+        std::string loaded_path;
 
         Entry()
 #if defined(_XBOX) || defined(__XSDK__)

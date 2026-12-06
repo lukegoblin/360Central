@@ -3,7 +3,7 @@
   "id": "360central-dark",
   "name": "360Central Dark (Default)",
   "author": "360Central",
-  "default_layout": "blades",
+  "default_layout": "coverflow",
   "grid_cols": 4,
   "colors": {
     "bg_primary": "#FF0D1117",

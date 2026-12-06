@@ -156,7 +156,8 @@ public:
         int ftp_port,
         const std::string& ftp_user,
         int ftp_clients,
-        u64 ftp_bytes
+        u64 ftp_bytes,
+        const std::string& ftp_error = ""
     );
     void BindServices(
         const std::vector<MountedDriveInfo>& drives,
@@ -398,6 +399,7 @@ private:
     std::string ftp_user_;
     int ftp_clients_;
     u64 ftp_bytes_;
+    std::string ftp_error_;
     std::vector<MountedDriveInfo> bound_drives_;
     FileManager* file_manager_;
     LaunchIniDocument* launch_ini_;
