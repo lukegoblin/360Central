@@ -239,6 +239,7 @@ static std::string StripRegionTagsForCover(const std::string& raw) {
     return TrimAscii(out);
 }
 
+#ifdef C360_HAS_CURL
 static std::string MapSystemToLibretroGitHubRepo(const std::string& sys_name) {
     // Matches Libretro Thumbnails GitHub repo naming (e.g. "Nintendo - Nintendo 64" -> "Nintendo_-_Nintendo_64")
     std::string out;
@@ -250,6 +251,7 @@ static std::string MapSystemToLibretroGitHubRepo(const std::string& sys_name) {
     }
     return out;
 }
+#endif
 
 static void PushUniqueCandidate(std::vector<std::string>& list, const std::string& cand) {
     if (cand.empty()) return;
