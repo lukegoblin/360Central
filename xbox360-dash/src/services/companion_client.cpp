@@ -318,7 +318,7 @@ bool CompanionClient::ProbeHostHttp(
     probe.Configure(ip, port, "");
     int status_code = 0;
     std::string resp_body, err;
-    if (!probe.SendJsonRequest("GET", "/api/companion/discover", "", false, status_code, resp_body, err)) {
+    if (!probe.SendJsonRequest("GET", "/api/companion/discover", "", false, resp_body, status_code, err, 2500)) {
         return false;
     }
     if (status_code < 200 || status_code >= 300) return false;

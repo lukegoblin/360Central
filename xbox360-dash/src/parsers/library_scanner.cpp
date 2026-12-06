@@ -1098,7 +1098,7 @@ bool AsyncLibraryScanner::HasPartialResults() const {
 #elif defined(__XSDK__)
     pthread_mutex_lock(&impl_->lock);
     h = impl_->has_partial;
-    pthread_mutex_unlock(&impl->lock);
+    pthread_mutex_unlock(&impl_->lock);
 #else
     h = impl_->has_partial;
 #endif
@@ -1124,7 +1124,7 @@ bool AsyncLibraryScanner::TakePartialResults(std::vector<LibraryItem>& out_items
         impl_->has_partial = false;
         took = true;
     }
-    pthread_mutex_unlock(&impl->lock);
+    pthread_mutex_unlock(&impl_->lock);
 #else
     if (impl_->has_partial) {
         out_items.swap(impl_->partial_results);
