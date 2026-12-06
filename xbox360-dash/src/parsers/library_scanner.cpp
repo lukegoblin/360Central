@@ -55,33 +55,94 @@ static std::string BuildAssetKeyFromTitle(const std::string& raw) {
     return out;
 }
 
+static std::string BuildUnderscoreSanitizedKey(const std::string& raw) {
+    // Matches desktop Python re.sub(r'[^0-9A-Za-z_-]', '_', s)[:64]
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+    }
+    if (out.size() > 64) out.resize(64);
+    return out;
+}
+
+static std::string StripRegionTagsSimple(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    int paren = 0, brack = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        char c = raw[i];
+        if (c == '(') { ++paren; continue; }
+        if (c == ')' && paren > 0) { --paren; continue; }
+        if (c == '[') { ++brack; continue; }
+        if (c == ']' && brack > 0) { --brack; continue; }
+        if (paren == 0 && brack == 0) out.push_back(c);
+    }
+    return TrimAscii(out);
+}
+
 static std::string ResolveCachedCover(
     const std::string& assets_dir,
     const std::string& console_key,
     u32 title_id,
-    const std::string& title
+    const std::string& title,
+    const std::string& salvia_box2d_dir = "",
+    const std::string& raw_filename_stem = ""
 ) {
-    if (assets_dir.empty() || !DirExists(assets_dir)) return "";
+    static const char* kExts[] = { ".png", ".jpg", ".jpeg", ".bmp", ".dds" };
 
-    std::vector<std::string> stems;
-    if (title_id != 0) {
-        std::string hex = FormatHexU32(title_id);
-        std::string hex_lo = ToLowerAscii(hex);
-        stems.push_back(console_key + "_" + hex + "_boxart");
-        stems.push_back(console_key + "_" + hex_lo + "_boxart");
-        stems.push_back(hex + "_boxart");
-        stems.push_back(hex);
-    }
-    std::string clean_key = BuildAssetKeyFromTitle(title);
-    if (!clean_key.empty()) {
-        stems.push_back(console_key + "_" + clean_key + "_boxart");
-        stems.push_back(console_key + "_" + ToLowerAscii(clean_key) + "_boxart");
+    if (!assets_dir.empty() && DirExists(assets_dir)) {
+        std::vector<std::string> stems;
+        if (title_id != 0) {
+            std::string hex = FormatHexU32(title_id);
+            std::string hex_lo = ToLowerAscii(hex);
+            stems.push_back(console_key + "_" + hex + "_boxart");
+            stems.push_back(console_key + "_" + hex_lo + "_boxart");
+            stems.push_back(hex + "_boxart");
+            stems.push_back(hex);
+        }
+        std::string clean_key = BuildAssetKeyFromTitle(title);
+        if (!clean_key.empty()) {
+            stems.push_back(console_key + "_" + clean_key + "_boxart");
+            stems.push_back(console_key + "_" + ToLowerAscii(clean_key) + "_boxart");
+        }
+        std::string us_key = BuildUnderscoreSanitizedKey(title);
+        if (!us_key.empty() && us_key != clean_key) {
+            stems.push_back(console_key + "_" + us_key + "_boxart");
+            stems.push_back(console_key + "_" + ToLowerAscii(us_key) + "_boxart");
+        }
+        std::string stripped = StripRegionTagsSimple(title);
+        if (!stripped.empty() && stripped != title) {
+            std::string sk = BuildAssetKeyFromTitle(stripped);
+            if (!sk.empty()) {
+                stems.push_back(console_key + "_" + sk + "_boxart");
+                stems.push_back(console_key + "_" + ToLowerAscii(sk) + "_boxart");
+            }
+        }
+        if (!raw_filename_stem.empty()) {
+            std::string rk = BuildAssetKeyFromTitle(raw_filename_stem);
+            if (!rk.empty() && rk != clean_key) {
+                stems.push_back(console_key + "_" + rk + "_boxart");
+            }
+        }
+
+        for (size_t i = 0; i < stems.size(); ++i) {
+            for (size_t e = 0; e < 5; ++e) {
+                std::string cand = JoinPath(assets_dir, stems[i] + kExts[e]);
+                if (FileExists(cand)) return cand;
+            }
+        }
     }
 
-    static const char* kExts[] = { ".jpg", ".png", ".jpeg", ".bmp", ".dds" };
-    for (size_t i = 0; i < stems.size(); ++i) {
-        for (size_t e = 0; e < 5; ++e) {
-            std::string cand = JoinPath(assets_dir, stems[i] + kExts[e]);
+    // Fallback: Salvia 360's own box2d artwork directory (Apps/Salvia/assets/<console>/box2d/<rom>.png)
+    if (!salvia_box2d_dir.empty() && !raw_filename_stem.empty() && DirExists(salvia_box2d_dir)) {
+        for (size_t e = 0; e < 3; ++e) {
+            std::string cand = JoinPath(salvia_box2d_dir, raw_filename_stem + kExts[e]);
             if (FileExists(cand)) return cand;
         }
     }
@@ -385,6 +446,7 @@ static void ScanSalviaConsoleDir(
     const std::string& dir_path,
     const ConsoleDefinition& con,
     const std::string& assets_dir,
+    const std::string& salvia_box2d_dir,
     int depth_left,
     std::vector<LibraryItem>& out_items
 ) {
@@ -408,7 +470,7 @@ static void ScanSalviaConsoleDir(
 
         if (entries[i].is_dir) {
             if (depth_left > 0) {
-                ScanSalviaConsoleDir(drive_root, entries[i].full_path, con, assets_dir, depth_left - 1, out_items);
+                ScanSalviaConsoleDir(drive_root, entries[i].full_path, con, assets_dir, salvia_box2d_dir, depth_left - 1, out_items);
             }
             continue;
         }
@@ -432,7 +494,9 @@ static void ScanSalviaConsoleDir(
         it.size_bytes = entries[i].size_bytes;
         it.mtime_unix = entries[i].mtime_unix;
         it.id = "salvia:" + con.key + ":" + entries[i].name;
-        it.cover_path = ResolveCachedCover(assets_dir, con.key, 0, it.title);
+        it.cover_path = ResolveCachedCover(
+            assets_dir, con.key, 0, it.title, salvia_box2d_dir, StripExtension(entries[i].name)
+        );
 
         out_items.push_back(it);
     }
@@ -491,7 +555,11 @@ void ScanAllMountedDrives(
                     progress_out->current_stage = "Scanning " + consoles[c].name;
                     progress_out->folders_scanned += 1;
                 }
-                ScanSalviaConsoleDir(root, cdir, consoles[c], assets_dir, 2, out_items);
+                std::string salvia_box2d = JoinPath(
+                    JoinPath(JoinPath(root, txbm.salvia_path), "assets"),
+                    JoinPath(consoles[c].roms_subdir, "box2d")
+                );
+                ScanSalviaConsoleDir(root, cdir, consoles[c], assets_dir, salvia_box2d, 2, out_items);
                 if (progress_out) {
                     progress_out->items_found = static_cast<u32>(out_items.size());
                 }

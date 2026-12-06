@@ -22,6 +22,9 @@ struct AssetScraperConfig {
     std::string target_drive;          // Used to enforce 42-char FATX filenames on Hdd1:
     std::string xboxunity_base_url;    // Default "http://xboxunity.net"
     std::string libretro_base_url;     // Default "http://thumbnails.libretro.com"
+    std::string companion_host;        // Optional paired Windows/macOS PC Companion LAN IP
+    int         companion_port;        // Default 36001
+    std::string companion_token;       // Bearer token for /api/companion/asset/boxart
     bool enabled;
 
     AssetScraperConfig();

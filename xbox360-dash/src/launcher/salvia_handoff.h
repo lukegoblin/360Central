@@ -30,6 +30,7 @@ struct SalviaBackendInfo {
     int bridge_version;
     bool has_bridge_manifest;
     bool has_binary_marker;
+    bool has_native_cores;
     bool stale_handoff_detected;
     std::string stale_item_id;
     std::string status_label;
@@ -75,6 +76,21 @@ std::string ResolveSalviaCoreForConsole(
 std::string ResolveSalviaFolderForConsole(
     const std::string& console_key,
     const std::vector<ConsoleDefinition>& consoles
+);
+
+// Resolves the exact native Salvia 360 per-core .xex (e.g. "Usb0:\Apps\Salvia\xbox64.xex")
+// by reading Apps/Salvia/config/<console>.cfg and falling back to Salvia v1.1.2 defaults.
+std::string ResolveSalviaCoreXexForConsole(
+    const std::string& salvia_dir,
+    const std::string& console_key,
+    const std::vector<ConsoleDefinition>& consoles
+);
+
+// Formats a ROM path into the drive-letter syntax Salvia 360's loadGameAtStart() expects
+// (e.g. "game:\roms\n64\..." when inside Apps/Salvia, or "Hdd:\..." / "Usb0:\..." otherwise).
+std::string FormatRomPathForSalvia(
+    const std::string& rom_path,
+    const std::string& salvia_dir
 );
 
 // Streams a binary file in small chunks (Xbox 360 RAM-safe) looking for an ASCII capability marker

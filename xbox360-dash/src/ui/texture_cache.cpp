@@ -22,11 +22,11 @@ TextureCache::TextureCache()
 #else
     :
 #endif
-      max_budget_bytes_(24 * 1024 * 1024),
+      max_budget_bytes_(32 * 1024 * 1024),
       current_bytes_(0),
       frame_counter_(0),
       loads_this_frame_(0),
-      max_loads_per_frame_(2),
+      max_loads_per_frame_(3),
       evictions_(0) {}
 
 TextureCache::~TextureCache() {
@@ -49,6 +49,14 @@ void TextureCache::Init(size_t max_budget_bytes) {
 void TextureCache::BeginFrame() {
     ++frame_counter_;
     loads_this_frame_ = 0;
+}
+
+float TextureCache::GetCoverAspect(const std::string& item_id) const {
+    std::map<std::string, Entry>::const_iterator it = entries_.find(item_id);
+    if (it == entries_.end() || it->second.width <= 0 || it->second.height <= 0) {
+        return 0.0f;
+    }
+    return static_cast<float>(it->second.width) / static_cast<float>(it->second.height);
 }
 
 void TextureCache::Invalidate(const std::string& item_id) {
@@ -198,6 +206,8 @@ TextureHandle TextureCache::GetOrLoadCover(const LibraryItem& item) {
         if (SUCCEEDED(hr) && tex) {
             e.texture = tex;
             e.bytes = 256 * 256 * 4;
+            e.width = info.Width > 0 ? static_cast<int>(info.Width) : 256;
+            e.height = info.Height > 0 ? static_cast<int>(info.Height) : 256;
             current_bytes_ += e.bytes;
         } else {
             e.load_failed = true;
@@ -245,7 +255,7 @@ TextureHandle TextureCache::GetOrLoadCover(const LibraryItem& item) {
         if (rgba && src_w > 0 && src_h > 0) {
             int dst_w = src_w;
             int dst_h = src_h;
-            const int kMaxDim = 256;
+            const int kMaxDim = 384;
             if (dst_w > kMaxDim || dst_h > kMaxDim) {
                 if (dst_w >= dst_h) {
                     dst_h = (dst_h * kMaxDim) / dst_w;
@@ -283,6 +293,8 @@ TextureHandle TextureCache::GetOrLoadCover(const LibraryItem& item) {
                 xsdk_gpu_invalidate(tex->address, tex->size_bytes);
                 e.texture = tex;
                 e.bytes = tex->size_bytes;
+                e.width = dst_w;
+                e.height = dst_h;
                 current_bytes_ += e.bytes;
             } else {
                 delete tex;

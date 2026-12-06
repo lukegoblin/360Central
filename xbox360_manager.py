@@ -4271,11 +4271,45 @@ def _get_libretro_systems_for_console(console_key, ext_hint=''):
     return systems
 
 
+def build_console_asset_stem(title):
+    """Canonical ASCII stem shared with Xbox 360 C++ BuildAssetKeyFromTitle()."""
+    out = []
+    for ch in str(title or ''):
+        o = ord(ch)
+        if (65 <= o <= 90) or (97 <= o <= 122) or (48 <= o <= 57) or ch in ('-', '_'):
+            out.append(ch)
+        elif ch == ' ':
+            out.append('_')
+    return ''.join(out)[:64]
+
+
+def _mirror_console_cover_alias(saved_path, console_key, title_name, asset_type, cache_dir):
+    """Also save a title-keyed copy matching Xbox 360 360Central.xex's ResolveCachedCover()
+    when the desktop app caches a ROM under a path-hash asset_key (e.g. rom_8f3a2c1b4d).
+    """
+    if asset_type != 'boxart' or not saved_path or not title_name or not os.path.isfile(saved_path):
+        return
+    stem = build_console_asset_stem(title_name)
+    if not stem:
+        return
+    ext = os.path.splitext(saved_path)[1].lower() or '.png'
+    alias_path = os.path.join(cache_dir, f'{console_key}_{stem}_boxart{ext}')
+    if os.path.normcase(os.path.abspath(alias_path)) == os.path.normcase(os.path.abspath(saved_path)):
+        return
+    try:
+        if not os.path.isfile(alias_path) or os.path.getsize(alias_path) != os.path.getsize(saved_path):
+            shutil.copy2(saved_path, alias_path)
+    except OSError:
+        pass
+
+
 def fetch_library_asset(console_key, asset_key, asset_type, cache_dir, title_name='', primary_source='xboxunity', ext_hint=''):
     """Fetch & cache cover art, title screen, screenshot, or STFS icon (designed to run in background worker)."""
     os.makedirs(cache_dir, exist_ok=True)
     cached = get_cached_asset_path(console_key, asset_key, asset_type, cache_dir)
     if cached or asset_type == 'icon':
+        if cached and title_name:
+            _mirror_console_cover_alias(cached, console_key, title_name, asset_type, cache_dir)
         return cached
 
     safe_key = re.sub(r'[^0-9A-Za-z_-]', '_', str(asset_key))[:64]
@@ -4385,6 +4419,8 @@ def fetch_library_asset(console_key, asset_key, asset_type, cache_dir, title_nam
     for fn in order:
         res = fn()
         if res:
+            if title_name:
+                _mirror_console_cover_alias(res, console_key, title_name, asset_type, cache_dir)
             return res
 
     ttl = 60.0 if network_error[0] else 600.0
@@ -5892,6 +5928,37 @@ def build_playable_drive(
             for folder in salvia_console_folders:
                 os.makedirs(target.resolve(roms_rel_dir, folder), exist_ok=True)
 
+            # Ensure salvia.cfg points cleanly to game:\roms when ROMs live under Apps/Salvia/roms
+            salvia_cfg_path = os.path.join(sd, 'salvia.cfg')
+            if os.path.isfile(salvia_cfg_path) and roms_rel_dir.lower() == f'{salvia_rel_dir.lower()}/roms':
+                try:
+                    with open(salvia_cfg_path, 'r', encoding='utf-8', errors='replace') as scf:
+                        scfg_text = scf.read()
+                    updated_cfg = re.sub(
+                        r'(?m)^roms_path\s*=\s*$',
+                        'roms_path=game:\\roms',
+                        scfg_text,
+                    )
+                    updated_cfg = re.sub(
+                        r'(?m)^path_prefix\s*=\s*$',
+                        'path_prefix=game:\\',
+                        updated_cfg,
+                    )
+                    if updated_cfg != scfg_text:
+                        _write_drive_text_file(salvia_cfg_path, updated_cfg)
+                except OSError:
+                    pass
+
+            # Detect native Salvia 360 per-core .xex executables (xbox64.xex, Snes9x2010.xex, pcsxr-360.xex, etc.)
+            # which natively support direct ROM boot via XGetLaunchData() with zero menu!
+            _native_core_probes = {
+                'xbox64.xex', 'snes9x2010.xex', 'snes9x.xex', 'nestopia.xex',
+                'pcsxr-360.xex', 'genesis-plus-gx.xex', 'vba-next.xex', 'mgba.xex',
+                'gambatte.xex', 'fbneo.xex', 'mame-2003-plus.xex', 'picodrive.xex',
+            }
+            xex_basenames_lo = {os.path.basename(x).lower() for x in xexs}
+            has_native_cores = bool(xex_basenames_lo & _native_core_probes)
+
             # Inspect installed Salvia.xex for C360_SALVIA_DIRECT_BOOT_V1 marker and write salvia_bridge.json
             has_marker = bool(salvia_main_abs and scan_file_for_marker(salvia_main_abs, SALVIA_DIRECT_BOOT_MARKER))
             bridge_manifest_path = os.path.join(sd, 'salvia_bridge.json')
@@ -5903,12 +5970,13 @@ def build_playable_drive(
                 except Exception:
                     existing_direct = False
 
-            direct_enabled = bool(has_marker or existing_direct)
+            direct_enabled = bool(has_native_cores or has_marker or existing_direct)
             salvia_bridge_mode = 'direct_boot' if direct_enabled else 'stock'
             bridge_payload = {
                 'direct_boot': direct_enabled,
-                'bridge_version': 1 if direct_enabled else 0,
-                'protocol': 'salvia_handoff_v1',
+                'native_cores': has_native_cores,
+                'bridge_version': 2 if has_native_cores else (1 if direct_enabled else 0),
+                'protocol': 'salvia_native_cores_v2' if has_native_cores else 'salvia_handoff_v1',
                 'signature': SALVIA_DIRECT_BOOT_MARKER.decode('ascii') if has_marker else '',
                 'requested_mode': 'direct_boot' if want_direct_boot else 'stock',
             }
@@ -5916,7 +5984,9 @@ def build_playable_drive(
 
             if direct_enabled:
                 _add_step(
-                    'Configured Apps/Salvia with Direct-Boot Handoff enabled (zero-menu ROM launch + auto-return to 360Central)'
+                    'Configured Apps/Salvia with Direct-Boot enabled (native Salvia core .xex launch — zero-menu ROM boot)'
+                    if has_native_cores
+                    else 'Configured Apps/Salvia with Direct-Boot Handoff enabled (zero-menu ROM launch + auto-return to 360Central)'
                 )
             else:
                 _add_step(
@@ -7036,14 +7106,25 @@ def detect_salvia_bridge_status(target_or_root=None, repo_root='', pkg_cache_dir
         try:
             entries = target_or_root.list_names(salvia_rel)
             names_lo = {n.lower(): n for n in entries}
+            _native_core_probes = {
+                'xbox64.xex', 'snes9x2010.xex', 'snes9x.xex', 'nestopia.xex',
+                'pcsxr-360.xex', 'genesis-plus-gx.xex', 'vba-next.xex', 'mgba.xex',
+                'gambatte.xex', 'fbneo.xex', 'mame-2003-plus.xex', 'picodrive.xex',
+            }
+            has_native_cores = any(k in names_lo for k in _native_core_probes)
             xex_name = next(
                 (names_lo[k] for k in ('salvia.xex', 'default.xex') if k in names_lo),
-                ''
+                next((names_lo[k] for k in _native_core_probes if k in names_lo), '')
             )
             if not xex_name:
                 return result
             result['installed'] = True
             result['xex_path'] = f'{salvia_rel}/{xex_name}'
+            if has_native_cores:
+                result['mode'] = 'direct_boot'
+                result['bridge_version'] = 2
+                result['note'] = 'Salvia 360 native per-core Direct-Boot is active on this console (zero-menu ROM boot).'
+                return result
             if 'salvia_bridge.json' in names_lo:
                 result['has_manifest'] = True
                 raw = target_or_root.read_text_file(f'{salvia_rel}/salvia_bridge.json') or ''
@@ -7066,8 +7147,18 @@ def detect_salvia_bridge_status(target_or_root=None, repo_root='', pkg_cache_dir
     if not os.path.isdir(salvia_dir):
         return result
 
+    _native_core_probes = (
+        'xbox64.xex', 'Snes9x2010.xex', 'Snes9x.xex', 'Nestopia.xex',
+        'pcsxr-360.xex', 'Genesis-Plus-GX.xex', 'vba-next.xex', 'mgba.xex',
+        'Gambatte.xex', 'fbneo.xex', 'mame-2003-plus.xex', 'picodrive.xex',
+    )
+    has_native_cores = any(
+        os.path.isfile(os.path.join(salvia_dir, cn)) or os.path.isfile(os.path.join(salvia_dir, cn.lower()))
+        for cn in _native_core_probes
+    )
+
     xex_path = ''
-    for cand_name in ('Salvia.xex', 'salvia.xex', 'default.xex', 'Default.xex'):
+    for cand_name in ('Salvia.xex', 'salvia.xex', 'default.xex', 'Default.xex') + _native_core_probes:
         cand = os.path.join(salvia_dir, cand_name)
         if os.path.isfile(cand):
             xex_path = cand
@@ -7095,10 +7186,14 @@ def detect_salvia_bridge_status(target_or_root=None, repo_root='', pkg_cache_dir
     has_marker = scan_file_for_marker(xex_path, SALVIA_DIRECT_BOOT_MARKER)
     result['has_binary_marker'] = has_marker
 
-    if has_marker or manifest_direct:
+    if has_native_cores or has_marker or manifest_direct:
         result['mode'] = 'direct_boot'
-        result['bridge_version'] = max(manifest_ver, 1)
-        result['note'] = 'Salvia 360 Direct-Boot Handoff ready (zero-menu retro boot + auto-return to 360Central).'
+        result['bridge_version'] = max(manifest_ver, 2 if has_native_cores else 1)
+        result['note'] = (
+            'Salvia 360 native per-core Direct-Boot ready (zero-menu ROM launch across all installed cores).'
+            if has_native_cores
+            else 'Salvia 360 Direct-Boot Handoff ready (zero-menu retro boot + auto-return to 360Central).'
+        )
     else:
         result['mode'] = 'stock'
         result['note'] = (
@@ -7172,6 +7267,40 @@ def sync_covers_to_target(target, assets_cache_dir, progress_cb=None, cancel_eve
     if isinstance(target, LocalTarget):
         dest_abs = target.resolve(dest_rel)
         os.makedirs(dest_abs, exist_ok=True)
+        # Also mirror any legacy md5-keyed desktop covers (rom_<md5>) for ROMs currently on this drive
+        # into canonical console-readable filenames (<console_key>_<Title_Stem>_boxart.<ext>)
+        roms_rel = target.config.get('roms_path', 'Apps/Salvia/roms').strip('/')
+        roms_abs = target.resolve(roms_rel) if roms_rel else ''
+        if roms_abs and os.path.isdir(roms_abs):
+            try:
+                for sub_folder in os.listdir(roms_abs):
+                    cdir = os.path.join(roms_abs, sub_folder)
+                    if not os.path.isdir(cdir) or _is_ignorable_dotfile(sub_folder):
+                        continue
+                    for rroot, _, rfiles in os.walk(cdir):
+                        for rfn in rfiles:
+                            if _is_ignorable_dotfile(rfn) or rfn.endswith('.part'):
+                                continue
+                            full_rom = os.path.join(rroot, rfn)
+                            md5_key = 'rom_' + hashlib.md5(full_rom.encode('utf-8')).hexdigest()[:10]
+                            title_stem = os.path.splitext(rfn)[0].replace('_', ' ').strip()
+                            for ckey_cand in (sub_folder.lower(),):
+                                legacy = get_cached_asset_path(ckey_cand, md5_key, 'boxart', assets_cache_dir)
+                                if legacy:
+                                    _mirror_console_cover_alias(legacy, ckey_cand, title_stem, 'boxart', assets_cache_dir)
+            except OSError:
+                pass
+            # Refresh file list if new canonical aliases were created
+            seen_src = {f[0] for f in files}
+            for fn in sorted(os.listdir(assets_cache_dir)):
+                if _is_ignorable_dotfile(fn) or not fn.lower().endswith(image_exts):
+                    continue
+                full = os.path.join(assets_cache_dir, fn)
+                if os.path.isfile(full) and full not in seen_src:
+                    dest_name = _sanitize_fatx_filename(fn) if is_fatx else fn
+                    files.append((full, dest_name, os.path.getsize(full)))
+            total_files = len(files)
+
         for idx, (src_full, dest_name, fsize) in enumerate(files, 1):
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError('Drive build cancelled by user.')

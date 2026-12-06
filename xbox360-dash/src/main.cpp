@@ -372,6 +372,9 @@ int main(int argc, char** argv) {
         txbm_cfg.assets_cache_path
     );
     scraper_cfg.target_drive = txbm_cfg.source_drive;
+    scraper_cfg.companion_host = settings.companion_host;
+    scraper_cfg.companion_port = settings.companion_port > 0 ? settings.companion_port : c360::kCompanionDefaultHttpPort;
+    scraper_cfg.companion_token = settings.companion_token;
     scraper_cfg.enabled = settings.auto_scrape_covers;
     asset_scraper.Start(scraper_cfg);
 
@@ -895,6 +898,14 @@ int main(int argc, char** argv) {
                         settings.companion_port = companion.HttpPort();
                         settings.companion_token = companion.Token();
                         c360::SaveDashboardSettings(dash_dir, settings);
+                        // Immediately enable LAN PC Companion cover art scraping for missing covers
+                        scraper_cfg.companion_host = companion.HostIp();
+                        scraper_cfg.companion_port = companion.HttpPort();
+                        scraper_cfg.companion_token = companion.Token();
+                        if (scraper_cfg.enabled) {
+                            asset_scraper.Start(scraper_cfg);
+                            asset_scraper.EnqueueMissingCovers(library.Items(), 64);
+                        }
                         companion.FetchStatus(companion_status, perr);
                         ui.SetCompanionState(companion_status, companion.HostIp(), companion.HttpPort(),
                                              static_cast<int>(pending_wishlist.size()),
@@ -1452,8 +1463,10 @@ int main(int argc, char** argv) {
     ui.Update(in, reloaded); // Open Quick Menu
     in = c360::InputFrame();
     in.btn_a = true;
-    ui.Update(in, reloaded); // Toggle Grid -> Coverflow
-    std::cout << "  ui_layout_after_toggle : " << (ui.CurrentLayout() == c360::LAYOUT_COVERFLOW ? "coverflow" : "grid") << "\n";
+    ui.Update(in, reloaded); // Toggle 3D Boxes -> Grid
+    std::cout << "  ui_layout_after_toggle : "
+              << (ui.CurrentLayout() == c360::LAYOUT_COVERFLOW ? "coverflow"
+                  : (ui.CurrentLayout() == c360::LAYOUT_BLADES ? "blades" : "grid")) << "\n";
 
     // Exercise TextureCache LRU eviction with tight 512 KB budget (2 textures max)
     ui.Cache().Init(512 * 1024);

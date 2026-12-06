@@ -277,7 +277,7 @@ private:
     };
 
     static const int kTabCount = 8;
-    static const int kGridCols = 5;
+    static const int kGridCols = 4;
     static const int kGridRowsVisible = 2;
 
     int active_tab_;
@@ -456,10 +456,26 @@ private:
         float x2, float y2, float x3, float y3,
         TextureHandle tex, u32 tint
     );
+    void DrawSkewedQuadUV(
+        float x0, float y0, float x1, float y1,
+        float x2, float y2, float x3, float y3,
+        float u0, float v0, float u1, float v1,
+        TextureHandle tex, u32 tint
+    );
+    void DrawSkewedQuadColors(
+        float x0, float y0, u32 c0,
+        float x1, float y1, u32 c1,
+        float x2, float y2, u32 c2,
+        float x3, float y3, u32 c3
+    );
     void DrawText(float x, float y, const std::string& text, float scale, u32 color);
     void DrawTextCentered(float cx, float y, const std::string& text, float scale, u32 color);
     void DrawPill(float x, float y, const std::string& label, float scale, u32 bg_col, u32 fg_col);
     static u32 ConsoleAccentColor(const LibraryItem& it);
+    static u32 ConsoleBannerColor(const LibraryItem& it);
+    static u32 ConsoleSpineColor(const LibraryItem& it);
+    static std::string ConsoleBannerLabel(const LibraryItem& it);
+    void DrawGameBox3D(const LibraryItem& it, float rel, bool is_focused);
 
     void RenderHeader(const LibraryDb& db, const std::vector<MountedDriveInfo>& drives, const ScanProgress& scan);
     void RenderFilterBar();

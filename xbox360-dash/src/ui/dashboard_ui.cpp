@@ -57,7 +57,7 @@ DashboardUI::DashboardUI()
       retro_filter_(""),
       sort_mode_("title"),
       search_query_(""),
-      layout_(LAYOUT_GRID),
+      layout_(LAYOUT_COVERFLOW),
       overlay_(OVERLAY_NONE),
       selected_index_(0),
       detail_btn_index_(0),
@@ -149,9 +149,9 @@ const std::string& DashboardUI::ActiveTabKey() const {
 }
 
 void DashboardUI::ApplySettings(const DashboardSettings& settings) {
-    if (settings.layout_mode == "coverflow") layout_ = LAYOUT_COVERFLOW;
+    if (settings.layout_mode == "grid") layout_ = LAYOUT_GRID;
     else if (settings.layout_mode == "blades") layout_ = LAYOUT_BLADES;
-    else layout_ = LAYOUT_GRID;
+    else layout_ = LAYOUT_COVERFLOW;
     sort_mode_ = settings.sort_mode.empty() ? std::string("title") : settings.sort_mode;
     salvia_auto_resume_ = settings.salvia_auto_resume;
     active_tab_ = 0;
@@ -194,9 +194,9 @@ void DashboardUI::ApplyTheme(const ThemeDefinition& theme, bool apply_layout) {
     kColScrim        = theme_.col_scrim;
 
     if (apply_layout) {
-        if (theme_.default_layout == "coverflow") layout_ = LAYOUT_COVERFLOW;
+        if (theme_.default_layout == "grid") layout_ = LAYOUT_GRID;
         else if (theme_.default_layout == "blades") layout_ = LAYOUT_BLADES;
-        else layout_ = LAYOUT_GRID;
+        else layout_ = LAYOUT_COVERFLOW;
     }
 }
 
@@ -735,9 +735,9 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
         if (in.nav_down) quick_menu_index_ = (quick_menu_index_ + 1) % kMenuCount;
         if (in.btn_a) {
             if (quick_menu_index_ == 0) {
-                if (layout_ == LAYOUT_GRID) layout_ = LAYOUT_COVERFLOW;
-                else if (layout_ == LAYOUT_COVERFLOW) layout_ = LAYOUT_BLADES;
-                else layout_ = LAYOUT_GRID;
+                if (layout_ == LAYOUT_COVERFLOW) layout_ = LAYOUT_GRID;
+                else if (layout_ == LAYOUT_GRID) layout_ = LAYOUT_BLADES;
+                else layout_ = LAYOUT_COVERFLOW;
                 overlay_ = OVERLAY_NONE;
                 act.type = ACTION_SAVE_SETTINGS;
             } else if (quick_menu_index_ == 1) {
@@ -1454,7 +1454,7 @@ bool DashboardUI::InitGraphics(IDirect3DDevice9* device) {
     }
 
     font_.Init(device_);
-    tex_cache_.Init(device_, 24 * 1024 * 1024);
+    tex_cache_.Init(device_, 32 * 1024 * 1024);
     return true;
 }
 
@@ -1514,14 +1514,39 @@ void DashboardUI::DrawSkewedQuad(
     float x2, float y2, float x3, float y3,
     TextureHandle tex, u32 tint
 ) {
+    DrawSkewedQuadUV(x0, y0, x1, y1, x2, y2, x3, y3, 0.0f, 0.0f, 1.0f, 1.0f, tex, tint);
+}
+
+void DashboardUI::DrawSkewedQuadUV(
+    float x0, float y0, float x1, float y1,
+    float x2, float y2, float x3, float y3,
+    float u0, float v0, float u1, float v1,
+    TextureHandle tex, u32 tint
+) {
     QuadVertex v[4] = {
-        { x0, y0, 0.0f, tint, 0.0f, 0.0f },
-        { x1, y1, 0.0f, tint, 1.0f, 0.0f },
-        { x2, y2, 0.0f, tint, 0.0f, 1.0f },
-        { x3, y3, 0.0f, tint, 1.0f, 1.0f },
+        { x0, y0, 0.0f, tint, u0, v0 },
+        { x1, y1, 0.0f, tint, u1, v0 },
+        { x2, y2, 0.0f, tint, u0, v1 },
+        { x3, y3, 0.0f, tint, u1, v1 },
     };
     device_->SetTexture(0, tex ? tex : white_tex_);
     device_->SetPixelShader(ps_textured_);
+    device_->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(QuadVertex));
+}
+
+void DashboardUI::DrawSkewedQuadColors(
+    float x0, float y0, u32 c0,
+    float x1, float y1, u32 c1,
+    float x2, float y2, u32 c2,
+    float x3, float y3, u32 c3
+) {
+    QuadVertex v[4] = {
+        { x0, y0, 0.0f, c0, 0.0f, 0.0f },
+        { x1, y1, 0.0f, c1, 1.0f, 0.0f },
+        { x2, y2, 0.0f, c2, 0.0f, 1.0f },
+        { x3, y3, 0.0f, c3, 1.0f, 1.0f },
+    };
+    device_->SetPixelShader(ps_color_);
     device_->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(QuadVertex));
 }
 
@@ -1630,7 +1655,7 @@ bool DashboardUI::InitGraphics(uint32_t display_width, uint32_t display_height) 
         ShutdownGraphics();
         return false;
     }
-    tex_cache_.Init(24 * 1024 * 1024);
+    tex_cache_.Init(32 * 1024 * 1024);
     cpu_batch_.reserve(1024);
     vb_slot_ = 0;
     vb_cursor_ = 0;
@@ -1794,12 +1819,36 @@ void DashboardUI::DrawSkewedQuad(
     float x2, float y2, float x3, float y3,
     TextureHandle tex, u32 tint
 ) {
+    DrawSkewedQuadUV(x0, y0, x1, y1, x2, y2, x3, y3, 0.0f, 0.0f, 1.0f, 1.0f, tex, tint);
+}
+
+void DashboardUI::DrawSkewedQuadUV(
+    float x0, float y0, float x1, float y1,
+    float x2, float y2, float x3, float y3,
+    float u0, float v0, float u1, float v1,
+    TextureHandle tex, u32 tint
+) {
     SetBatchState(tex ? tex : &white_tex_, tex == NULL);
     PushQuadVerts(
-        x0, y0, tint, 0.0f, 0.0f,
-        x1, y1, tint, 1.0f, 0.0f,
-        x2, y2, tint, 0.0f, 1.0f,
-        x3, y3, tint, 1.0f, 1.0f
+        x0, y0, tint, u0, v0,
+        x1, y1, tint, u1, v0,
+        x2, y2, tint, u0, v1,
+        x3, y3, tint, u1, v1
+    );
+}
+
+void DashboardUI::DrawSkewedQuadColors(
+    float x0, float y0, u32 c0,
+    float x1, float y1, u32 c1,
+    float x2, float y2, u32 c2,
+    float x3, float y3, u32 c3
+) {
+    SetBatchState(&white_tex_, true);
+    PushQuadVerts(
+        x0, y0, c0, 0.0f, 0.0f,
+        x1, y1, c1, 1.0f, 0.0f,
+        x2, y2, c2, 0.0f, 1.0f,
+        x3, y3, c3, 1.0f, 1.0f
     );
 }
 
@@ -1837,15 +1886,99 @@ void DashboardUI::DrawPill(float x, float y, const std::string& label, float sca
     DrawText(x + 7.0f, y + 4.0f, label, scale, fg_col);
 }
 
-u32 DashboardUI::ConsoleAccentColor(const LibraryItem& it) {
-    switch (it.category) {
-        case CAT_XBOX360:  return kColXboxGreen;
-        case CAT_XBLA:     return 0xFF2EA043;
-        case CAT_XBOX_OG:  return 0xFF1F6FEB;
-        case CAT_HOMEBREW: return 0xFFA371F7;
-        case CAT_RETRO:
-        default:           return kColAccent;
+static u32 ModulateArgb(u32 argb, float factor) {
+    if (factor < 0.0f) factor = 0.0f;
+    u32 a = (argb >> 24) & 0xFFu;
+    u32 r = static_cast<u32>(static_cast<float>((argb >> 16) & 0xFFu) * factor);
+    u32 g = static_cast<u32>(static_cast<float>((argb >> 8)  & 0xFFu) * factor);
+    u32 b = static_cast<u32>(static_cast<float>( argb        & 0xFFu) * factor);
+    if (r > 255u) r = 255u;
+    if (g > 255u) g = 255u;
+    if (b > 255u) b = 255u;
+    return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
+static u32 WithAlphaArgb(u32 argb, u32 alpha_byte) {
+    return ((alpha_byte & 0xFFu) << 24) | (argb & 0x00FFFFFFu);
+}
+
+static void ComputeCoverFitUV(
+    float img_aspect, float box_aspect,
+    float& out_u0, float& out_v0, float& out_u1, float& out_v1
+) {
+    out_u0 = 0.0f; out_v0 = 0.0f;
+    out_u1 = 1.0f; out_v1 = 1.0f;
+    if (img_aspect <= 0.05f || box_aspect <= 0.05f) return;
+
+    if (img_aspect > box_aspect * 1.03f) {
+        // Image is wider than sleeve: crop left/right like CSS object-fit: cover
+        float keep = box_aspect / img_aspect;
+        if (keep < 0.50f) keep = 0.50f;
+        float pad = (1.0f - keep) * 0.5f;
+        out_u0 = pad;
+        out_u1 = 1.0f - pad;
+    } else if (img_aspect < box_aspect * 0.97f) {
+        // Image is taller than sleeve: crop top/bottom slightly, biased slightly upward so logos stay visible
+        float keep = img_aspect / box_aspect;
+        if (keep < 0.50f) keep = 0.50f;
+        float pad = (1.0f - keep) * 0.42f;
+        out_v0 = pad;
+        out_v1 = pad + keep;
     }
+}
+
+u32 DashboardUI::ConsoleAccentColor(const LibraryItem& it) {
+    if (it.category == CAT_XBOX360)  return kColXboxGreen;
+    if (it.category == CAT_XBLA)     return 0xFF4ADE80;
+    if (it.category == CAT_XBOX_OG)  return 0xFF2EA043;
+    if (it.category == CAT_HOMEBREW) return 0xFFA371F7;
+
+    std::string ck = ToLowerAscii(it.console_key);
+    if (ck == "n64")         return 0xFF60A5FA;
+    if (ck == "snes")        return 0xFFA78BFA;
+    if (ck == "nes")         return 0xFFF87171;
+    if (ck == "ps1")         return 0xFF38BDF8;
+    if (ck == "gba")         return 0xFF818CF8;
+    if (ck == "gb")          return 0xFF34D399;
+    if (ck == "megadrive" || ck == "sega_cd" || ck == "sega32x" || ck == "mastersystem" || ck == "gamegear") {
+        return 0xFF3B82F6;
+    }
+    if (ck == "arcade" || ck == "mame2003" || ck == "neo_geo_cd") return 0xFFFBBF24;
+    if (ck == "pce" || ck == "pce_cd" || ck == "pcfx")            return 0xFFFB923C;
+    return kColAccent;
+}
+
+u32 DashboardUI::ConsoleBannerColor(const LibraryItem& it) {
+    if (it.category == CAT_XBOX360)  return 0xFF1A6B2A;
+    if (it.category == CAT_XBLA)     return 0xFF1F7A38;
+    if (it.category == CAT_XBOX_OG)  return 0xFF14532D;
+    if (it.category == CAT_HOMEBREW) return 0xFF4C2889;
+
+    std::string ck = ToLowerAscii(it.console_key);
+    if (ck == "n64")         return 0xFF1E3A8A;
+    if (ck == "snes")        return 0xFF4C1D95;
+    if (ck == "nes")         return 0xFF991B1B;
+    if (ck == "ps1")         return 0xFF1E293B;
+    if (ck == "gba")         return 0xFF312E81;
+    if (ck == "gb")          return 0xFF115E59;
+    if (ck == "megadrive" || ck == "sega_cd" || ck == "sega32x" || ck == "mastersystem" || ck == "gamegear") {
+        return 0xFF1D4ED8;
+    }
+    if (ck == "arcade" || ck == "mame2003" || ck == "neo_geo_cd") return 0xFF92400E;
+    if (ck == "pce" || ck == "pce_cd" || ck == "pcfx")            return 0xFF9A3412;
+    return 0xFF1E3A5F;
+}
+
+u32 DashboardUI::ConsoleSpineColor(const LibraryItem& it) {
+    return ModulateArgb(ConsoleBannerColor(it), 0.72f);
+}
+
+std::string DashboardUI::ConsoleBannerLabel(const LibraryItem& it) {
+    std::string s = !it.console_name.empty() ? it.console_name : it.console_key;
+    for (size_t i = 0; i < s.size(); ++i) {
+        s[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[i])));
+    }
+    return s;
 }
 
 void DashboardUI::RenderHeader(
@@ -1853,143 +1986,137 @@ void DashboardUI::RenderHeader(
     const std::vector<MountedDriveInfo>& drives,
     const ScanProgress& scan
 ) {
-    DrawRect(0.0f, 0.0f, 1280.0f, 62.0f, kColBgSecondary);
-    DrawRect(0.0f, 62.0f, 1280.0f, 2.0f, kColBorder);
+    (void)drives;
+    DrawRect(0.0f, 0.0f, 1280.0f, 66.0f, kColBgSecondary);
+    DrawRect(0.0f, 66.0f, 1280.0f, 2.0f, kColBorder);
 
-    // Brand emblem + title
-    DrawRect(36.0f, 16.0f, 28.0f, 28.0f, kColXboxGreen);
-    DrawText(42.0f, 23.0f, "36", 1.75f, kColBgPrimary);
-    DrawText(76.0f, 19.0f, "360Central", 2.5f, kColTextPrimary);
+    // Left: Crisp pixel brand emblem
+    DrawRect(48.0f, 18.0f, 30.0f, 30.0f, kColXboxGreen);
+    DrawText(54.0f, 25.0f, "36", 1.85f, kColBgPrimary);
+    DrawText(88.0f, 22.0f, "360Central", 2.4f, kColTextPrimary);
 
-    char count_buf[64];
-    C360_SNPRINTF(
-        count_buf, sizeof(count_buf),
-        "%u titles  |  %s",
-        static_cast<unsigned int>(filtered_indices_.size()),
-        layout_ == LAYOUT_COVERFLOW ? "Coverflow" : (layout_ == LAYOUT_BLADES ? "Blades" : "Grid")
-    );
-    DrawPill(268.0f, 18.0f, count_buf, 1.45f, kColBgElevated, kColTextMuted);
+    // Center-Left: Active Console Top Bar (describes the focused game's console, matching desktop app)
+    const LibraryItem* cur = FocusedItem(db);
+    if (cur) {
+        u32 con_bg = ConsoleBannerColor(*cur);
+        u32 con_ac = ConsoleAccentColor(*cur);
+        std::string con_lbl = ConsoleBannerLabel(*cur);
+        char idx_buf[32];
+        C360_SNPRINTF(idx_buf, sizeof(idx_buf), "%d / %u",
+                      selected_index_ + 1,
+                      static_cast<unsigned int>(filtered_indices_.size()));
 
-    // Live SMC thermal & FTP status badge in top status bar
-    if (telemetry_.sensors_valid) {
-        char hw_buf[96];
-        C360_SNPRINTF(
-            hw_buf, sizeof(hw_buf),
-            "CPU %.0fC  GPU %.0fC  FAN %d%%",
-            telemetry_.cpu_temp_c,
-            telemetry_.gpu_temp_c,
-            telemetry_.active_fan_percent
-        );
-        u32 temp_col = (telemetry_.cpu_temp_c >= 75.0f || telemetry_.gpu_temp_c >= 75.0f)
-            ? kColDanger
-            : ((telemetry_.cpu_temp_c >= 65.0f || telemetry_.gpu_temp_c >= 65.0f) ? kColWarning : kColXboxGreen);
-        DrawPill(468.0f, 18.0f, hw_buf, 1.4f, kColBgElevated, temp_col);
+        float bar_x = 304.0f;
+        float lbl_w = BitmapFont::MeasureWidth(con_lbl, 1.55f);
+        float cnt_w = BitmapFont::MeasureWidth(idx_buf, 1.35f);
+        float bar_w = lbl_w + cnt_w + 54.0f;
+        if (bar_w > 540.0f) bar_w = 540.0f;
+
+        DrawRect(bar_x, 16.0f, bar_w, 34.0f, WithAlphaArgb(con_bg, 0xCCu));
+        DrawRect(bar_x, 16.0f, 5.0f, 34.0f, con_ac);
+        DrawRectOutline(bar_x, 16.0f, bar_w, 34.0f, 1.0f, WithAlphaArgb(con_ac, 0x99u));
+        DrawText(bar_x + 16.0f, 26.0f,
+                 BitmapFont::Truncate(con_lbl, bar_w - cnt_w - 42.0f, 1.55f),
+                 1.55f, kColTextPrimary);
+        DrawText(bar_x + bar_w - cnt_w - 14.0f, 27.0f, idx_buf, 1.35f, WithAlphaArgb(kColTextPrimary, 0xBBu));
+    } else {
+        char count_buf[48];
+        C360_SNPRINTF(count_buf, sizeof(count_buf), "%u titles", static_cast<unsigned int>(filtered_indices_.size()));
+        DrawPill(304.0f, 19.0f, count_buf, 1.45f, kColBgElevated, kColTextMuted);
     }
 
-    // Background scan badge, PC Companion status badge, FTP IP badge, or drive status pills on right
+    // Right: Spacious minimal status (max 2 clean pills — never overcrowded)
     if (scan.running) {
-        DrawPill(840.0f, 18.0f, BitmapFont::Truncate("Scanning: " + scan.current_stage, 390.0f, 1.45f),
-                 1.45f, kColAccentSoft, kColAccent);
+        std::string st = BitmapFont::Truncate("Scanning: " + scan.current_stage, 340.0f, 1.4f);
+        float pw = BitmapFont::MeasureWidth(st, 1.4f) + 18.0f;
+        DrawPill(1232.0f - pw, 20.0f, st, 1.4f, kColAccentSoft, kColAccent);
     } else {
-        float dx = 1244.0f;
+        float dx = 1232.0f;
+        int pills_drawn = 0;
+
         if (launch_ini_) {
             LiveSafetyReport lsr = launch_ini_->EvaluateLiveSafety();
             if (!lsr.is_safe) {
-                float pw = BitmapFont::MeasureWidth(lsr.badge_text, 1.35f) + 14.0f;
+                float pw = BitmapFont::MeasureWidth(lsr.badge_text, 1.35f) + 16.0f;
                 dx -= pw;
-                DrawPill(dx, 19.0f, lsr.badge_text, 1.35f, 0xFF4A1515, kColDanger);
-                dx -= 8.0f;
+                DrawPill(dx, 20.0f, lsr.badge_text, 1.35f, 0xFF4A1515, kColDanger);
+                dx -= 12.0f;
+                ++pills_drawn;
             }
         }
-        if (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) {
-            const char* s_lbl = (stream_cfg_.audio_enabled && stream_cfg_.video_enabled)
-                ? "AUDIO+VID LIVE"
-                : (stream_cfg_.audio_enabled ? "BT AUDIO LIVE" : "VIDEO LIVE");
-            float pw = BitmapFont::MeasureWidth(s_lbl, 1.35f) + 14.0f;
+        if (pills_drawn < 2 && telemetry_.sensors_valid) {
+            char tbuf[32];
+            C360_SNPRINTF(tbuf, sizeof(tbuf), "CPU %.0fC", telemetry_.cpu_temp_c);
+            u32 tcol = (telemetry_.cpu_temp_c >= 75.0f || telemetry_.gpu_temp_c >= 75.0f)
+                ? kColDanger
+                : ((telemetry_.cpu_temp_c >= 65.0f || telemetry_.gpu_temp_c >= 65.0f) ? kColWarning : kColXboxGreen);
+            float pw = BitmapFont::MeasureWidth(tbuf, 1.35f) + 16.0f;
             dx -= pw;
-            DrawPill(dx, 19.0f, s_lbl, 1.35f, 0xFF193524, kColXboxGreen);
-            dx -= 8.0f;
+            DrawPill(dx, 20.0f, tbuf, 1.35f, kColBgElevated, tcol);
+            dx -= 12.0f;
+            ++pills_drawn;
         }
-        if (companion_status_.connected) {
-            std::string badge = !companion_status_.badge_text.empty()
-                ? companion_status_.badge_text
-                : ("PC Connected - " + (companion_status_.os_name.empty() ? std::string("PC") : companion_status_.os_name));
-            float pw = BitmapFont::MeasureWidth(badge, 1.35f) + 14.0f;
+        if (pills_drawn < 2 && companion_status_.connected) {
+            const char* lbl = "PC Online";
+            float pw = BitmapFont::MeasureWidth(lbl, 1.35f) + 16.0f;
             dx -= pw;
-            DrawPill(dx, 19.0f, badge, 1.35f, 0xFF193524, kColXboxGreen);
-            dx -= 8.0f;
-        } else if (wishlist_count_ > 0) {
-            char wbuf[64];
-            C360_SNPRINTF(wbuf, sizeof(wbuf), "PC Offline (%d Wishlist)", wishlist_count_);
-            float pw = BitmapFont::MeasureWidth(wbuf, 1.35f) + 14.0f;
+            DrawPill(dx, 20.0f, lbl, 1.35f, 0xFF193524, kColXboxGreen);
+            dx -= 12.0f;
+            ++pills_drawn;
+        } else if (pills_drawn < 2 && ftp_running_) {
+            char fbuf[48];
+            C360_SNPRINTF(fbuf, sizeof(fbuf), "FTP %s", telemetry_.ip_address.c_str());
+            float pw = BitmapFont::MeasureWidth(fbuf, 1.35f) + 16.0f;
             dx -= pw;
-            DrawPill(dx, 19.0f, wbuf, 1.35f, 0xFF3A2D12, kColWarning);
-            dx -= 8.0f;
-        }
-        if (ftp_running_) {
-            char ftp_buf[64];
-            C360_SNPRINTF(ftp_buf, sizeof(ftp_buf), "FTP %s:%d", telemetry_.ip_address.c_str(), ftp_port_);
-            float pw = BitmapFont::MeasureWidth(ftp_buf, 1.35f) + 14.0f;
-            dx -= pw;
-            DrawPill(dx, 19.0f, ftp_buf, 1.35f, kColAccentSoft, kColAccent);
-            dx -= 8.0f;
-        }
-        for (size_t i = 0; i < drives.size(); ++i) {
-            if (!drives[i].available || ToLowerAscii(drives[i].mount_name) == "hddx:") continue;
-            std::string lbl = drives[i].mount_name + " " + FormatSizeHuman(drives[i].free_bytes);
-            float pw = BitmapFont::MeasureWidth(lbl, 1.35f) + 14.0f;
-            if (dx - pw < 720.0f) break;
-            dx -= pw;
-            DrawPill(dx, 19.0f, lbl, 1.35f,
-                     drives[i].has_txbm ? 0xFF193524 : kColBgElevated,
-                     drives[i].has_txbm ? kColXboxGreen : kColTextMuted);
-            dx -= 8.0f;
+            DrawPill(dx, 20.0f, fbuf, 1.35f, kColAccentSoft, kColAccent);
+            dx -= 12.0f;
+            ++pills_drawn;
         }
     }
-    (void)db;
 }
 
 void DashboardUI::RenderFilterBar() {
-    DrawRect(0.0f, 64.0f, 1280.0f, 44.0f, kColBgPrimary);
-    DrawRect(0.0f, 108.0f, 1280.0f, 1.0f, kColBorder);
+    DrawRect(0.0f, 68.0f, 1280.0f, 46.0f, kColBgPrimary);
+    DrawRect(0.0f, 114.0f, 1280.0f, 1.0f, kColBorder);
 
-    float tx = 36.0f;
+    float tx = 48.0f;
     for (int i = 0; i < kTabCount; ++i) {
         std::string lbl = kTabLabels[i];
         if (i == 4 && !retro_filter_.empty()) {
             lbl += ": " + retro_filter_;
         }
-        float w = BitmapFont::MeasureWidth(lbl, 1.6f) + 22.0f;
+        float w = BitmapFont::MeasureWidth(lbl, 1.55f) + 26.0f;
         bool active = (i == active_tab_);
         if (active) {
-            DrawRect(tx, 70.0f, w, 32.0f, kColAccentSoft);
-            DrawRect(tx, 105.0f, w, 3.0f, kColAccent);
+            DrawRect(tx, 75.0f, w, 34.0f, kColAccentSoft);
+            DrawRect(tx, 110.0f, w, 4.0f, kColAccent);
         }
-        DrawText(tx + 11.0f, 79.0f, lbl, 1.6f, active ? kColTextPrimary : kColTextMuted);
-        tx += w + 8.0f;
+        DrawText(tx + 13.0f, 86.0f, lbl, 1.55f, active ? kColTextPrimary : kColTextMuted);
+        tx += w + 12.0f;
     }
 
     if (!search_query_.empty()) {
         std::string sq = "Search: " + search_query_;
-        float sw = BitmapFont::MeasureWidth(sq, 1.5f) + 16.0f;
-        DrawPill(1244.0f - sw, 74.0f, sq, 1.5f, 0xFF3A2D12, kColWarning);
+        float sw = BitmapFont::MeasureWidth(sq, 1.45f) + 18.0f;
+        DrawPill(1232.0f - sw, 78.0f, sq, 1.45f, 0xFF3A2D12, kColWarning);
     }
 }
 
 void DashboardUI::RenderGrid(const LibraryDb& db) {
     const std::vector<LibraryItem>& items = db.Items();
     if (filtered_indices_.empty()) {
-        DrawTextCentered(640.0f, 320.0f, "No titles found in this category.", 2.2f, kColTextMuted);
-        DrawTextCentered(640.0f, 355.0f, "Press LB/RB to switch tabs or Back -> Rescan Drives.", 1.5f, kColTextMuted);
+        DrawTextCentered(640.0f, 325.0f, "No titles found in this category.", 2.2f, kColTextMuted);
+        DrawTextCentered(640.0f, 368.0f, "Press LB/RB to switch tabs or Back -> Rescan Drives.", 1.5f, kColTextMuted);
         return;
     }
 
-    const float kMarginX = 40.0f;
-    const float kStartY  = 126.0f;
-    const float kGapX    = 18.0f;
-    const float kGapY    = 18.0f;
-    const float kCardW   = 225.0f;
-    const float kCardH   = 258.0f;
+    // Spacious 4-column box grid with console top bar + aspect-fitted cover art
+    const float kMarginX = 48.0f;
+    const float kStartY  = 134.0f;
+    const float kGapX    = 28.0f;
+    const float kGapY    = 24.0f;
+    const float kCardW   = 275.0f;
+    const float kCardH   = 246.0f;
 
     int first_row = static_cast<int>(scroll_row_visual_);
     if (first_row < 0) first_row = 0;
@@ -1997,7 +2124,7 @@ void DashboardUI::RenderGrid(const LibraryDb& db) {
 
     for (int row = first_row; row <= last_row; ++row) {
         float y = kStartY + (static_cast<float>(row) - scroll_row_visual_) * (kCardH + kGapY);
-        if (y + kCardH < 108.0f || y > 670.0f) continue;
+        if (y + kCardH < 114.0f || y > 668.0f) continue;
 
         for (int col = 0; col < kGridCols; ++col) {
             int idx = row * kGridCols + col;
@@ -2007,49 +2134,53 @@ void DashboardUI::RenderGrid(const LibraryDb& db) {
             bool focused = (idx == selected_index_);
             float x = kMarginX + col * (kCardW + kGapX);
 
-            // Card container
-            DrawRect(x, y, kCardW, kCardH, focused ? kColBgElevated : kColBgSecondary);
             u32 accent = ConsoleAccentColor(it);
+            u32 banner = ConsoleBannerColor(it);
 
-            // Artwork area (190px tall)
+            // Subtle drop shadow + box container
+            DrawRect(x + 4.0f, y + 6.0f, kCardW, kCardH, 0x55000000);
+            DrawRect(x, y, kCardW, kCardH, focused ? kColBgElevated : kColBgSecondary);
+
+            // Console top banner bar (matches desktop app & physical disc cases)
+            const float top_bar_h = 26.0f;
+            DrawRect(x, y, kCardW, top_bar_h, banner);
+            DrawRect(x, y + top_bar_h - 2.0f, kCardW, 2.0f, accent);
+            DrawText(x + 10.0f, y + 7.0f,
+                     BitmapFont::Truncate(ConsoleBannerLabel(it), kCardW - 36.0f, 1.25f),
+                     1.25f, kColTextPrimary);
+            if (it.favorite) {
+                DrawText(x + kCardW - 20.0f, y + 6.0f, "*", 1.5f, kColWarning);
+            }
+
+            // Cover art sleeve (fitted via object-fit: cover UVs)
             const float art_x = x + 6.0f;
-            const float art_y = y + 6.0f;
+            const float art_y = y + top_bar_h + 4.0f;
             const float art_w = kCardW - 12.0f;
-            const float art_h = 186.0f;
+            const float art_h = 166.0f;
 
             TextureHandle cover = tex_cache_.GetOrLoadCover(it);
             if (cover) {
-                DrawTexturedQuad(art_x, art_y, art_w, art_h, cover, 0xFFFFFFFF);
+                float u0, v0, u1, v1;
+                ComputeCoverFitUV(tex_cache_.GetCoverAspect(it.id), art_w / art_h, u0, v0, u1, v1);
+                DrawSkewedQuadUV(
+                    art_x, art_y, art_x + art_w, art_y,
+                    art_x, art_y + art_h, art_x + art_w, art_y + art_h,
+                    u0, v0, u1, v1, cover, 0xFFFFFFFF
+                );
             } else {
-                DrawRectGradientV(art_x, art_y, art_w, art_h, 0xFF1D2430, kColBgPrimary);
-                DrawRect(art_x, art_y, art_w, 4.0f, accent);
+                DrawRectGradientV(art_x, art_y, art_w, art_h, 0xFF1A222E, kColBgPrimary);
                 DrawTextCentered(art_x + art_w * 0.5f, art_y + 72.0f,
-                                 BitmapFont::Truncate(it.console_name, art_w - 16.0f, 1.5f),
-                                 1.5f, accent);
-                DrawTextCentered(art_x + art_w * 0.5f, art_y + 100.0f,
-                                 BitmapFont::Truncate(it.title, art_w - 16.0f, 1.4f),
+                                 BitmapFont::Truncate(it.title, art_w - 20.0f, 1.4f),
                                  1.4f, kColTextMuted);
             }
 
-            // Console badge pill & favorite star
-            DrawPill(art_x + 6.0f, art_y + 6.0f,
-                     BitmapFont::Truncate(it.console_name, 130.0f, 1.15f),
-                     1.15f, 0xCC0D1117, accent);
-            if (it.favorite) {
-                DrawPill(art_x + art_w - 28.0f, art_y + 6.0f, "*", 1.4f, 0xCC0D1117, kColWarning);
-            }
+            // Clean title line below artwork
+            DrawText(x + 10.0f, y + 206.0f,
+                     BitmapFont::Truncate(it.title, kCardW - 20.0f, 1.55f),
+                     1.55f, focused ? kColTextPrimary : 0xFFC9D1D9);
 
-            // Title & metadata footer
-            std::string title_line = BitmapFont::Truncate(it.title, kCardW - 18.0f, 1.55f);
-            DrawText(x + 9.0f, y + 202.0f, title_line, 1.55f, focused ? kColTextPrimary : 0xFFC9D1D9);
-
-            std::string sub = FormatSizeHuman(it.size_bytes) + "  " + LaunchKindToString(it.launch_kind);
-            DrawText(x + 9.0f, y + 228.0f, BitmapFont::Truncate(sub, kCardW - 18.0f, 1.25f),
-                     1.25f, kColTextMuted);
-
-            // Focus glow frame
             if (focused) {
-                DrawRectOutline(x - 2.0f, y - 2.0f, kCardW + 4.0f, kCardH + 4.0f, 3.0f, kColAccent);
+                DrawRectOutline(x - 2.0f, y - 2.0f, kCardW + 4.0f, kCardH + 4.0f, 3.0f, accent);
             } else {
                 DrawRectOutline(x, y, kCardW, kCardH, 1.0f, kColBorder);
             }
@@ -2057,74 +2188,311 @@ void DashboardUI::RenderGrid(const LibraryDb& db) {
     }
 }
 
+void DashboardUI::DrawGameBox3D(const LibraryItem& it, float rel, bool is_focused) {
+    float abs_rel = std::fabs(rel);
+    if (abs_rel > 2.65f) return;
+
+    // Smooth continuous interpolation across box size, spacing, tilt, and depth brightness
+    float t = abs_rel;
+    float focus_blend = (t < 1.0f) ? (1.0f - t) : 0.0f; // 1.0 at center, 0.0 at |rel| >= 1
+
+    const float center_x = 640.0f;
+    const float stage_y  = 342.0f - focus_blend * 10.0f; // Gentle heroic lift for center box
+
+    // Generous horizontal spacing so 5 3D game disc boxes breathe with zero crowding
+    float sign = (rel > 0.001f) ? 1.0f : ((rel < -0.001f) ? -1.0f : 0.0f);
+    float offset_x = 0.0f;
+    if (abs_rel <= 1.0f) {
+        offset_x = sign * (abs_rel * 292.0f);
+    } else {
+        offset_x = sign * (292.0f + (abs_rel - 1.0f) * 212.0f);
+    }
+
+    float box_w = 248.0f * focus_blend + (196.0f - (t > 1.0f ? (t - 1.0f) * 32.0f : 0.0f)) * (1.0f - focus_blend);
+    float box_h = 338.0f * focus_blend + (278.0f - (t > 1.0f ? (t - 1.0f) * 40.0f : 0.0f)) * (1.0f - focus_blend);
+    if (box_w < 130.0f) box_w = 130.0f;
+    if (box_h < 185.0f) box_h = 185.0f;
+
+    float cx = center_x + offset_x;
+    float top_y = stage_y - box_h * 0.5f;
+
+    // True 3D perspective foreshortening: outer edge taller, inner edge shorter (angled inward toward viewer)
+    float angle_strength = (abs_rel < 1.0f) ? abs_rel : (1.0f + (abs_rel - 1.0f) * 0.25f);
+    float persp_y = angle_strength * 20.0f;
+
+    float x_left  = cx - box_w * 0.5f;
+    float x_right = cx + box_w * 0.5f;
+
+    // Front cover face corners: (tl, tr, bl, br)
+    float fx0 = x_left,  fx1 = x_right;
+    float fy0 = top_y + (rel < 0.0f ? -persp_y * 0.45f :  persp_y * 0.75f);
+    float fy1 = top_y + (rel > 0.0f ? -persp_y * 0.45f :  persp_y * 0.75f);
+    float fy2 = top_y + box_h - (rel < 0.0f ? -persp_y * 0.45f :  persp_y * 0.75f);
+    float fy3 = top_y + box_h - (rel > 0.0f ? -persp_y * 0.45f :  persp_y * 0.75f);
+
+    float bright = 1.0f - (abs_rel * 0.22f);
+    if (bright < 0.48f) bright = 0.48f;
+    u32 cover_tint  = ModulateArgb(0xFFFFFFFFu, bright);
+    u32 banner_col  = ModulateArgb(ConsoleBannerColor(it), bright);
+    u32 accent_col  = ModulateArgb(ConsoleAccentColor(it), bright);
+    u32 spine_col   = ModulateArgb(ConsoleSpineColor(it), bright);
+    u32 spine_dark  = ModulateArgb(spine_col, 0.58f);
+    u32 plastic_top = ModulateArgb(ConsoleBannerColor(it), bright * 1.15f);
+
+    // 1. Soft floor shadow & subtle mirror reflection directly beneath the 3D box
+    float sh_pad = is_focused ? 16.0f : 10.0f;
+    DrawSkewedQuadColors(
+        fx0 - sh_pad * 0.5f, fy2 + 8.0f,  0x00000000u,
+        fx1 + sh_pad * 0.5f, fy3 + 8.0f,  0x00000000u,
+        fx0 - sh_pad,        fy2 + 24.0f, 0x5A000000u,
+        fx1 + sh_pad,        fy3 + 24.0f, 0x5A000000u
+    );
+    float refl_h = is_focused ? 44.0f : 30.0f;
+    u32 refl_top = WithAlphaArgb(ConsoleBannerColor(it), is_focused ? 0x36u : 0x20u);
+    DrawSkewedQuadColors(
+        fx0, fy2 + 5.0f,          refl_top,
+        fx1, fy3 + 5.0f,          refl_top,
+        fx0, fy2 + 5.0f + refl_h, 0x00000000u,
+        fx1, fy3 + 5.0f + refl_h, 0x00000000u
+    );
+
+    // 2. 3D Plastic Game Disc Case Spine (visible on outer-left for left/center boxes, outer-right for right boxes)
+    bool spine_on_left = (rel <= 0.05f);
+    float spine_w = is_focused ? 13.0f : (14.0f + angle_strength * 11.0f);
+    float spine_dy = is_focused ? 4.0f : (persp_y * 0.35f + 4.0f);
+
+    if (spine_on_left) {
+        float sx0 = fx0 - spine_w;
+        float sy0 = fy0 + spine_dy;
+        float sy2 = fy2 - spine_dy;
+        // Spine main body (shaded front-to-back)
+        DrawSkewedQuadColors(
+            sx0, sy0, spine_dark,
+            fx0, fy0, spine_col,
+            sx0, sy2, spine_dark,
+            fx0, fy2, spine_col
+        );
+        // Spine top console color cap (matches the front console header bar!)
+        float st0 = sy0 + (sy2 - sy0) * 0.145f;
+        float ft0 = fy0 + (fy2 - fy0) * 0.145f;
+        DrawSkewedQuadColors(
+            sx0, sy0, ModulateArgb(banner_col, 0.72f),
+            fx0, fy0, banner_col,
+            sx0, st0, ModulateArgb(banner_col, 0.65f),
+            fx0, ft0, banner_col
+        );
+        // Crisp plastic hinge highlight strip between spine and front face
+        DrawSkewedQuadColors(
+            fx0 - 2.0f, fy0, WithAlphaArgb(0xFFFFFFFFu, 0x48u),
+            fx0 + 1.0f, fy0, WithAlphaArgb(0xFFFFFFFFu, 0x18u),
+            fx0 - 2.0f, fy2, WithAlphaArgb(0xFFFFFFFFu, 0x30u),
+            fx0 + 1.0f, fy2, WithAlphaArgb(0xFFFFFFFFu, 0x10u)
+        );
+        // 3D top plastic case lip
+        float lip_h = is_focused ? 6.0f : 5.0f;
+        DrawSkewedQuadColors(
+            sx0 + 1.0f, sy0 - lip_h + 2.0f, ModulateArgb(plastic_top, 0.75f),
+            fx1 - 2.0f, fy1 - lip_h,        ModulateArgb(plastic_top, 0.85f),
+            fx0,        fy0,                plastic_top,
+            fx1,        fy1,                plastic_top
+        );
+    } else {
+        float sx1 = fx1 + spine_w;
+        float sy1 = fy1 + spine_dy;
+        float sy3 = fy3 - spine_dy;
+        DrawSkewedQuadColors(
+            fx1, fy1, spine_col,
+            sx1, sy1, spine_dark,
+            fx1, fy3, spine_col,
+            sx1, sy3, spine_dark
+        );
+        float ft1 = fy1 + (fy3 - fy1) * 0.145f;
+        float st1 = sy1 + (sy3 - sy1) * 0.145f;
+        DrawSkewedQuadColors(
+            fx1, fy1, banner_col,
+            sx1, sy1, ModulateArgb(banner_col, 0.72f),
+            fx1, ft1, banner_col,
+            sx1, st1, ModulateArgb(banner_col, 0.65f)
+        );
+        DrawSkewedQuadColors(
+            fx1 - 1.0f, fy1, WithAlphaArgb(0xFFFFFFFFu, 0x18u),
+            fx1 + 2.0f, fy1, WithAlphaArgb(0xFFFFFFFFu, 0x48u),
+            fx1 - 1.0f, fy3, WithAlphaArgb(0xFFFFFFFFu, 0x10u),
+            fx1 + 2.0f, fy3, WithAlphaArgb(0xFFFFFFFFu, 0x30u)
+        );
+        float lip_h = 5.0f;
+        DrawSkewedQuadColors(
+            fx0 + 2.0f, fy0 - lip_h,        ModulateArgb(plastic_top, 0.85f),
+            sx1 - 1.0f, sy1 - lip_h + 2.0f, ModulateArgb(plastic_top, 0.75f),
+            fx0,        fy0,                plastic_top,
+            fx1,        fy1,                plastic_top
+        );
+    }
+
+    // 3. Front Case Plastic Frame Base
+    DrawSkewedQuadColors(
+        fx0, fy0, ModulateArgb(0xFF141A22u, bright),
+        fx1, fy1, ModulateArgb(0xFF141A22u, bright),
+        fx0, fy2, ModulateArgb(0xFF0B0F15u, bright),
+        fx1, fy3, ModulateArgb(0xFF0B0F15u, bright)
+    );
+
+    // 4. Console Branded Top Banner Bar across top 14.5% of the front box face (matching desktop app & retail cases)
+    const float kBannerFrac = 0.145f;
+    float b_yl = fy0 + (fy2 - fy0) * kBannerFrac;
+    float b_yr = fy1 + (fy3 - fy1) * kBannerFrac;
+    DrawSkewedQuadColors(
+        fx0, fy0, ModulateArgb(banner_col, 1.15f),
+        fx1, fy1, ModulateArgb(banner_col, 1.15f),
+        fx0, b_yl, banner_col,
+        fx1, b_yr, banner_col
+    );
+    // Crisp bright console accent stripe separating top banner from artwork sleeve
+    float stripe_h = is_focused ? 3.5f : 2.5f;
+    DrawSkewedQuadColors(
+        fx0, b_yl - stripe_h, accent_col,
+        fx1, b_yr - stripe_h, accent_col,
+        fx0, b_yl,            accent_col,
+        fx1, b_yr,            accent_col
+    );
+
+    // 5. Fitted Cover Art Sleeve (lower 85.5% of front face with crisp case inset)
+    float inset_x = is_focused ? 5.0f : 3.5f;
+    float inset_b = is_focused ? 5.0f : 3.5f;
+    float ax0 = fx0 + inset_x;
+    float ax1 = fx1 - inset_x;
+    float t_l = inset_x / (fx1 - fx0);
+    float t_r = 1.0f - t_l;
+    float ay0 = b_yl + (b_yr - b_yl) * t_l + 2.0f;
+    float ay1 = b_yl + (b_yr - b_yl) * t_r + 2.0f;
+    float ay2 = fy2 + (fy3 - fy2) * t_l - inset_b;
+    float ay3 = fy2 + (fy3 - fy2) * t_r - inset_b;
+
+    TextureHandle cover = tex_cache_.GetOrLoadCover(it);
+    if (cover) {
+        float sleeve_w = (ax1 - ax0);
+        float sleeve_h = ((ay2 - ay0) + (ay3 - ay1)) * 0.5f;
+        float u0, v0, u1, v1;
+        ComputeCoverFitUV(tex_cache_.GetCoverAspect(it.id), sleeve_w / (sleeve_h > 1.0f ? sleeve_h : 1.0f),
+                          u0, v0, u1, v1);
+        DrawSkewedQuadUV(ax0, ay0, ax1, ay1, ax0, ay2, ax1, ay3, u0, v0, u1, v1, cover, cover_tint);
+    } else {
+        // Crisp retro-pixel disc-box placeholder sleeve while cover art is loading
+        DrawSkewedQuadColors(
+            ax0, ay0, ModulateArgb(0xFF1B2330u, bright),
+            ax1, ay1, ModulateArgb(0xFF151C27u, bright),
+            ax0, ay2, ModulateArgb(0xFF0E131Bu, bright),
+            ax1, ay3, ModulateArgb(0xFF0A0E14u, bright)
+        );
+        // Subtle pixel disc emblem in center of sleeve
+        float mid_x = (ax0 + ax1) * 0.5f;
+        float mid_y = (ay0 + ay1 + ay2 + ay3) * 0.25f;
+        float disc_r = is_focused ? 34.0f : 22.0f;
+        DrawRectOutline(mid_x - disc_r, mid_y - disc_r - 12.0f, disc_r * 2.0f, disc_r * 2.0f, 2.0f,
+                        WithAlphaArgb(accent_col, 0x55u));
+        DrawRectOutline(mid_x - 8.0f, mid_y - 20.0f, 16.0f, 16.0f, 2.0f,
+                        WithAlphaArgb(accent_col, 0x66u));
+        if (abs_rel < 1.35f) {
+            float ts = is_focused ? 1.55f : 1.15f;
+            DrawTextCentered(mid_x, mid_y + disc_r + 6.0f,
+                             BitmapFont::Truncate(it.title, (ax1 - ax0) - 20.0f, ts),
+                             ts, is_focused ? kColTextPrimary : kColTextMuted);
+        }
+    }
+
+    // 6. Subtle glossy plastic case diagonal sheen on top-left of front face
+    DrawSkewedQuadColors(
+        fx0, fy0,                          0x1EFFFFFFu,
+        fx0 + (fx1 - fx0) * 0.55f, fy0 + (fy1 - fy0) * 0.55f, 0x05FFFFFFu,
+        fx0, fy0 + (fy2 - fy0) * 0.36f,    0x00FFFFFFu,
+        fx0 + (fx1 - fx0) * 0.25f, fy0 + (fy2 - fy0) * 0.22f, 0x00FFFFFFu
+    );
+
+    // 7. Crisp pixel Console Name centered inside the top banner bar (center & inner boxes)
+    if (abs_rel < 1.35f) {
+        float banner_mid_y = ((fy0 + fy1) * 0.5f + (b_yl + b_yr) * 0.5f) * 0.5f;
+        float txt_scale = is_focused ? 1.45f : 1.05f;
+        float text_y = banner_mid_y - BitmapFont::LineHeight(txt_scale) * 0.5f - 1.0f;
+        DrawTextCentered(cx, text_y,
+                         BitmapFont::Truncate(ConsoleBannerLabel(it), box_w - 22.0f, txt_scale),
+                         txt_scale, is_focused ? 0xFFFFFFFFu : ModulateArgb(0xFFE6EDF3u, bright));
+    }
+
+    // 8. Favorite badge & crisp focus highlight rim on center hero box
+    if (is_focused) {
+        if (it.favorite) {
+            DrawPill(fx1 - 30.0f, fy1 + 8.0f, "*", 1.35f, 0xCC0D1117u, kColWarning);
+        }
+        DrawRectOutline(fx0 - 2.0f, fy0 - 2.0f, (fx1 - fx0) + 4.0f, (fy2 - fy0) + 4.0f, 3.0f, accent_col);
+    }
+}
+
 void DashboardUI::RenderCoverflow(const LibraryDb& db) {
     const std::vector<LibraryItem>& items = db.Items();
     if (filtered_indices_.empty()) {
-        DrawTextCentered(640.0f, 320.0f, "No titles found in this category.", 2.2f, kColTextMuted);
+        DrawTextCentered(640.0f, 330.0f, "No titles found in this category.", 2.2f, kColTextMuted);
+        DrawTextCentered(640.0f, 372.0f, "Press LB/RB to switch categories or Back -> Rescan Drives.", 1.5f, kColTextMuted);
         return;
     }
 
-    const int count = static_cast<int>(filtered_indices_.size());
-    const float center_x = 640.0f;
-    const float center_y = 355.0f;
+    // Subtle open stage floor horizon gradient behind the 3D game boxes
+    DrawRectGradientV(0.0f, 445.0f, 1280.0f, 223.0f, kColBgPrimary, 0xFF090D12u);
+    DrawRect(80.0f, 524.0f, 1120.0f, 1.0f, WithAlphaArgb(kColBorder, 0x66u));
 
-    // Draw side cards from outer-most inward so center focal card renders cleanly on top
-    for (int dist = 4; dist >= 0; --dist) {
+    const int count = static_cast<int>(filtered_indices_.size());
+    int anchor = static_cast<int>(coverflow_visual_idx_ + 0.5f);
+    if (anchor < 0) anchor = 0;
+    if (anchor >= count) anchor = count - 1;
+
+    // Render spacious 3D game disc boxes back-to-front around interpolated anchor (zero pop-in while scrolling)
+    for (int dist = 3; dist >= 0; --dist) {
         for (int side = -1; side <= 1; side += 2) {
             if (dist == 0 && side == 1) continue;
-            int idx = selected_index_ + (dist * side);
+            int idx = anchor + (dist * side);
             if (idx < 0 || idx >= count) continue;
 
             const LibraryItem& it = items[filtered_indices_[static_cast<size_t>(idx)]];
             float rel = static_cast<float>(idx) - coverflow_visual_idx_;
-            float abs_rel = std::fabs(rel);
-
-            float card_w = (dist == 0) ? 260.0f : (210.0f - abs_rel * 16.0f);
-            float card_h = (dist == 0) ? 330.0f : (270.0f - abs_rel * 20.0f);
-            float cx = center_x + rel * 195.0f;
-            float top_y = center_y - card_h * 0.5f;
-            float tilt = (rel == 0.0f) ? 0.0f : ((rel > 0.0f ? 1.0f : -1.0f) * 24.0f);
-
-            float x0 = cx - card_w * 0.5f;
-            float x1 = cx + card_w * 0.5f;
-            float y0 = top_y + (rel < 0.0f ? -tilt : tilt) * 0.35f;
-            float y1 = top_y + (rel > 0.0f ? -tilt : tilt) * 0.35f;
-            float y2 = top_y + card_h - (rel < 0.0f ? -tilt : tilt) * 0.35f;
-            float y3 = top_y + card_h - (rel > 0.0f ? -tilt : tilt) * 0.35f;
-
-            u32 shade = (dist == 0) ? 0xFFFFFFFF : (dist == 1 ? 0xFFCCCCCC : 0xFF888888);
-            TextureHandle cover = tex_cache_.GetOrLoadCover(it);
-            if (cover) {
-                DrawSkewedQuad(x0, y0, x1, y1, x0, y2, x1, y3, cover, shade);
-            } else {
-                DrawSkewedQuad(x0, y0, x1, y1, x0, y2, x1, y3, NULL,
-                               dist == 0 ? kColBgElevated : kColBgSecondary);
-                DrawTextCentered(cx, center_y - 16.0f,
-                                 BitmapFont::Truncate(it.title, card_w - 20.0f, 1.4f),
-                                 1.4f, dist == 0 ? kColTextPrimary : kColTextMuted);
-            }
-
-            if (dist == 0) {
-                DrawRectOutline(x0 - 3.0f, top_y - 3.0f, card_w + 6.0f, card_h + 6.0f, 3.0f, kColAccent);
-            }
+            bool is_focused = (idx == selected_index_ && std::fabs(rel) < 0.35f);
+            DrawGameBox3D(it, rel, is_focused);
         }
     }
 
-    // Caption bar below center cover
+    // Spacious focused title caption & shelf progress indicator below center 3D box
     const LibraryItem* cur = FocusedItem(db);
     if (cur) {
-        DrawTextCentered(640.0f, 545.0f, BitmapFont::Truncate(cur->title, 960.0f, 2.4f), 2.4f, kColTextPrimary);
-        std::string meta = cur->console_name + "  |  " + FormatSizeHuman(cur->size_bytes) +
-                           "  |  " + LaunchKindToString(cur->launch_kind);
+        DrawTextCentered(640.0f, 554.0f, BitmapFont::Truncate(cur->title, 980.0f, 2.35f), 2.35f, kColTextPrimary);
+
+        std::string meta = cur->console_name + "   |   " + FormatSizeHuman(cur->size_bytes);
         if (cur->disc_count > 1) {
             char dbuf[32];
-            C360_SNPRINTF(dbuf, sizeof(dbuf), "  |  Disc %u/%u",
+            C360_SNPRINTF(dbuf, sizeof(dbuf), "   |   Disc %u/%u",
                           static_cast<unsigned int>(cur->active_disc_index + 1),
                           static_cast<unsigned int>(cur->disc_count));
             meta += dbuf;
         }
-        if (cur->favorite) meta += "  |  * Favorite";
-        DrawTextCentered(640.0f, 580.0f, meta, 1.5f, kColTextMuted);
+        if (cur->dlc_count > 0 || cur->tu_count > 0) {
+            char abuf[48];
+            C360_SNPRINTF(abuf, sizeof(abuf), "   |   %u DLC  %u TU",
+                          static_cast<unsigned int>(cur->dlc_count),
+                          static_cast<unsigned int>(cur->tu_count));
+            meta += abuf;
+        }
+        if (cur->favorite) meta += "   |   * Favorite";
+        DrawTextCentered(640.0f, 594.0f, meta, 1.45f, kColTextMuted);
+
+        // Minimal pixel shelf scroll bar
+        if (count > 1) {
+            const float track_w = 340.0f;
+            const float track_x = 640.0f - track_w * 0.5f;
+            const float track_y = 632.0f;
+            DrawRect(track_x, track_y, track_w, 4.0f, kColBgElevated);
+            float frac = static_cast<float>(selected_index_) / static_cast<float>(count - 1);
+            float thumb_w = track_w / static_cast<float>(count < 10 ? count : 10);
+            if (thumb_w < 24.0f) thumb_w = 24.0f;
+            float thumb_x = track_x + frac * (track_w - thumb_w);
+            DrawRect(thumb_x, track_y - 1.0f, thumb_w, 6.0f, ConsoleAccentColor(*cur));
+        }
     }
 }
 
@@ -2206,14 +2574,26 @@ void DashboardUI::RenderDetailSheet(const LibraryDb& db) {
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
-    // Left cover art preview
+    // Left cover art box preview with console top banner bar
+    const float cov_x = mx + 32.0f, cov_y = my + 32.0f, cov_w = 236.0f, cov_h = 326.0f;
+    u32 d_banner = ConsoleBannerColor(*it);
+    u32 d_accent = ConsoleAccentColor(*it);
+    DrawRect(cov_x, cov_y, cov_w, 36.0f, d_banner);
+    DrawRect(cov_x, cov_y + 33.0f, cov_w, 3.0f, d_accent);
+    DrawTextCentered(cov_x + cov_w * 0.5f, cov_y + 11.0f,
+                     BitmapFont::Truncate(ConsoleBannerLabel(*it), cov_w - 16.0f, 1.35f),
+                     1.35f, kColTextPrimary);
     TextureHandle cover = tex_cache_.GetOrLoadCover(*it);
     if (cover) {
-        DrawTexturedQuad(mx + 28.0f, my + 28.0f, 240.0f, 320.0f, cover, 0xFFFFFFFF);
+        float u0, v0, u1, v1;
+        ComputeCoverFitUV(tex_cache_.GetCoverAspect(it->id), cov_w / (cov_h - 36.0f), u0, v0, u1, v1);
+        DrawSkewedQuadUV(cov_x, cov_y + 36.0f, cov_x + cov_w, cov_y + 36.0f,
+                         cov_x, cov_y + cov_h, cov_x + cov_w, cov_y + cov_h, u0, v0, u1, v1, cover, 0xFFFFFFFF);
     } else {
-        DrawRect(mx + 28.0f, my + 28.0f, 240.0f, 320.0f, kColBgElevated);
-        DrawTextCentered(mx + 148.0f, my + 178.0f, it->console_name, 1.6f, ConsoleAccentColor(*it));
+        DrawRectGradientV(cov_x, cov_y + 36.0f, cov_w, cov_h - 36.0f, kColBgElevated, kColBgPrimary);
+        DrawTextCentered(cov_x + cov_w * 0.5f, cov_y + 180.0f, it->console_name, 1.55f, d_accent);
     }
+    DrawRectOutline(cov_x, cov_y, cov_w, cov_h, 2.0f, d_accent);
 
     // Right metadata column
     float rx = mx + 296.0f;
@@ -2310,8 +2690,8 @@ void DashboardUI::RenderQuickMenu() {
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
     DrawText(mx + 22.0f, my + 14.0f, "System & Quick Menu", 1.9f, kColTextPrimary);
 
-    const char* next_layout = (layout_ == LAYOUT_GRID) ? "Grid -> Coverflow"
-        : (layout_ == LAYOUT_COVERFLOW ? "Coverflow -> Blades" : "Blades -> Grid");
+    const char* next_layout = (layout_ == LAYOUT_COVERFLOW) ? "3D Boxes -> Grid"
+        : (layout_ == LAYOUT_GRID ? "Grid -> Blades" : "Blades -> 3D Boxes");
 
     std::string pc_tag = companion_status_.connected
         ? (" [" + (companion_status_.os_name.empty() ? std::string("Online") : companion_status_.os_name) + "]")
@@ -3160,24 +3540,24 @@ void DashboardUI::RenderStreamingOverlay() {
 }
 
 void DashboardUI::RenderFooter(const std::string& toast_message) {
-    DrawRect(0.0f, 672.0f, 1280.0f, 48.0f, kColBgSecondary);
-    DrawRect(0.0f, 672.0f, 1280.0f, 1.0f, kColBorder);
+    DrawRect(0.0f, 668.0f, 1280.0f, 52.0f, kColBgSecondary);
+    DrawRect(0.0f, 668.0f, 1280.0f, 1.0f, kColBorder);
 
     if (!toast_message.empty()) {
-        DrawText(36.0f, 689.0f, BitmapFont::Truncate(toast_message, 1200.0f, 1.6f), 1.6f, kColXboxGreen);
+        DrawText(48.0f, 687.0f, BitmapFont::Truncate(toast_message, 1184.0f, 1.55f), 1.55f, kColXboxGreen);
     } else {
         DrawText(
-            36.0f, 689.0f,
-            "[A] Launch   [X] Details   [Y] Search   [LB/RB] Category   [LT/RT] A-Z   [Back] Quick Menu",
+            48.0f, 687.0f,
+            "[A] Play     [X] Details     [Y] Search     [LB/RB] Category     [LT/RT] A-Z     [Back] Menu",
             1.45f, kColTextMuted
         );
     }
 
     if (letter_hud_timer_ > 0) {
         char buf[4] = { letter_hud_char_, '\0', '\0', '\0' };
-        DrawRect(596.0f, 300.0f, 88.0f, 88.0f, 0xE6161B22);
-        DrawRectOutline(596.0f, 300.0f, 88.0f, 88.0f, 3.0f, kColAccent);
-        DrawTextCentered(640.0f, 326.0f, buf, 4.5f, kColTextPrimary);
+        DrawRect(596.0f, 296.0f, 88.0f, 88.0f, 0xE6161B22);
+        DrawRectOutline(596.0f, 296.0f, 88.0f, 88.0f, 3.0f, kColAccent);
+        DrawTextCentered(640.0f, 322.0f, buf, 4.5f, kColTextPrimary);
     }
 }
 

@@ -113,19 +113,6 @@ LaunchResult LaunchLibraryItem(
             backend = &local_backend;
         }
 
-        std::string salvia_xex = backend->salvia_xex_path;
-        if (salvia_xex.empty()) {
-            std::string base_drive = item.drive_root.empty() ? txbm.source_drive : item.drive_root;
-            salvia_xex = JoinPath(JoinPath(base_drive, txbm.salvia_path), "Salvia.xex");
-        }
-        res.resolved_target = salvia_xex;
-
-        if (!dry_run && (backend->status == SALVIA_STATUS_MISSING || !FileExists(salvia_xex))) {
-            res.ok = false;
-            res.message = "Salvia.xex not found at " + salvia_xex + " (install Salvia 360 in Drive Builder)";
-            return res;
-        }
-
         // For multi-disc retro games (PS1 / Sega CD / 3DO / Amiga), generate or reuse .m3u playlist
         LibraryItem effective_rom = item;
         if (item.disc_paths.size() >= 2) {
@@ -135,6 +122,25 @@ LaunchResult LaunchLibraryItem(
             } else {
                 effective_rom.launch_path = ResolveActiveDiscLaunchPath(item);
             }
+        }
+
+        // Resolve the native Salvia 360 per-core .xex (e.g. xbox64.xex for N64, Snes9x2010.xex for SNES)
+        // directly from Apps/Salvia/config/<console>.cfg + Salvia v1.1.2 defaults so games boot straight
+        // into gameplay via Salvia's built-in loadGameAtStart() XGetLaunchData() hook with zero menu!
+        std::string core_xex = ResolveSalviaCoreXexForConsole(
+            backend->salvia_dir, effective_rom.console_key, consoles
+        );
+        std::string salvia_xex = !core_xex.empty() ? core_xex : backend->salvia_xex_path;
+        if (salvia_xex.empty()) {
+            std::string base_drive = item.drive_root.empty() ? txbm.source_drive : item.drive_root;
+            salvia_xex = JoinPath(JoinPath(base_drive, txbm.salvia_path), "default.xex");
+        }
+        res.resolved_target = salvia_xex;
+
+        if (!dry_run && (backend->status == SALVIA_STATUS_MISSING || !FileExists(salvia_xex))) {
+            res.ok = false;
+            res.message = "Salvia core executable not found at " + salvia_xex + " (install Salvia 360 in Drive Builder)";
+            return res;
         }
 
         SalviaHandoffPayload payload;
@@ -147,35 +153,53 @@ LaunchResult LaunchLibraryItem(
             return res;
         }
         res.handoff_file = handoff_path;
-        res.salvia_core = payload.core;
+        res.salvia_core = !core_xex.empty() ? StripExtension(BaseName(core_xex)) : payload.core;
 
-        if (backend->status == SALVIA_STATUS_DIRECT_BOOT) {
+        // Format ROM path for Salvia's loadGameAtStart(): "game:\roms\..." when inside Apps/Salvia,
+        // or "Hdd:\..." / "Usb0:\..." matching Salvia's Launcher::initDrives() mounts.
+        std::string salvia_rom_arg = FormatRomPathForSalvia(effective_rom.launch_path, backend->salvia_dir);
+        bool native_core_boot = !core_xex.empty();
+
+        if (native_core_boot || backend->status == SALVIA_STATUS_DIRECT_BOOT) {
             res.salvia_direct_boot = true;
             res.salvia_stock_fallback = false;
             res.message = "Direct-booting in Salvia 360" +
-                          (payload.core.empty() ? std::string("") : (" [" + payload.core + "]")) +
+                          (res.salvia_core.empty() ? std::string("") : (" [" + res.salvia_core + "]")) +
                           ": " + item.title;
         } else {
-            // Graceful fallback for stock/unpatched Salvia.xex:
-            // handoff file was still written harmlessly and Salvia opens its normal menu.
+            // Graceful fallback when only generic default.xex/Salvia.xex is present without core .xex files
             res.salvia_direct_boot = false;
             res.salvia_stock_fallback = true;
-            res.message = "Launching Salvia 360 (Stock Menu Mode — install Direct-Boot Salvia for 1-click ROM boot): " +
+            res.message = "Launching Salvia 360 Menu (core .xex not found for " + item.console_name + "): " +
                           item.title;
         }
 
         res.ok = true;
 #ifdef _XBOX
         if (!dry_run) {
+            if (native_core_boot && !salvia_rom_arg.empty() && salvia_rom_arg.size() + 1 <= 1024) {
+                // Salvia's loadGameAtStart() reads XGetLaunchData() as a NUL-terminated ROM path string!
+                XSetLaunchData(
+                    const_cast<char*>(salvia_rom_arg.c_str()),
+                    static_cast<DWORD>(salvia_rom_arg.size() + 1)
+                );
+            }
             XLaunchNewImage(salvia_xex.c_str(), 0);
         }
 #elif defined(__XSDK__)
         if (!dry_run) {
-            std::string ld = SerializeSalviaHandoffJson(payload);
-            const void* ld_ptr = (ld.size() <= XSDK_LAUNCH_DATA_MAX_BYTES) ? ld.data() : NULL;
-            size_t ld_len = (ld.size() <= XSDK_LAUNCH_DATA_MAX_BYTES) ? ld.size() : 0;
             std::string kernel_salvia = MapDrivePathToKernelDevice(salvia_xex);
-            xsdk_launch(kernel_salvia.c_str(), ld_ptr, ld_len);
+            if (native_core_boot && !salvia_rom_arg.empty() &&
+                salvia_rom_arg.size() + 1 <= XSDK_LAUNCH_DATA_MAX_BYTES) {
+                // Stock Salvia 360 cores (xbox64.xex, Snes9x2010.xex, pcsxr-360.xex, etc.) read
+                // XGetLaunchData() as a NUL-terminated C string path and boot the ROM immediately!
+                xsdk_launch(kernel_salvia.c_str(), salvia_rom_arg.c_str(), salvia_rom_arg.size() + 1);
+            } else {
+                std::string ld = SerializeSalviaHandoffJson(payload);
+                const void* ld_ptr = (ld.size() <= XSDK_LAUNCH_DATA_MAX_BYTES) ? ld.data() : NULL;
+                size_t ld_len = (ld.size() <= XSDK_LAUNCH_DATA_MAX_BYTES) ? ld.size() : 0;
+                xsdk_launch(kernel_salvia.c_str(), ld_ptr, ld_len);
+            }
         }
 #endif
         return res;

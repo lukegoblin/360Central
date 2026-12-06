@@ -18,6 +18,7 @@ SalviaBackendInfo::SalviaBackendInfo()
       bridge_version(0),
       has_bridge_manifest(false),
       has_binary_marker(false),
+      has_native_cores(false),
       stale_handoff_detected(false),
       status_label("Salvia Missing"),
       status_detail("Install Salvia 360 via Drive Builder to play retro ROMs.") {}
@@ -82,7 +83,7 @@ std::string ResolveSalviaCoreForConsole(
         { "sega_cd",         "genesis_plus_gx_libretro" },
         { "msx",             "fbneo_libretro" },
         { "msx2",            "bluemsx_libretro" },
-        { "n64",             "mupen64plus_next_libretro" },
+        { "n64",             "xbox64_libretro" },
         { "nes",             "fceumm_libretro" },
         { "ngp",             "fbneo_libretro" },
         { "ngp_beetle",      "mednafen_ngp_libretro" },
@@ -123,6 +124,192 @@ std::string ResolveSalviaFolderForConsole(
         }
     }
     return console_key;
+}
+
+static std::string ResolveExistingSalviaXex(const std::string& salvia_dir, const std::string& xex_name) {
+    if (salvia_dir.empty() || xex_name.empty()) return "";
+    std::string trimmed = TrimAscii(xex_name);
+    if (trimmed.empty()) return "";
+    std::string exact = JoinPath(salvia_dir, trimmed);
+    if (FileExists(exact)) return exact;
+    std::string lower = JoinPath(salvia_dir, ToLowerAscii(trimmed));
+    if (lower != exact && FileExists(lower)) return lower;
+    return "";
+}
+
+static std::string PickFirstExistingFromSemicolonList(const std::string& salvia_dir, const std::string& list_str) {
+    size_t pos = 0;
+    while (pos < list_str.size()) {
+        size_t semi = list_str.find(';', pos);
+        std::string tok = (semi == std::string::npos) ? list_str.substr(pos) : list_str.substr(pos, semi - pos);
+        std::string found = ResolveExistingSalviaXex(salvia_dir, tok);
+        if (!found.empty()) return found;
+        if (semi == std::string::npos) break;
+        pos = semi + 1;
+    }
+    return "";
+}
+
+static std::string ReadExecutableFromSalviaCfg(const std::string& cfg_path) {
+    std::ifstream ifs(cfg_path.c_str(), std::ios::in | std::ios::binary);
+    if (!ifs.is_open()) return "";
+    std::string line;
+    while (std::getline(ifs, line)) {
+        std::string t = TrimAscii(line);
+        if (t.empty() || t[0] == '#' || t[0] == ';') continue;
+        size_t eq = t.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = ToLowerAscii(TrimAscii(t.substr(0, eq)));
+        if (key == "executable") {
+            return TrimAscii(t.substr(eq + 1));
+        }
+    }
+    return "";
+}
+
+std::string ResolveSalviaCoreXexForConsole(
+    const std::string& salvia_dir,
+    const std::string& console_key,
+    const std::vector<ConsoleDefinition>& consoles
+) {
+    if (salvia_dir.empty()) return "";
+
+    struct SalviaCoreMap {
+        const char* key;
+        const char* cfg_name;
+        const char* default_xexs; // Semicolon-separated preference order from Salvia-360 v1.1.2
+    };
+    static const SalviaCoreMap kMap[] = {
+        { "n64",             "n64.cfg",        "xbox64.xex" },
+        { "snes",            "snes.cfg",       "Snes9x2010.xex;Snes9x.xex" },
+        { "nes",             "nes.cfg",        "Nestopia.xex" },
+        { "ps1",             "psx.cfg",        "pcsxr-360.xex" },
+        { "gba",             "gba.cfg",        "vba-next.xex;mgba.xex" },
+        { "gb",              "gameboy.cfg",    "Gambatte.xex" },
+        { "megadrive",       "genesis.cfg",    "Genesis-Plus-GX.xex;picodrive.xex" },
+        { "sega_cd",         "megacd.cfg",     "Genesis-Plus-GX.xex;picodrive.xex" },
+        { "sega32x",         "32x.cfg",        "picodrive.xex" },
+        { "mastersystem",    "master.cfg",     "Genesis-Plus-GX.xex;picodrive.xex" },
+        { "gamegear",        "gamegear.cfg",   "Genesis-Plus-GX.xex" },
+        { "arcade",          "fbn.cfg",        "fbneo.xex;fbanext.xex" },
+        { "neo_geo_cd",      "fbn.cfg",        "fbneo.xex;fbanext.xex" },
+        { "fbneo_megadrive", "fbn.cfg",        "fbneo.xex;fbanext.xex" },
+        { "mame2003",        "mame.cfg",       "mame-2003-plus.xex" },
+        { "3do",             "3do.cfg",        "3dox.xex" },
+        { "amiga500",        "amiga500.cfg",   "puae2021.xex;puae.xex" },
+        { "amiga1200",       "amiga1200.cfg",  "puae2021.xex;puae.xex" },
+        { "amigacd32",       "amigacd32.cfg",  "puae2021.xex;puae.xex" },
+        { "atari2600",       "atari2600.cfg",  "stella2014.xex" },
+        { "atari5200",       "atari5200.cfg",  "atari-800.xex" },
+        { "atari800",        "atari800.cfg",   "atari-800.xex" },
+        { "atarilynx",       "lynx.cfg",       "beetle-lynx.xex" },
+        { "c64",             "c64.cfg",        "frodo-c64_sc.xex;frodo-c64.xex" },
+        { "cannonball",      "cannonball.cfg", "cannonball.xex" },
+        { "dos",             "dos.cfg",        "dosbox-pure.xex" },
+        { "msx",             "msx.cfg",        "fbneo.xex" },
+        { "msx2",            "msx2.cfg",       "blueMSX.xex" },
+        { "ngp",             "ngp.cfg",        "fbneo.xex" },
+        { "ngp_beetle",      "ngp-beetle.cfg", "beetle-ngp.xex" },
+        { "pce",             "pce.cfg",        "beetle-pce-fast.xex;beetle-pce.xex" },
+        { "pce_cd",          "pcecd.cfg",      "beetle-pce-fast.xex;beetle-pce.xex" },
+        { "pcfx",            "pcfx.cfg",       "beetle-pce-fx.xex" },
+        { "prboom",          "prboom.cfg",     "prboom.xex" },
+        { "quake",           "quake.cfg",      "tyrquake.xex" },
+        { "scummvm",         "scummvm.cfg",    "scummvm.xex" },
+        { "spectrum",        "spectrum.cfg",   "fbneo.xex" },
+        { "virtualboy",      "virtualboy.cfg", "beetle-vb.xex" },
+        { "wonderswan",      "wonderswan.cfg", "beetle-wswan.xex" },
+        { "x68000",          "x68k.cfg",       "px68k.xex" },
+    };
+
+    std::string ck = ToLowerAscii(console_key);
+    std::string cfg_dir = JoinPath(salvia_dir, "config");
+    const size_t n = sizeof(kMap) / sizeof(kMap[0]);
+    for (size_t i = 0; i < n; ++i) {
+        if (ck == kMap[i].key) {
+            // 1. Honor Salvia's own config/<emu>.cfg executable= order (respects user core preference)
+            std::string cfg_path = JoinPath(cfg_dir, kMap[i].cfg_name);
+            if (FileExists(cfg_path)) {
+                std::string exe_list = ReadExecutableFromSalviaCfg(cfg_path);
+                if (!exe_list.empty()) {
+                    std::string found = PickFirstExistingFromSemicolonList(salvia_dir, exe_list);
+                    if (!found.empty()) return found;
+                }
+            }
+            // 2. Fall back to known Salvia-360 v1.1.2 core .xex names
+            std::string found = PickFirstExistingFromSemicolonList(salvia_dir, kMap[i].default_xexs);
+            if (!found.empty()) return found;
+            break;
+        }
+    }
+
+    // 3. Generic probe: check Apps/Salvia/config/<console_key>.cfg or <roms_subdir>.cfg
+    std::string folder = ResolveSalviaFolderForConsole(console_key, consoles);
+    std::string cand_cfgs[2] = { ck + ".cfg", ToLowerAscii(folder) + ".cfg" };
+    for (int c = 0; c < 2; ++c) {
+        std::string cfg_path = JoinPath(cfg_dir, cand_cfgs[c]);
+        if (FileExists(cfg_path)) {
+            std::string exe_list = ReadExecutableFromSalviaCfg(cfg_path);
+            if (!exe_list.empty()) {
+                std::string found = PickFirstExistingFromSemicolonList(salvia_dir, exe_list);
+                if (!found.empty()) return found;
+            }
+        }
+    }
+
+    return "";
+}
+
+std::string FormatRomPathForSalvia(
+    const std::string& rom_path,
+    const std::string& salvia_dir
+) {
+    std::string rom_win = NormalizeXboxSlashes(rom_path);
+    std::string sdir_win = NormalizeXboxSlashes(salvia_dir);
+    while (!sdir_win.empty() && sdir_win[sdir_win.size() - 1] == '\\') {
+        sdir_win.erase(sdir_win.size() - 1);
+    }
+
+    // Best & universal path on Xbox 360: if the ROM is inside Apps\Salvia\, use "game:\..."
+    // because the Xbox 360 kernel always maps game: to the launched core .xex's folder.
+    if (!sdir_win.empty()) {
+        std::string rom_lo = ToLowerAscii(rom_win);
+        std::string sdir_lo = ToLowerAscii(sdir_win) + "\\";
+        if (rom_lo.size() > sdir_lo.size() && rom_lo.compare(0, sdir_lo.size(), sdir_lo) == 0) {
+            return "game:\\" + rom_win.substr(sdir_lo.size());
+        }
+    }
+
+    // Salvia's Launcher::initDrives() mounts "Hdd:" (not "Hdd1:"), "Usb0:", "Usb1:", "Usb2:".
+    std::string rom_lo = ToLowerAscii(rom_win);
+    if (rom_lo.compare(0, 5, "hdd1:") == 0) {
+        return "Hdd:" + rom_win.substr(5);
+    }
+    return rom_win;
+}
+
+static bool HasNativeSalviaCoreXexes(const std::string& salvia_dir) {
+    static const char* kProbeCores[] = {
+        "xbox64.xex",
+        "Snes9x2010.xex",
+        "Snes9x.xex",
+        "Nestopia.xex",
+        "pcsxr-360.xex",
+        "Genesis-Plus-GX.xex",
+        "vba-next.xex",
+        "mgba.xex",
+        "Gambatte.xex",
+        "fbneo.xex",
+        "mame-2003-plus.xex",
+        "picodrive.xex"
+    };
+    const size_t n = sizeof(kProbeCores) / sizeof(kProbeCores[0]);
+    for (size_t i = 0; i < n; ++i) {
+        if (!ResolveExistingSalviaXex(salvia_dir, kProbeCores[i]).empty()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ScanFileForAsciiMarker(
@@ -210,11 +397,13 @@ SalviaBackendInfo DetectSalviaBackend(
     for (size_t i = 0; i < candidate_roots.size(); ++i) {
         std::string sdir = JoinPath(candidate_roots[i], txbm.salvia_path);
         std::string sxex = FindSalviaXexInDir(sdir);
-        if (sxex.empty()) continue;
+        bool has_cores = DirExists(sdir) && HasNativeSalviaCoreXexes(sdir);
+        if (sxex.empty() && !has_cores) continue;
 
         info.salvia_drive = candidate_roots[i];
         info.salvia_dir = sdir;
         info.salvia_xex_path = sxex;
+        info.has_native_cores = has_cores;
 
         // 1. Check Apps/Salvia/salvia_bridge.json manifest
         bool manifest_direct_boot = false;
@@ -239,19 +428,23 @@ SalviaBackendInfo DetectSalviaBackend(
             }
         }
 
-        // 2. Binary capability marker probe inside Salvia.xex
-        info.has_binary_marker = ScanFileForAsciiMarker(sxex, kSalviaDirectBootMarker);
+        // 2. Binary capability marker probe inside Salvia.xex (optional custom bridge build)
+        if (!sxex.empty()) {
+            info.has_binary_marker = ScanFileForAsciiMarker(sxex, kSalviaDirectBootMarker);
+        }
 
-        if (info.has_binary_marker || (manifest_has_flag && manifest_direct_boot)) {
+        if (info.has_native_cores || info.has_binary_marker || (manifest_has_flag && manifest_direct_boot)) {
             info.status = SALVIA_STATUS_DIRECT_BOOT;
-            if (info.bridge_version <= 0) info.bridge_version = 1;
+            if (info.bridge_version <= 0) info.bridge_version = info.has_native_cores ? 2 : 1;
             info.status_label = "Direct-Boot Ready";
-            info.status_detail = "Zero-menu ROM handoff & auto-return to 360Central active.";
+            info.status_detail = info.has_native_cores
+                ? "Native Salvia 360 per-core direct-boot active (zero-menu ROM launch)."
+                : "Zero-menu ROM handoff & auto-return to 360Central active.";
         } else {
             info.status = SALVIA_STATUS_STOCK_UNPATCHED;
             info.status_label = "Stock Salvia (Menu Mode)";
             info.status_detail =
-                "Unpatched Salvia.xex detected. ROMs open Salvia's menu; install Direct-Boot Salvia in Drive Builder for 1-click launch.";
+                "Core .xex files not detected in Apps/Salvia/. Install full Salvia 360 in Drive Builder for 1-click ROM boot.";
         }
         return info;
     }

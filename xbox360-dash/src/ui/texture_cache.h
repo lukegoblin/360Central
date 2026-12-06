@@ -45,6 +45,9 @@ public:
     void Invalidate(const std::string& item_id);
     void Clear();
 
+    // Returns cached cover width/height aspect ratio (w/h) if loaded, or 0.0f if unavailable.
+    float GetCoverAspect(const std::string& item_id) const;
+
     size_t CurrentBytes() const { return current_bytes_; }
     size_t MaxBudgetBytes() const { return max_budget_bytes_; }
     size_t CachedCount() const { return entries_.size(); }
@@ -59,6 +62,8 @@ private:
 #endif
         size_t bytes;
         u64 last_used_frame;
+        int width;
+        int height;
         bool load_failed;
 
         Entry()
@@ -69,6 +74,8 @@ private:
 #endif
               bytes(0),
               last_used_frame(0),
+              width(0),
+              height(0),
               load_failed(false) {}
     };
 

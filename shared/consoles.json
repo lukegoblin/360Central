@@ -754,7 +754,7 @@
       ],
       "folder": "n64",
       "group": "salvia",
-      "salvia_core": "mupen64plus_next_libretro"
+      "salvia_core": "xbox64_libretro"
     },
     "nes": {
       "name": "Nintendo NES / Famicom",

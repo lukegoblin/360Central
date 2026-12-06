@@ -27,6 +27,9 @@ namespace c360 {
 AssetScraperConfig::AssetScraperConfig()
     : xboxunity_base_url("http://xboxunity.net"),
       libretro_base_url("http://thumbnails.libretro.com"),
+      companion_host(""),
+      companion_port(36001),
+      companion_token(""),
       enabled(true) {}
 
 std::string MapConsoleToLibretroSystem(const std::string& console_key) {
@@ -203,6 +206,22 @@ static bool SaveValidatedImage(
     return true;
 }
 
+static std::string StripRegionTagsForCover(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    int paren = 0;
+    int brack = 0;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        char c = raw[i];
+        if (c == '(') { ++paren; continue; }
+        if (c == ')' && paren > 0) { --paren; continue; }
+        if (c == '[') { ++brack; continue; }
+        if (c == ']' && brack > 0) { --brack; continue; }
+        if (paren == 0 && brack == 0) out.push_back(c);
+    }
+    return TrimAscii(out);
+}
+
 bool AsyncAssetScraper::ScrapeSingleCover(
     const AssetScraperConfig& cfg,
     const LibraryItem& item,
@@ -211,16 +230,36 @@ bool AsyncAssetScraper::ScrapeSingleCover(
     out_saved_path.clear();
     if (cfg.assets_cache_dir.empty()) return false;
 
-    // 1. Xbox 360 / XBLA / Original Xbox -> XboxUnity Cover API
+    // 0. Paired PC/Mac Companion LAN HTTP Proxy (exact same XboxUnity + GitHub raw Libretro fuzzy matcher as desktop!)
+    if (!cfg.companion_host.empty() && !cfg.companion_token.empty() && cfg.companion_port > 0) {
+        char pbuf[16];
+        C360_SNPRINTF(pbuf, sizeof(pbuf), "%d", cfg.companion_port);
+        std::string comp_url = "http://" + cfg.companion_host + ":" + pbuf +
+            "/api/companion/asset/boxart?console=" + PercentEncodePathSeg(item.console_key) +
+            "&title=" + PercentEncodePathSeg(item.title) +
+            "&token=" + PercentEncodePathSeg(cfg.companion_token);
+        if (item.title_id != 0) {
+            comp_url += "&title_id=" + FormatHexU32(item.title_id);
+        }
+        std::vector<u8> comp_bytes;
+        if (HttpGetBytes(comp_url, comp_bytes, NULL, NULL, 4 * 1024 * 1024, 12000)) {
+            if (SaveValidatedImage(comp_bytes, cfg, item, out_saved_path)) {
+                return true;
+            }
+        }
+    }
+
+    // 1. Xbox 360 / XBLA / Original Xbox -> XboxUnity Cover API (exact endpoints used by desktop app)
     if (item.title_id != 0 &&
         (item.category == CAT_XBOX360 || item.category == CAT_XBLA || item.category == CAT_XBOX_OG)) {
         std::string base = cfg.xboxunity_base_url;
         while (!base.empty() && base[base.size() - 1] == '/') base.erase(base.size() - 1);
         std::string tid_hex = FormatHexU32(item.title_id);
 
-        // Query CoverInfo.php for official CoverID
+        // Primary XboxUnity search endpoint (matches desktop xbox360_manager.py)
         std::vector<u8> info_body;
-        if (HttpGetBytes(base + "/Resources/Lib/CoverInfo.php?titleid=" + tid_hex,
+        if (HttpGetBytes(base + "/Resources/Lib/TitleList.php?page=0&count=5&search=" + tid_hex +
+                         "&sort=3&direction=1&category=0&filter=0",
                          info_body, NULL, NULL, 512 * 1024, 8000) &&
             !info_body.empty()) {
             std::string json_txt(reinterpret_cast<const char*>(&info_body[0]), info_body.size());
@@ -235,7 +274,13 @@ bool AsyncAssetScraper::ScrapeSingleCover(
             }
             if (!cover_id.empty()) {
                 std::vector<u8> img_bytes;
-                if (HttpGetBytes(base + "/Resources/Lib/CoverDownload.php?id=" + cover_id + "&size=small",
+                if (HttpGetBytes(base + "/Resources/Lib/Cover.php?size=large&cid=" + cover_id,
+                                 img_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
+                    if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
+                        return true;
+                    }
+                }
+                if (HttpGetBytes(base + "/Resources/Lib/Cover.php?size=small&cid=" + cover_id,
                                  img_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
                     if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
                         return true;
@@ -244,7 +289,7 @@ bool AsyncAssetScraper::ScrapeSingleCover(
             }
         }
 
-        // Fallback: XboxUnity Title Icon endpoint
+        // Legacy fallback: CoverInfo.php / Icon.php
         std::vector<u8> icon_bytes;
         if (HttpGetBytes(base + "/Resources/Lib/Icon.php?tid=" + tid_hex,
                          icon_bytes, NULL, NULL, 1024 * 1024, 8000)) {
@@ -266,9 +311,17 @@ bool AsyncAssetScraper::ScrapeSingleCover(
         std::string sys_enc = PercentEncodePathSeg(sys_name);
         std::vector<std::string> candidate_titles;
         candidate_titles.push_back(item.title);
-        // Fallback: if title has no region tag like "(USA)", try appending "(USA)"
-        if (item.title.find('(') == std::string::npos) {
-            candidate_titles.push_back(item.title + " (USA)");
+        std::string base_title = StripRegionTagsForCover(item.title);
+        if (!base_title.empty()) {
+            static const char* kSuffixes[] = { " (USA)", " (USA, Europe)", " (World)", " (Europe)", " (Japan)", "" };
+            for (int s = 0; s < 6; ++s) {
+                std::string cand = base_title + kSuffixes[s];
+                bool seen = false;
+                for (size_t k = 0; k < candidate_titles.size(); ++k) {
+                    if (candidate_titles[k] == cand) { seen = true; break; }
+                }
+                if (!seen) candidate_titles.push_back(cand);
+            }
         }
 
         for (size_t i = 0; i < candidate_titles.size(); ++i) {

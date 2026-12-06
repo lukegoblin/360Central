@@ -5388,6 +5388,38 @@ def api_stream_video_mjpg():
     )
 
 
+@app.route('/api/companion/asset/boxart', methods=['GET'])
+def api_companion_asset_boxart():
+    """Serves XboxUnity / Libretro boxart over plain LAN HTTP to a paired Xbox 360 console,
+    using the exact same fuzzy matcher & cover cache as the Windows/macOS desktop app.
+    """
+    token = _extract_bearer_token() or str(request.args.get('token') or '').strip()
+    if not COMPANION_MGR.is_enabled():
+        return jsonify({'error': 'Companion Server is disabled on PC'}), 403
+    if not token or not COMPANION_MGR.verify_token(token):
+        return jsonify({'error': 'Unauthorized companion token'}), 401
+
+    console_key = str(request.args.get('console') or '').strip().lower()
+    title_name = str(request.args.get('title') or '').strip()
+    title_id = str(request.args.get('title_id') or '').strip().upper()
+    if not console_key:
+        return jsonify({'error': 'console parameter required'}), 400
+
+    asset_key = title_id if (title_id and title_id != '00000000' and console_key in ('xbox360', 'xbox_og')) else (
+        x360.build_console_asset_stem(title_name) or 'title'
+    )
+    asset_path = x360.fetch_library_asset(
+        console_key=console_key,
+        asset_key=asset_key,
+        asset_type='boxart',
+        cache_dir=ASSETS_CACHE_DIR,
+        title_name=title_name,
+    )
+    if asset_path and os.path.isfile(asset_path):
+        return send_file(asset_path)
+    return jsonify({'error': 'Boxart not found'}), 404
+
+
 @app.route('/api/companion/stream/config', methods=['POST'])
 def api_companion_stream_config():
     """Called by paired Xbox 360 when toggling Audio/Video streaming in the Dashboard menu.

@@ -88,7 +88,7 @@ DashboardSettings::DashboardSettings()
     : schema_version(1),
       theme("360central-dark"),
       default_view("all"),
-      layout_mode("grid"),
+      layout_mode("coverflow"),
       sort_mode("title"),
       last_item_id(""),
       salvia_handoff_path("Apps/Salvia/salvia_handoff.json"),
