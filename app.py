@@ -117,6 +117,20 @@ app = Flask(
 app.secret_key = get_or_create_secret_key()
 
 
+@app.errorhandler(Exception)
+def _handle_api_exception(exc):
+    """Ensure /api/* routes always return JSON errors rather than HTML error pages."""
+    from werkzeug.exceptions import HTTPException
+    if request.path.startswith('/api/'):
+        if isinstance(exc, HTTPException):
+            return jsonify({'error': exc.description or exc.name}), exc.code
+        logger.exception('Unhandled exception in API route %s', request.path)
+        return jsonify({'error': f'{type(exc).__name__}: {exc}'}), 500
+    if isinstance(exc, HTTPException):
+        return exc
+    raise exc
+
+
 # ============ Console Configuration (loaded from shared/consoles.json) ============
 
 def _load_shared_console_config():
@@ -3546,6 +3560,37 @@ def api_drive_build():
         k: clean_user_path(v) for k, v in raw_overrides.items()
     } if isinstance(raw_overrides, dict) else {}
 
+    include_salvia = bool(data.get('include_salvia', True))
+    include_salvia_bios = bool(data.get('include_salvia_bios', True)) and include_salvia
+    bios_query = str(data.get('bios_query') or '').strip()
+    auto_map_paths = bool(data.get('auto_map_paths', True))
+    ia_sess = get_current_ia_session() if include_salvia_bios else None
+
+    build_kwargs = dict(
+        drive_root=drive_path,
+        salvia_console_folders=SALVIA_CONSOLE_FOLDERS,
+        format_first=format_first,
+        format_confirmed=format_confirmed,
+        volume_label=str(data.get('volume_label', 'XBOX360')),
+        exploit=str(data.get('exploit', 'abadavatar')),
+        bootstrap=str(data.get('bootstrap', 'xeunshackle_max')),
+        include_360central=bool(data.get('include_360central', True)),
+        include_aurora=bool(data.get('include_aurora', False)),
+        include_salvia=include_salvia,
+        salvia_mode=str(data.get('salvia_mode', 'direct_boot')),
+        include_xexmenu=bool(data.get('include_xexmenu', True)),
+        include_nandflasher=bool(data.get('include_nandflasher', False)),
+        default_boot=str(data.get('default_boot', '360central')),
+        local_overrides=cleaned_overrides,
+        download_cache_dir=PKG_CACHE_DIR,
+        consoles_json_path=_resolve_shared_consoles_json_path(),
+        assets_cache_dir=ASSETS_CACHE_DIR,
+        sync_covers=bool(data.get('sync_covers', False)),
+        preconfig_pc_ip=(comp_mod.detect_lan_ipv4() if bool(data.get('preconfig_pc', True)) else ''),
+        preconfig_companion_port=int(COMPANION_MGR.http_port or 36001),
+        repo_root=BASE_DIR,
+    )
+
     with drive_build_lock:
         active = next(
             (j for j in drive_build_jobs.values() if j.get('status') in ('running', 'cancelling')),
@@ -3584,37 +3629,6 @@ def api_drive_build():
         }
         drive_build_jobs[job_id] = job
         drive_build_cancel_events[job_id] = cancel_ev
-
-    include_salvia = bool(data.get('include_salvia', True))
-    include_salvia_bios = bool(data.get('include_salvia_bios', True)) and include_salvia
-    bios_query = str(data.get('bios_query') or '').strip()
-    auto_map_paths = bool(data.get('auto_map_paths', True))
-    ia_sess = get_current_ia_session() if include_salvia_bios else None
-
-    build_kwargs = dict(
-        drive_root=drive_path,
-        salvia_console_folders=SALVIA_CONSOLE_FOLDERS,
-        format_first=format_first,
-        format_confirmed=format_confirmed,
-        volume_label=str(data.get('volume_label', 'XBOX360')),
-        exploit=str(data.get('exploit', 'abadavatar')),
-        bootstrap=str(data.get('bootstrap', 'xeunshackle_max')),
-        include_360central=bool(data.get('include_360central', True)),
-        include_aurora=bool(data.get('include_aurora', False)),
-        include_salvia=include_salvia,
-        salvia_mode=str(data.get('salvia_mode', 'direct_boot')),
-        include_xexmenu=bool(data.get('include_xexmenu', True)),
-        include_nandflasher=bool(data.get('include_nandflasher', False)),
-        default_boot=str(data.get('default_boot', '360central')),
-        local_overrides=cleaned_overrides,
-        download_cache_dir=PKG_CACHE_DIR,
-        consoles_json_path=_resolve_shared_consoles_json_path(),
-        assets_cache_dir=ASSETS_CACHE_DIR,
-        sync_covers=bool(data.get('sync_covers', False)),
-        preconfig_pc_ip=(comp_mod.detect_lan_ipv4() if bool(data.get('preconfig_pc', True)) else ''),
-        preconfig_companion_port=int(COMPANION_MGR.http_port or 36001),
-        repo_root=BASE_DIR,
-    )
 
     def _update_job(stage=None, detail=None, percent=None, log_line=None, cancellable=None):
         with drive_build_lock:
@@ -5346,8 +5360,9 @@ def api_stream_status():
         pass
     if not paired_ip:
         t_cfg = get_target_settings()
-        if t_cfg.get('ftp_host'):
-            paired_ip = str(t_cfg['ftp_host']).strip()
+        ftp_host = (t_cfg.get('ftp') or {}).get('host') or t_cfg.get('ftp_host')
+        if ftp_host:
+            paired_ip = str(ftp_host).strip()
     st['paired_xbox_ip'] = paired_ip or st.get('audio_source_ip') or st.get('video_source_ip') or ''
     return jsonify({'ok': True, **st})
 
@@ -5369,7 +5384,7 @@ def api_stream_controller_input():
             pass
     if not target_ip:
         t_cfg = get_target_settings()
-        target_ip = str(t_cfg.get('ftp_host') or '').strip()
+        target_ip = str((t_cfg.get('ftp') or {}).get('host') or t_cfg.get('ftp_host') or '').strip()
     if not target_ip:
         return jsonify({'ok': False, 'error': 'Enter your Xbox 360 LAN IP address first.'}), 400
 
@@ -5446,7 +5461,7 @@ def api_companion_asset_boxart():
     token = _extract_bearer_token() or str(request.args.get('token') or '').strip()
     if not COMPANION_MGR.is_enabled():
         return jsonify({'error': 'Companion Server is disabled on PC'}), 403
-    if not token or not COMPANION_MGR.verify_token(token):
+    if not token or not COMPANION_MGR.validate_token(token):
         return jsonify({'error': 'Unauthorized companion token'}), 401
 
     console_key = str(request.args.get('console') or '').strip().lower()

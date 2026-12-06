@@ -301,6 +301,25 @@ class CompanionManager:
         with self._lock:
             return bool(self._state["enabled"])
 
+    @property
+    def http_port(self):
+        with self._lock:
+            return int(self._http_bound_port or self._state["http_port"] or DEFAULT_HTTP_PORT)
+
+    @property
+    def udp_port(self):
+        with self._lock:
+            return int(self._udp_bound_port or self._state["udp_port"] or DEFAULT_UDP_PORT)
+
+    def verify_token(self, token):
+        return self.validate_token(token)
+
+    def get_paired_consoles(self):
+        with self._lock:
+            consoles = [dict(c) for c in self._state["paired_consoles"].values()]
+            consoles.sort(key=lambda c: c.get("last_seen", ""), reverse=True)
+            return consoles
+
     def regenerate_pin(self):
         with self._lock:
             self._state["pin"] = generate_pairing_pin()

@@ -2875,8 +2875,14 @@ class Central360 {
                     }
                 })
             });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'Drive build failed');
+            const rawText = await res.text();
+            let data = {};
+            try {
+                data = rawText ? JSON.parse(rawText) : {};
+            } catch (_) {
+                throw new Error(`Server returned HTTP ${res.status} (non-JSON response). Please check the app log or restart 360Central.`);
+            }
+            if (!res.ok) throw new Error(data.error || `Drive build failed (HTTP ${res.status})`);
 
             if (data.job_id) {
                 this.driveBuildJobId = data.job_id;
