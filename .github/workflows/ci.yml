@@ -159,7 +159,7 @@ jobs:
           PATH="$HOME/xsdk-gcc/bin:$PATH" ./xbox360-dash/scripts/build_xsdk.sh \
             --xsdk-root "$HOME/xsdk" \
             --xsdk-toolchain "$HOME/xsdk-gcc" \
-            --version "0.0.6-beta" \
+            --version "0.0.7-beta" \
             --out dist/360Central-Xbox360.zip \
             --cache-copy "" 2>&1 | tee /tmp/xsdk_build.log
           rc=${PIPESTATUS[0]}
