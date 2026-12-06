@@ -531,7 +531,6 @@
                         <label class="check-label"><input type="checkbox" id="drvIncSalvia" checked><span>Salvia 360 Retro Emulators (<code>Apps/Salvia/roms</code>)</span></label>
                         <label class="check-label"><input type="checkbox" id="drvIncludeBios" checked><span>Salvia 360 BIOS Updater (auto-downloads missing BIOS files)</span></label>
                         <label class="check-label"><input type="checkbox" id="drvIncXexMenu" checked><span>XeXMenu 1.2</span></label>
-                        <label class="check-label"><input type="checkbox" id="drvSyncCovers" checked><span>Sync PC covers to drive</span></label>
                         <label class="check-label"><input type="checkbox" id="drvAutoMap" checked><span>Auto-map all 360Central paths</span></label>
                     </div>
 
@@ -710,7 +709,6 @@
                 <div class="btn-row" style="flex-wrap: wrap;">
                     <button type="button" class="btn btn-primary" id="dashBuildXexBtn">Build 360Central.xex</button>
                     <button type="button" class="btn btn-outline" id="dashDeployDashBtn">Deploy to Target Drive</button>
-                    <button type="button" class="btn btn-outline" id="dashSyncCoversBtn">Sync Covers to Drive</button>
                 </div>
 
                 <!-- Non-Destructive "Replace Aurora with 360Central" Migrator (Local USB/HDD & Aurora FTP) -->
@@ -723,10 +721,6 @@
                         <button type="button" class="btn btn-sm btn-outline" id="dashInspectMigrationBtn">Inspect Target</button>
                     </div>
                     <div id="dashMigrationPreview" class="subtitle" style="margin-bottom: 10px;">Click <strong>Inspect Target</strong> to preview migration steps for your selected USB drive or active FTP console.</div>
-                    <label class="check-label" style="margin-bottom: 10px;">
-                        <input type="checkbox" id="dashMigrateSyncCovers" checked>
-                        <span>Also sync PC-prefetched covers into <code>Apps/360Central/cache/assets/</code> so first boot has full boxart</span>
-                    </label>
                     <div class="btn-row" style="flex-wrap: wrap;">
                         <button type="button" class="btn btn-primary" id="dashReplaceAuroraBtn">Replace Aurora with 360Central</button>
                         <button type="button" class="btn btn-outline" id="dashRestoreAuroraBtn">Restore Aurora</button>

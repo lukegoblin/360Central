@@ -51,12 +51,12 @@ HardwareTelemetry::HardwareTelemetry()
 FanPolicy::FanPolicy()
     : manual_override(false),
       manual_percent(55),
-      target_cpu_c(65),
-      target_gpu_c(65),
-      target_edram_c(65) {}
+      target_cpu_c(75),
+      target_gpu_c(75),
+      target_edram_c(75) {}
 
 SmcHardwareMonitor::SmcHardwareMonitor()
-    : applied_fan_percent_(50) {}
+    : applied_fan_percent_(0) {}
 
 int SmcHardwareMonitor::ClampSafeFanPercent(int percent) {
     if (percent < kSmcMinSafeFanPercent) return kSmcMinSafeFanPercent;
@@ -71,6 +71,7 @@ int SmcHardwareMonitor::ClampTargetTempC(int temp_c) {
 }
 
 void SmcHardwareMonitor::SetFanPolicy(const FanPolicy& policy) {
+    bool was_manual = policy_.manual_override;
     policy_.manual_override = policy.manual_override;
     policy_.manual_percent  = ClampSafeFanPercent(policy.manual_percent);
     policy_.target_cpu_c    = ClampTargetTempC(policy.target_cpu_c);
@@ -79,6 +80,8 @@ void SmcHardwareMonitor::SetFanPolicy(const FanPolicy& policy) {
 
     if (policy_.manual_override) {
         ApplyFanSpeedPercent(policy_.manual_percent, true);
+    } else if (was_manual) {
+        RestoreSystemAutoFan();
     }
 }
 
@@ -259,17 +262,48 @@ bool SmcHardwareMonitor::ApplyFanSpeedPercent(int percent, bool manual_mode) {
     return true;
 }
 
+bool SmcHardwareMonitor::RestoreSystemAutoFan() {
+    applied_fan_percent_ = 0; // 0 = Xbox 360 hardware SMC auto control
+#if defined(_XBOX) || defined(__XSDK__)
+    u8 tx[16];
+    std::memset(tx, 0, sizeof(tx));
+    tx[0] = 0x89;
+    tx[1] = 0x00; // < 0x80 returns control to the stock Xbox 360 SMC thermal curve
+#ifdef _XBOX
+    HalSendSMCMessage(tx, NULL);
+#else
+    PFN_HalSendSMCMessage smc_send = ResolveSmcSend();
+    if (!smc_send) return false;
+    smc_send(tx, NULL);
+#endif
+    std::memset(tx, 0, sizeof(tx));
+    tx[0] = 0x94;
+    tx[1] = 0x00;
+#ifdef _XBOX
+    HalSendSMCMessage(tx, NULL);
+#else
+    smc_send(tx, NULL);
+#endif
+#endif
+    return true;
+}
+
 HardwareTelemetry SmcHardwareMonitor::Poll() {
     HardwareTelemetry t;
     ReadSmcTemperatures(t);
     ReadMemoryAndNetwork(t);
 
-    int next_fan = ComputeTargetCurveFanPercent(t, policy_, applied_fan_percent_);
-    if (next_fan != applied_fan_percent_ || policy_.manual_override) {
-        ApplyFanSpeedPercent(next_fan, policy_.manual_override);
+    // IMPORTANT: Never override the Xbox 360's quiet built-in SMC hardware fan controller
+    // unless the user explicitly enabled manual fan override in Hardware Settings.
+    // (Forcing aggressive software target temps causes Xbox 360 Slims idling at ~72C to ramp to 100%!)
+    if (policy_.manual_override) {
+        int want_fan = ClampSafeFanPercent(policy_.manual_percent);
+        if (want_fan != applied_fan_percent_) {
+            ApplyFanSpeedPercent(want_fan, true);
+        }
     }
 
-    t.active_fan_percent  = applied_fan_percent_;
+    t.active_fan_percent  = policy_.manual_override ? applied_fan_percent_ : 0;
     t.manual_fan_override = policy_.manual_override;
     latest_ = t;
     return latest_;

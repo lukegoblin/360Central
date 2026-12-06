@@ -81,6 +81,18 @@ private:
 
 #ifdef _XBOX
     IDirect3DDevice9* device_;
+#elif defined(__XSDK__)
+    struct AsyncDecoder;
+    AsyncDecoder* decoder_;
+    struct DeferredFree {
+        XsdkTexture* tex;
+        u64 free_after_frame;
+    };
+    std::vector<DeferredFree> deferred_free_;
+    void StartAsyncDecoder();
+    void StopAsyncDecoder();
+    void DrainReadyUploads();
+    void DrainDeferredFrees(bool force_all);
 #endif
     std::map<std::string, Entry> entries_;
     size_t max_budget_bytes_;

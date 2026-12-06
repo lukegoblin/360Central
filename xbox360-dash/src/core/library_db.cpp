@@ -431,6 +431,101 @@ void LibraryDb::QueryIndices(
     std::sort(out_indices.begin(), out_indices.end(), cmp);
 }
 
+std::string ItemConsoleFilterKey(const LibraryItem& it) {
+    if (it.category == CAT_XBLA) return "xbla";
+    if (it.category == CAT_HOMEBREW) return "homebrew";
+    if (!it.console_key.empty()) return ToLowerAscii(it.console_key);
+    if (it.category == CAT_XBOX_OG) return "xbox_og";
+    return "xbox360";
+}
+
+std::string ItemConsoleFilterName(const LibraryItem& it) {
+    if (it.category == CAT_XBLA) return "Xbox Live Arcade";
+    if (it.category == CAT_HOMEBREW) return "Homebrew";
+    if (!it.console_name.empty()) return it.console_name;
+    if (it.category == CAT_XBOX_OG) return "Original Xbox";
+    return "Xbox 360";
+}
+
+struct ConsoleOptionSortPred {
+    static int Priority(const std::string& key) {
+        if (key == "xbox360") return 0;
+        if (key == "xbla") return 1;
+        if (key == "xbox_og") return 2;
+        if (key == "homebrew") return 99;
+        return 10;
+    }
+    bool operator()(const ConsoleFilterOption& a, const ConsoleFilterOption& b) const {
+        int pa = Priority(a.key);
+        int pb = Priority(b.key);
+        if (pa != pb) return pa < pb;
+        return ToLowerAscii(a.name) < ToLowerAscii(b.name);
+    }
+};
+
+void LibraryDb::QueryIndicesWithFilters(
+    const std::set<std::string>& enabled_consoles,
+    bool favorites_only,
+    bool recent_only,
+    const std::string& custom_category_filter,
+    const std::string& search_query,
+    const std::string& sort_mode,
+    std::vector<size_t>& out_indices
+) const {
+    out_indices.clear();
+    std::string q = ToLowerAscii(TrimAscii(search_query));
+    std::string ccat = ToLowerAscii(TrimAscii(custom_category_filter));
+
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const LibraryItem& it = items_[i];
+
+        if (!enabled_consoles.empty()) {
+            std::string key = ItemConsoleFilterKey(it);
+            if (enabled_consoles.find(key) == enabled_consoles.end()) continue;
+        }
+        if (favorites_only && !it.favorite) continue;
+        if (recent_only && it.last_played_unix == 0) continue;
+        if (!ccat.empty() && ToLowerAscii(it.custom_category) != ccat) continue;
+
+        if (!q.empty()) {
+            std::string hay = ToLowerAscii(it.title + " " + it.console_name + " " + it.console_key + " " + it.custom_category);
+            if (it.title_id != 0) {
+                hay += " " + ToLowerAscii(FormatHexU32(it.title_id));
+            }
+            if (hay.find(q) == std::string::npos) continue;
+        }
+
+        out_indices.push_back(i);
+    }
+
+    ItemComparator cmp;
+    cmp.items = &items_;
+    cmp.mode = recent_only ? std::string("recent") : sort_mode;
+    std::sort(out_indices.begin(), out_indices.end(), cmp);
+}
+
+void LibraryDb::GetPopulatedConsoles(std::vector<ConsoleFilterOption>& out_consoles) const {
+    out_consoles.clear();
+    std::map<std::string, ConsoleFilterOption> by_key;
+    for (size_t i = 0; i < items_.size(); ++i) {
+        std::string key = ItemConsoleFilterKey(items_[i]);
+        std::map<std::string, ConsoleFilterOption>::iterator mit = by_key.find(key);
+        if (mit == by_key.end()) {
+            ConsoleFilterOption opt;
+            opt.key = key;
+            opt.name = ItemConsoleFilterName(items_[i]);
+            opt.count = 1;
+            by_key[key] = opt;
+        } else {
+            mit->second.count += 1;
+        }
+    }
+    for (std::map<std::string, ConsoleFilterOption>::const_iterator it = by_key.begin(); it != by_key.end(); ++it) {
+        out_consoles.push_back(it->second);
+    }
+    std::sort(out_consoles.begin(), out_consoles.end(), ConsoleOptionSortPred());
+}
+
 void LibraryDb::GetPopulatedRetroConsoles(std::vector<std::string>& out_keys) const {
     out_keys.clear();
     std::map<std::string, bool> seen;

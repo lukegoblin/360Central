@@ -3,6 +3,7 @@
 
 #include "config.h"
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -61,6 +62,17 @@ struct LibraryItem {
     LibraryItem();
 };
 
+struct ConsoleFilterOption {
+    std::string key;
+    std::string name;
+    size_t count;
+
+    ConsoleFilterOption() : count(0) {}
+};
+
+// Canonical per-console filter key for an item (e.g. "xbox360", "xbla", "xbox_og", "n64", "snes", "ps1", "homebrew")
+std::string ItemConsoleFilterKey(const LibraryItem& it);
+std::string ItemConsoleFilterName(const LibraryItem& it);
 // High-speed, zero-dependency, endian-safe binary library cache ("Apps/360Central/library.db").
 // Loads 5,000+ entries in < 30ms on Xbox 360 while preserving favorites and play history across rescans.
 class LibraryDb {
@@ -96,6 +108,21 @@ public:
         const std::string& sort_mode,
         std::vector<size_t>& out_indices
     ) const;
+
+    // Per-console multi-checkbox filter query (Aurora-style, zero generic "Retro" bucket):
+    // enabled_consoles: empty = all consoles; non-empty = only checked console keys ("xbox360", "n64", "snes", ...)
+    void QueryIndicesWithFilters(
+        const std::set<std::string>& enabled_consoles,
+        bool favorites_only,
+        bool recent_only,
+        const std::string& custom_category_filter,
+        const std::string& search_query,
+        const std::string& sort_mode,
+        std::vector<size_t>& out_indices
+    ) const;
+
+    // Collect every distinct populated console (Xbox 360, XBLA, OG Xbox, N64, SNES, PS1, GBA, etc.)
+    void GetPopulatedConsoles(std::vector<ConsoleFilterOption>& out_consoles) const;
 
     // Collect distinct retro console keys present in the library (sorted alphabetically)
     void GetPopulatedRetroConsoles(std::vector<std::string>& out_keys) const;

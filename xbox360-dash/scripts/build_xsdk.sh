@@ -9,6 +9,8 @@ REPO_ROOT="$(cd "$DASH_DIR/.." && pwd)"
 
 XSDK_ROOT="${XSDK_ROOT:-$HOME/xsdk}"
 XSDK_TOOLCHAIN="${XSDK_TOOLCHAIN:-$HOME/xsdk-gcc}"
+MBEDTLS_XENON_DIR="${MBEDTLS_XENON_DIR:-$HOME/xsdk-deps/mbedtls-xenon}"
+CURL_XENON_DIR="${CURL_XENON_DIR:-$HOME/xsdk-deps/curl-xenon}"
 BUILD_DIR="${BUILD_DIR:-$DASH_DIR/build-xsdk}"
 VERSION_STR="${VERSION_STR:-0.0.5}"
 OUT_ZIP="${OUT_ZIP:-$REPO_ROOT/dist/360Central-Xbox360.zip}"
@@ -19,6 +21,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --xsdk-root)      XSDK_ROOT="$2"; shift 2 ;;
         --xsdk-toolchain) XSDK_TOOLCHAIN="$2"; shift 2 ;;
+        --mbedtls-dir)    MBEDTLS_XENON_DIR="$2"; shift 2 ;;
+        --curl-dir)       CURL_XENON_DIR="$2"; shift 2 ;;
         --build-dir)      BUILD_DIR="$2"; shift 2 ;;
         --version)        VERSION_STR="$2"; shift 2 ;;
         --out)            OUT_ZIP="$2"; shift 2 ;;
@@ -56,12 +60,22 @@ if ! command -v ninja >/dev/null 2>&1; then
     GENERATOR="Unix Makefiles"
 fi
 
+EXTRA_CMAKE_ARGS=()
+if [[ -f "$MBEDTLS_XENON_DIR/CMakeLists.txt" && -f "$CURL_XENON_DIR/CMakeLists.txt" ]]; then
+    echo "==> Enabling native HTTPS (mbedtls-xenon + curl-xenon)"
+    EXTRA_CMAKE_ARGS+=(
+        "-DMBEDTLS_XENON_DIR=$MBEDTLS_XENON_DIR"
+        "-DCURL_XENON_DIR=$CURL_XENON_DIR"
+    )
+fi
+
 echo "==> Configuring 360Central for Xbox 360 (xsdk=$XSDK_ROOT, toolchain=$XSDK_TOOLCHAIN, version=$XEX_VER)"
 cmake -S "$DASH_DIR" -B "$BUILD_DIR" -G "$GENERATOR" \
     -DCMAKE_TOOLCHAIN_FILE="$XSDK_ROOT/cmake/xsdk.cmake" \
     -DXSDK_TOOLCHAIN="$XSDK_TOOLCHAIN" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DC360_XEX_VERSION="$XEX_VER"
+    -DC360_XEX_VERSION="$XEX_VER" \
+    "${EXTRA_CMAKE_ARGS[@]}"
 
 echo "==> Building 360Central.xex"
 cmake --build "$BUILD_DIR" --parallel

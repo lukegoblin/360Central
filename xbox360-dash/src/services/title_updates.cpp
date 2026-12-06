@@ -30,6 +30,9 @@ typedef SOCKET c360_http_sock_t;
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifdef C360_HAS_CURL
+#include <curl/curl.h>
+#endif
 typedef int c360_http_sock_t;
 #define C360_HTTP_INVALID_SOCK (-1)
 #define C360_HTTP_CLOSE(s) ::close(s)
@@ -39,6 +42,7 @@ namespace c360 {
 
 namespace {
 
+#ifndef C360_HAS_CURL
 static bool ParseHttpUrl(
     const std::string& url,
     std::string& out_host,
@@ -164,6 +168,7 @@ static bool DecodeChunkedBody(const std::vector<u8>& raw, size_t body_offset, st
     }
     return !out_body.empty();
 }
+#endif // !C360_HAS_CURL
 
 static u32 ParseHexU32(const std::string& hex_str) {
     std::string s = TrimAscii(hex_str);
@@ -219,6 +224,35 @@ static bool InstalledDlcSortPred(const InstalledDlcItem& a, const InstalledDlcIt
 
 } // namespace
 
+#ifdef C360_HAS_CURL
+struct CurlBodyCapture {
+    std::vector<u8>* out;
+    size_t max_bytes;
+    bool overflow;
+};
+
+static size_t C360CurlWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    CurlBodyCapture* cap = reinterpret_cast<CurlBodyCapture*>(userdata);
+    size_t n = size * nmemb;
+    if (!cap || !cap->out) return 0;
+    if (n > cap->max_bytes - cap->out->size()) {
+        cap->overflow = true;
+        return 0;
+    }
+    const u8* src = reinterpret_cast<const u8*>(ptr);
+    cap->out->insert(cap->out->end(), src, src + n);
+    return n;
+}
+
+static int C360CurlSockOptCb(void* userdata, curl_socket_t fd, curlsocktype purpose) {
+    (void)userdata;
+    (void)purpose;
+    const int rcv = 256 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+    return CURL_SOCKOPT_OK;
+}
+#endif
+
 bool HttpGetBytes(
     const std::string& url,
     std::vector<u8>& out_body,
@@ -230,6 +264,71 @@ bool HttpGetBytes(
     out_body.clear();
     if (out_status_code) *out_status_code = 0;
 
+#ifdef C360_HAS_CURL
+    // Native HTTP + HTTPS (TLS 1.2) via xenosworks curl-xenon + mbedtls-xenon
+    static bool s_curl_inited = false;
+    if (!s_curl_inited) {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+        s_curl_inited = true;
+    }
+
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        if (out_error) *out_error = "curl_easy_init() failed";
+        return false;
+    }
+
+    CurlBodyCapture cap;
+    cap.out = &out_body;
+    cap.max_bytes = max_bytes;
+    cap.overflow = false;
+    char err_buf[CURL_ERROR_SIZE];
+    err_buf[0] = '\0';
+
+    long tout_ms = (timeout_ms > 500) ? static_cast<long>(timeout_ms) : 10000L;
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "360Central-Xbox360/0.5");
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, tout_ms);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, tout_ms * 2L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, C360CurlWriteCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &cap);
+    curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, C360CurlSockOptCb);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, err_buf);
+
+    CURLcode res = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_easy_cleanup(curl);
+
+    if (out_status_code) *out_status_code = static_cast<int>(http_code);
+    if (cap.overflow) {
+        out_body.clear();
+        if (out_error) *out_error = "HTTP response exceeded size limit";
+        return false;
+    }
+    if (res != CURLE_OK) {
+        out_body.clear();
+        if (out_error) {
+            *out_error = err_buf[0] ? std::string(err_buf) : std::string(curl_easy_strerror(res));
+        }
+        return false;
+    }
+    if (http_code < 200 || http_code >= 300) {
+        out_body.clear();
+        if (out_error) {
+            char code_buf[64];
+            C360_SNPRINTF(code_buf, sizeof(code_buf), "HTTP %ld", http_code);
+            *out_error = code_buf;
+        }
+        return false;
+    }
+    return true;
+#else
     std::string current_url = url;
     for (int redirect = 0; redirect < 4; ++redirect) {
         std::string host, path;
@@ -378,6 +477,7 @@ bool HttpGetBytes(
 
     if (out_error) *out_error = "Too many HTTP redirects";
     return false;
+#endif
 }
 
 bool HttpDownloadToFile(

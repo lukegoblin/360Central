@@ -65,6 +65,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       XSDK_REF: 9e6de98f6b5d737bce0fecd2864edae94bdd2637
+      MBEDTLS_REF: 591b04adbec4bc5582649601f4407506a610162b
+      CURL_REF: a6b70bd06820e1c625f47fe0e592e08c5daaa6b4
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -123,6 +125,32 @@ jobs:
             ~/xsdk-gcc
             ~/xsdk
           key: xsdk-ubuntu24-${{ env.XSDK_REF }}-v1
+
+      - name: Restore cached mbedtls-xenon & curl-xenon sources
+        id: netdeps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/xsdk-deps
+          key: xsdk-netdeps-${{ env.MBEDTLS_REF }}-${{ env.CURL_REF }}-v1
+
+      - name: Fetch mbedtls-xenon & curl-xenon for native Xbox 360 HTTPS (on cache miss)
+        if: steps.netdeps-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf "$HOME/xsdk-deps"
+          mkdir -p "$HOME/xsdk-deps"
+          git clone --branch xenon --recurse-submodules https://github.com/xenosworks/mbedtls-xenon.git "$HOME/xsdk-deps/mbedtls-xenon"
+          git -C "$HOME/xsdk-deps/mbedtls-xenon" checkout "$MBEDTLS_REF"
+          git -C "$HOME/xsdk-deps/mbedtls-xenon" submodule update --init --recursive
+          git clone --branch xenon https://github.com/xenosworks/curl-xenon.git "$HOME/xsdk-deps/curl-xenon"
+          git -C "$HOME/xsdk-deps/curl-xenon" checkout "$CURL_REF"
+
+      - name: Save mbedtls-xenon & curl-xenon cache
+        if: steps.netdeps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/xsdk-deps
+          key: xsdk-netdeps-${{ env.MBEDTLS_REF }}-${{ env.CURL_REF }}-v1
 
       - name: Compile & Package 360Central.xex (xsdk)
         run: |

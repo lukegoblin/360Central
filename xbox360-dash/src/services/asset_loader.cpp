@@ -26,7 +26,11 @@ namespace c360 {
 
 AssetScraperConfig::AssetScraperConfig()
     : xboxunity_base_url("http://xboxunity.net"),
+#ifdef C360_HAS_CURL
+      libretro_base_url("https://thumbnails.libretro.com"),
+#else
       libretro_base_url("http://thumbnails.libretro.com"),
+#endif
       companion_host(""),
       companion_port(36001),
       companion_token(""),
@@ -222,6 +226,69 @@ static std::string StripRegionTagsForCover(const std::string& raw) {
     return TrimAscii(out);
 }
 
+static std::string MapSystemToLibretroGitHubRepo(const std::string& sys_name) {
+    // Matches Libretro Thumbnails GitHub repo naming (e.g. "Nintendo - Nintendo 64" -> "Nintendo_-_Nintendo_64")
+    std::string out;
+    out.reserve(sys_name.size());
+    for (size_t i = 0; i < sys_name.size(); ++i) {
+        char c = sys_name[i];
+        if (c == ' ') out.push_back('_');
+        else out.push_back(c);
+    }
+    return out;
+}
+
+static bool TryDownloadLibretroBoxart(
+    const AssetScraperConfig& cfg,
+    const LibraryItem& item,
+    const std::string& sys_name,
+    std::string& out_saved_path
+) {
+    if (sys_name.empty()) return false;
+    std::string base = cfg.libretro_base_url;
+    while (!base.empty() && base[base.size() - 1] == '/') base.erase(base.size() - 1);
+
+    std::string sys_enc = PercentEncodePathSeg(sys_name);
+    std::string gh_repo = PercentEncodePathSeg(MapSystemToLibretroGitHubRepo(sys_name));
+
+    std::vector<std::string> candidate_titles;
+    candidate_titles.push_back(item.title);
+    std::string base_title = StripRegionTagsForCover(item.title);
+    if (!base_title.empty()) {
+        static const char* kSuffixes[] = { " (USA)", " (USA, Europe)", " (World)", " (Europe)", " (Japan)", "" };
+        for (int s = 0; s < 6; ++s) {
+            std::string cand = base_title + kSuffixes[s];
+            bool seen = false;
+            for (size_t k = 0; k < candidate_titles.size(); ++k) {
+                if (candidate_titles[k] == cand) { seen = true; break; }
+            }
+            if (!seen) candidate_titles.push_back(cand);
+        }
+    }
+
+    for (size_t i = 0; i < candidate_titles.size(); ++i) {
+        std::string fn_enc = EncodeLibretroFilenameUrl(candidate_titles[i]) + ".png";
+        std::vector<u8> img_bytes;
+#ifdef C360_HAS_CURL
+        // Primary: Fast GitHub raw CDN over native Xbox 360 HTTPS TLS 1.2 (same as desktop app!)
+        std::string gh_url = "https://raw.githubusercontent.com/libretro-thumbnails/" + gh_repo +
+                             "/master/Named_Boxarts/" + fn_enc;
+        if (HttpGetBytes(gh_url, img_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
+            if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
+                return true;
+            }
+        }
+#endif
+        std::string url = base + "/" + sys_enc + "/Named_Boxarts/" + fn_enc;
+        if (HttpGetBytes(url, img_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
+            if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool AsyncAssetScraper::ScrapeSingleCover(
     const AssetScraperConfig& cfg,
     const LibraryItem& item,
@@ -230,33 +297,13 @@ bool AsyncAssetScraper::ScrapeSingleCover(
     out_saved_path.clear();
     if (cfg.assets_cache_dir.empty()) return false;
 
-    // 0. Paired PC/Mac Companion LAN HTTP Proxy (exact same XboxUnity + GitHub raw Libretro fuzzy matcher as desktop!)
-    if (!cfg.companion_host.empty() && !cfg.companion_token.empty() && cfg.companion_port > 0) {
-        char pbuf[16];
-        C360_SNPRINTF(pbuf, sizeof(pbuf), "%d", cfg.companion_port);
-        std::string comp_url = "http://" + cfg.companion_host + ":" + pbuf +
-            "/api/companion/asset/boxart?console=" + PercentEncodePathSeg(item.console_key) +
-            "&title=" + PercentEncodePathSeg(item.title) +
-            "&token=" + PercentEncodePathSeg(cfg.companion_token);
-        if (item.title_id != 0) {
-            comp_url += "&title_id=" + FormatHexU32(item.title_id);
-        }
-        std::vector<u8> comp_bytes;
-        if (HttpGetBytes(comp_url, comp_bytes, NULL, NULL, 4 * 1024 * 1024, 12000)) {
-            if (SaveValidatedImage(comp_bytes, cfg, item, out_saved_path)) {
-                return true;
-            }
-        }
-    }
-
-    // 1. Xbox 360 / XBLA / Original Xbox -> XboxUnity Cover API (exact endpoints used by desktop app)
+    // 1. Xbox 360 / XBLA / Original Xbox -> Direct Online XboxUnity API (just like Aurora!)
     if (item.title_id != 0 &&
         (item.category == CAT_XBOX360 || item.category == CAT_XBLA || item.category == CAT_XBOX_OG)) {
         std::string base = cfg.xboxunity_base_url;
         while (!base.empty() && base[base.size() - 1] == '/') base.erase(base.size() - 1);
         std::string tid_hex = FormatHexU32(item.title_id);
 
-        // Primary XboxUnity search endpoint (matches desktop xbox360_manager.py)
         std::vector<u8> info_body;
         if (HttpGetBytes(base + "/Resources/Lib/TitleList.php?page=0&count=5&search=" + tid_hex +
                          "&sort=3&direction=1&category=0&filter=0",
@@ -289,7 +336,12 @@ bool AsyncAssetScraper::ScrapeSingleCover(
             }
         }
 
-        // Legacy fallback: CoverInfo.php / Icon.php
+        // Fallback: Libretro Microsoft - Xbox 360 / Microsoft - Xbox boxart over native HTTPS
+        if (TryDownloadLibretroBoxart(cfg, item, MapConsoleToLibretroSystem(item.console_key), out_saved_path)) {
+            return true;
+        }
+
+        // Fallback: XboxUnity Title Icon endpoint
         std::vector<u8> icon_bytes;
         if (HttpGetBytes(base + "/Resources/Lib/Icon.php?tid=" + tid_hex,
                          icon_bytes, NULL, NULL, 1024 * 1024, 8000)) {
@@ -297,41 +349,30 @@ bool AsyncAssetScraper::ScrapeSingleCover(
                 return true;
             }
         }
-        return false;
     }
 
-    // 2. Retro ROM -> Libretro Thumbnails
+    // 2. Retro Consoles -> Direct Online HTTPS Libretro Thumbnails (standalone on Xbox 360!)
     if (item.category == CAT_RETRO) {
-        std::string sys_name = MapConsoleToLibretroSystem(item.console_key);
-        if (sys_name.empty()) return false;
-
-        std::string base = cfg.libretro_base_url;
-        while (!base.empty() && base[base.size() - 1] == '/') base.erase(base.size() - 1);
-
-        std::string sys_enc = PercentEncodePathSeg(sys_name);
-        std::vector<std::string> candidate_titles;
-        candidate_titles.push_back(item.title);
-        std::string base_title = StripRegionTagsForCover(item.title);
-        if (!base_title.empty()) {
-            static const char* kSuffixes[] = { " (USA)", " (USA, Europe)", " (World)", " (Europe)", " (Japan)", "" };
-            for (int s = 0; s < 6; ++s) {
-                std::string cand = base_title + kSuffixes[s];
-                bool seen = false;
-                for (size_t k = 0; k < candidate_titles.size(); ++k) {
-                    if (candidate_titles[k] == cand) { seen = true; break; }
-                }
-                if (!seen) candidate_titles.push_back(cand);
-            }
+        if (TryDownloadLibretroBoxart(cfg, item, MapConsoleToLibretroSystem(item.console_key), out_saved_path)) {
+            return true;
         }
+    }
 
-        for (size_t i = 0; i < candidate_titles.size(); ++i) {
-            std::string url = base + "/" + sys_enc + "/Named_Boxarts/" +
-                              EncodeLibretroFilenameUrl(candidate_titles[i]) + ".png";
-            std::vector<u8> img_bytes;
-            if (HttpGetBytes(url, img_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
-                if (SaveValidatedImage(img_bytes, cfg, item, out_saved_path)) {
-                    return true;
-                }
+    // 3. Optional Fallback: Paired PC/Mac Companion LAN HTTP Proxy (fuzzy index match for edge-case ROM names)
+    if (!cfg.companion_host.empty() && !cfg.companion_token.empty() && cfg.companion_port > 0) {
+        char pbuf[16];
+        C360_SNPRINTF(pbuf, sizeof(pbuf), "%d", cfg.companion_port);
+        std::string comp_url = "http://" + cfg.companion_host + ":" + pbuf +
+            "/api/companion/asset/boxart?console=" + PercentEncodePathSeg(item.console_key) +
+            "&title=" + PercentEncodePathSeg(item.title) +
+            "&token=" + PercentEncodePathSeg(cfg.companion_token);
+        if (item.title_id != 0) {
+            comp_url += "&title_id=" + FormatHexU32(item.title_id);
+        }
+        std::vector<u8> comp_bytes;
+        if (HttpGetBytes(comp_url, comp_bytes, NULL, NULL, 4 * 1024 * 1024, 10000)) {
+            if (SaveValidatedImage(comp_bytes, cfg, item, out_saved_path)) {
+                return true;
             }
         }
     }

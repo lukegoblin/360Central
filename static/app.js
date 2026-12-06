@@ -391,7 +391,6 @@ class Central360 {
         document.getElementById('dashCheckToolchainBtn')?.addEventListener('click', () => this.loadDashboardToolchain());
         document.getElementById('dashBuildXexBtn')?.addEventListener('click', () => this.startDashboardBuild());
         document.getElementById('dashDeployDashBtn')?.addEventListener('click', () => this.deployDashboardToDrive());
-        document.getElementById('dashSyncCoversBtn')?.addEventListener('click', () => this.syncCoversToDrive());
         document.getElementById('dashInspectMigrationBtn')?.addEventListener('click', () => this.inspectAuroraMigration());
         document.getElementById('dashReplaceAuroraBtn')?.addEventListener('click', () => this.replaceAuroraWith360Central());
         document.getElementById('dashRestoreAuroraBtn')?.addEventListener('click', () => this.restoreAuroraDashboard());
@@ -2856,7 +2855,7 @@ class Central360 {
                     salvia_mode: document.getElementById('drvSalviaMode')?.value || 'direct_boot',
                     include_xexmenu: document.getElementById('drvIncXexMenu').checked,
                     include_nandflasher: document.getElementById('drvIncNandFlasher').checked,
-                    sync_covers: document.getElementById('drvSyncCovers')?.checked ?? true,
+                    sync_covers: false,
                     default_boot: document.getElementById('drvDefaultBoot').value,
                     auto_map_paths: document.getElementById('drvAutoMap').checked,
                     local_overrides: {
@@ -3443,7 +3442,6 @@ class Central360 {
         const btn = document.getElementById('dashReplaceAuroraBtn');
         const driveRoot = document.getElementById('drvPath')?.value.trim() || '';
         const customPkg = document.getElementById('dashCustomPkgInput')?.value.trim() || '';
-        const syncCovers = Boolean(document.getElementById('dashMigrateSyncCovers')?.checked);
 
         if (btn) btn.disabled = true;
         if (out) out.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Migrating Aurora -> 360Central (non-destructive; backing up launch.ini)...</div>';
@@ -3455,7 +3453,7 @@ class Central360 {
                 body: JSON.stringify({
                     drive_root: driveRoot,
                     package_path: customPkg,
-                    sync_covers: syncCovers,
+                    sync_covers: false,
                 })
             });
             const data = await res.json();
@@ -3509,38 +3507,6 @@ class Central360 {
                 `;
             }
             this.inspectAuroraMigration();
-        } catch (err) {
-            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
-        } finally {
-            if (btn) btn.disabled = false;
-        }
-    }
-
-    async syncCoversToDrive() {
-        const out = document.getElementById('dashDeployOutput');
-        const btn = document.getElementById('dashSyncCoversBtn');
-        const driveRoot = document.getElementById('drvPath')?.value.trim() || '';
-
-        if (btn) btn.disabled = true;
-        if (out) out.innerHTML = '<div class="loading-inline"><span class="spinner"></span> Syncing PC-prefetched covers to Apps/360Central/cache/assets/...</div>';
-
-        try {
-            const res = await fetch('/api/dashboard/sync-covers', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ drive_root: driveRoot })
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'Cover sync failed');
-
-            if (out) {
-                out.innerHTML = `
-                    <div class="success-box">
-                        <strong>${this.escapeHtml(data.note || 'Covers synced!')}</strong>
-                        (${this.formatSize(data.total_bytes || 0)} transferred)
-                    </div>
-                `;
-            }
         } catch (err) {
             if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
         } finally {

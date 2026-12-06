@@ -3609,7 +3609,7 @@ def api_drive_build():
         download_cache_dir=PKG_CACHE_DIR,
         consoles_json_path=_resolve_shared_consoles_json_path(),
         assets_cache_dir=ASSETS_CACHE_DIR,
-        sync_covers=bool(data.get('sync_covers', True)),
+        sync_covers=bool(data.get('sync_covers', False)),
         repo_root=BASE_DIR,
     )
 
@@ -4546,7 +4546,7 @@ def api_dashboard_replace_aurora():
             package_or_xex_path=clean_user_path(data.get('package_path', '')),
             consoles_json_path=_resolve_shared_consoles_json_path(),
             assets_cache_dir=ASSETS_CACHE_DIR,
-            sync_covers=bool(data.get('sync_covers', True)),
+            sync_covers=bool(data.get('sync_covers', False)),
             preserve_aurora=True,
             repo_root=BASE_DIR,
             pkg_cache_dir=PKG_CACHE_DIR,

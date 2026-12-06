@@ -1,6 +1,8 @@
 #version 450
-// 2D UI quad vertex shader (positions pre-normalized to clip space [-1, 1] with +Y up).
-layout(location = 0) in vec2 a_pos;
+// Unified 2D/3D clip-space UI vertex shader.
+// 2D UI passes (ndc_x, ndc_y, 0.0, 1.0); 3D game disc boxes pass real perspective clip-space (cx, cy, cz, cw)
+// so Xenos performs true hardware perspective-correct texture interpolation (u/w, v/w) with zero affine warping.
+layout(location = 0) in vec4 a_pos;
 layout(location = 1) in vec4 a_color;
 layout(location = 2) in vec2 a_uv;
 
@@ -9,7 +11,7 @@ layout(location = 1) out vec2 v_uv;
 
 void main()
 {
-    gl_Position = vec4(a_pos, 0.0, 1.0);
+    gl_Position = a_pos;
     v_color = a_color;
     v_uv = a_uv;
 }

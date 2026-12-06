@@ -19,6 +19,7 @@
 #include "ui/texture_cache.h"
 #include "ui/theme_engine.h"
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -44,7 +45,8 @@ enum OverlayMode {
     OVERLAY_NONE              = 0,
     OVERLAY_DETAIL            = 1,
     OVERLAY_QUICK_MENU        = 2,
-    OVERLAY_RETRO_PICK        = 3,
+    OVERLAY_CONSOLE_FILTERS   = 3,
+    OVERLAY_RETRO_PICK        = 3, // Legacy alias for host tests
     OVERLAY_FILE_MANAGER      = 4,
     OVERLAY_SYSTEM_HARDWARE   = 5,
     OVERLAY_LAUNCH_INI        = 6,
@@ -271,30 +273,38 @@ public:
     TextureCache& Cache() { return tex_cache_; }
 
 private:
-    struct TabDef {
-        const char* key;
-        const char* label;
+    struct QuickFilterSlot {
+        std::string key;    // "all", "favorites", "recent", or specific console key ("xbox360", "n64", "snes", ...)
+        std::string label;  // Human-readable name ("All Games", "Favorites", "Nintendo 64", ...)
+        size_t count;
+        QuickFilterSlot() : count(0) {}
     };
 
-    static const int kTabCount = 8;
     static const int kGridCols = 4;
     static const int kGridRowsVisible = 2;
 
-    int active_tab_;
-    std::string retro_filter_;       // "" = all retro, or console_key ("snes", "n64", ...)
-    std::string sort_mode_;          // "title", "recent", "console", "size"
+    // Aurora-style per-console filtering (NO generic "Retro" tab!)
+    std::vector<ConsoleFilterOption> console_options_;  // Every distinct console in library
+    std::vector<QuickFilterSlot> quick_slots_;          // All Games, Favorites, Recent, + each console
+    int active_quick_slot_;                             // Index in quick_slots_ (-1 when custom multi-checkbox active)
+    std::set<std::string> enabled_consoles_;            // Checked console keys (empty = all consoles)
+    bool filter_favorites_only_;
+    bool filter_recent_only_;
+    std::string active_tab_key_cache_;
+    std::string retro_filter_;                          // Legacy accessor compatibility
+    std::string sort_mode_;                             // "title", "recent", "console", "size"
     std::string search_query_;
     LayoutMode layout_;
     OverlayMode overlay_;
 
     std::vector<size_t> filtered_indices_;
-    std::vector<std::string> retro_console_keys_;
     int selected_index_;
     int detail_btn_index_;           // 0 = Play, 1 = Favorite, 2 = Updates/DLC (or Scrape), 3 = Close
-    int quick_menu_index_;           // 0..11 Quick Menu options
-    int retro_pick_index_;
+    int quick_menu_cat_;             // 0..4 Aurora 2-column System Menu category
+    int quick_menu_index_;           // Row index inside active System Menu category
+    int filter_drawer_index_;        // Cursor inside OVERLAY_CONSOLE_FILTERS checkbox list
     int hw_menu_index_;              // 0..5 Hardware & FTP controls
-    int launch_ini_index_;           // 0..7 launch.ini Editor rows
+    int launch_ini_index_;           // 0..14 launch.ini Editor rows
     int theme_pick_index_;
     int tu_dlc_section_;             // 0 = Installed TUs, 1 = XboxUnity Remote TUs, 2 = Installed DLC
     int tu_dlc_index_;
@@ -395,8 +405,16 @@ private:
     void JumpToNextLetter(const LibraryDb& db, int dir);
     void CycleSortMode(const LibraryDb& db);
     void ClampSelection();
+    void RebuildQuickSlots(const LibraryDb& db);
+    void ApplyQuickSlot(int slot_index, const LibraryDb& db);
+    int QuickMenuCatItemCount(int cat) const;
+    std::string ActiveFilterSummary() const;
 
 #if defined(_XBOX) || defined(__XSDK__)
+    struct ClipPt {
+        float x, y, z, w;
+    };
+
 #ifdef _XBOX
     struct QuadVertex {
         float x, y, z;
@@ -412,12 +430,12 @@ private:
     IDirect3DTexture9* white_tex_;
 #else
     struct XsdkUiVertex {
-        float x, y;
+        float x, y, z, w;
         float r, g, b, a;
         float u, v;
     };
 
-    static const uint32_t kXsdkMaxVertsPerFrame = 24576;
+    static const uint32_t kXsdkMaxVertsPerFrame = 32768;
 
     bool gfx_ready_;
     uint32_t disp_w_;
@@ -429,7 +447,7 @@ private:
     XsdkBlendState blend_state_;
     XsdkSamplerState sampler_linear_;
     XsdkSamplerState sampler_point_;
-    volatile uint32_t* vb_[2];
+    volatile uint32_t* vb_[3];
     uint32_t vb_slot_;
     uint32_t vb_cursor_;
     std::vector<XsdkUiVertex> cpu_batch_;
@@ -442,6 +460,12 @@ private:
         float x1, float y1, u32 c1, float u1, float v1,
         float x2, float y2, u32 c2, float u2, float v2,
         float x3, float y3, u32 c3, float u3, float v3
+    );
+    void PushClipQuadVerts(
+        const ClipPt& p0, u32 c0, float u0, float v0,
+        const ClipPt& p1, u32 c1, float u1, float v1,
+        const ClipPt& p2, u32 c2, float u2, float v2,
+        const ClipPt& p3, u32 c3, float u3, float v3
     );
     void FlushBatch();
 #endif
@@ -468,12 +492,26 @@ private:
         float x2, float y2, u32 c2,
         float x3, float y3, u32 c3
     );
+    void DrawClipQuadUV(
+        const ClipPt& p0, const ClipPt& p1, const ClipPt& p2, const ClipPt& p3,
+        float u0, float v0, float u1, float v1,
+        TextureHandle tex, u32 c0, u32 c1, u32 c2, u32 c3
+    );
+    void DrawClipQuadColors(
+        const ClipPt& p0, u32 c0,
+        const ClipPt& p1, u32 c1,
+        const ClipPt& p2, u32 c2,
+        const ClipPt& p3, u32 c3
+    );
+    static ClipPt Project3D(float wx, float wy, float wz);
+    static void ClipToScreen(const ClipPt& p, float& sx, float& sy);
     void DrawText(float x, float y, const std::string& text, float scale, u32 color);
     void DrawTextCentered(float cx, float y, const std::string& text, float scale, u32 color);
     void DrawPill(float x, float y, const std::string& label, float scale, u32 bg_col, u32 fg_col);
     static u32 ConsoleAccentColor(const LibraryItem& it);
     static u32 ConsoleBannerColor(const LibraryItem& it);
     static u32 ConsoleSpineColor(const LibraryItem& it);
+    static u32 ConsoleAccentColorByKey(const std::string& console_key);
     static std::string ConsoleBannerLabel(const LibraryItem& it);
     void DrawGameBox3D(const LibraryItem& it, float rel, bool is_focused);
 
@@ -484,7 +522,7 @@ private:
     void RenderBlades(const LibraryDb& db);
     void RenderDetailSheet(const LibraryDb& db);
     void RenderQuickMenu();
-    void RenderRetroPicker();
+    void RenderConsoleFilters(const LibraryDb& db);
     void RenderFileManager();
     void RenderSystemHardware();
     void RenderLaunchIniEditor();

@@ -8,6 +8,22 @@ if(NOT XSDK)
 endif()
 
 set(C360_XEX_VERSION "0.0.5.0" CACHE STRING "Four-part XEX2 version (major.minor.build.qfe)")
+set(MBEDTLS_XENON_DIR "" CACHE PATH "Optional path to xenosworks/mbedtls-xenon for native HTTPS cover downloads")
+set(CURL_XENON_DIR "" CACHE PATH "Optional path to xenosworks/curl-xenon for native HTTPS cover downloads")
+
+set(C360_USE_CURL OFF)
+if(MBEDTLS_XENON_DIR AND CURL_XENON_DIR AND EXISTS "${MBEDTLS_XENON_DIR}/CMakeLists.txt" AND EXISTS "${CURL_XENON_DIR}/CMakeLists.txt")
+    set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+    set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${MBEDTLS_XENON_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/mbedtls")
+    set(MBEDTLS_INCLUDE_DIR "${MBEDTLS_XENON_DIR}/include" CACHE PATH "")
+    set(MBEDTLS_LIBRARY mbedtls CACHE STRING "")
+    set(MBEDX509_LIBRARY mbedx509 CACHE STRING "")
+    set(MBEDCRYPTO_LIBRARY mbedcrypto CACHE STRING "")
+    set(CURL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+    add_subdirectory("${CURL_XENON_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/curl")
+    set(C360_USE_CURL ON)
+endif()
 
 # Target name must start with a letter so xsdk_add_shaders generates a valid C/C++ #ifndef guard.
 add_executable(c360central
@@ -56,6 +72,11 @@ target_compile_options(c360central PRIVATE
     -Wno-unused-parameter
     -Wno-sign-compare
 )
+
+if(C360_USE_CURL)
+    target_link_libraries(c360central PRIVATE CURL::libcurl mbedtls)
+    target_compile_definitions(c360central PRIVATE C360_HAS_CURL=1)
+endif()
 
 # Compile GLSL 4.50 shaders into ${CMAKE_CURRENT_BINARY_DIR}/c360central_shaders.h
 xsdk_add_shaders(c360central

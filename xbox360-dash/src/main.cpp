@@ -332,6 +332,9 @@ int main(int argc, char** argv) {
     fan_policy.target_gpu_c    = settings.fan_target_gpu_c;
     fan_policy.target_edram_c  = settings.fan_target_edram_c;
     hw_monitor.SetFanPolicy(fan_policy);
+    if (!fan_policy.manual_override) {
+        hw_monitor.RestoreSystemAutoFan();
+    }
     c360::HardwareTelemetry telemetry = hw_monitor.Poll();
 
     c360::FtpServer ftp_server;
@@ -382,7 +385,7 @@ int main(int argc, char** argv) {
     library.Load(db_path);
     scanner.Start(drives, txbm_cfg, consoles, &settings.custom_scan_paths);
     if (settings.auto_scrape_covers) {
-        asset_scraper.EnqueueMissingCovers(library.Items(), 32);
+        asset_scraper.EnqueueMissingCovers(library.Items(), 128);
     }
 
     std::vector<c360::InstalledTitleUpdate> active_tus;
@@ -400,15 +403,15 @@ int main(int argc, char** argv) {
     }
     std::vector<c360::PendingWishlistItem> pending_wishlist;
     c360::LoadPendingWishlist(dash_dir, pending_wishlist);
+    // Never block console boot with synchronous network calls on the main thread
     c360::CompanionStatus companion_status;
-    std::string companion_err;
     if (settings.companion_enabled && companion.IsConfigured()) {
-        companion.FetchStatus(companion_status, companion_err);
+        companion_status.connected = false;
+        companion_status.badge_text = "PC Configured";
     }
     std::vector<c360::DiscoveredCompanionHost> discovered_hosts;
     std::string active_ai_run_id;
     c360::CompanionAiRunState active_ai_state;
-    bool notified_wishlist_ready = false;
 
     // 5c. Phase 6 Standalone Retro Downloader, Trainers/Cheats & System Link state
     c360::DirectRetroDownloader direct_downloader;
@@ -458,7 +461,7 @@ int main(int argc, char** argv) {
         ftp_server.Stop();
         return 1;
     }
-    NTSTATUS pres_st = xsdk_present_open(XSDK_DISPLAY_720P, 2, 1, &g_disp_w, &g_disp_h);
+    NTSTATUS pres_st = xsdk_present_open(XSDK_DISPLAY_720P, 3, 1, &g_disp_w, &g_disp_h);
     if (!NT_SUCCESS(pres_st)) {
         xsdk_log_write("360Central: xsdk_present_open failed: 0x%08X", static_cast<unsigned>(pres_st));
         ftp_server.Stop();
@@ -527,51 +530,29 @@ int main(int argc, char** argv) {
 
     c360::ControllerInput input;
     unsigned int loop_frame = 0;
+    std::string last_focused_scrape_id;
 
     for (;;) {
-        // Poll SMC hardware sensors & FTP stats at ~1 Hz without blocking 60fps UI
-        if ((loop_frame % 60) == 0) {
+        // Poll SMC hardware sensors & FTP stats every ~5 seconds (300 frames) so I2C bus never stutters 60fps UI
+        if ((loop_frame % 300) == 0) {
             telemetry = hw_monitor.Poll();
             ui.SetSystemTelemetry(
                 telemetry, hw_monitor.GetFanPolicy(),
                 ftp_server.IsRunning(), ftp_server.BoundPort() > 0 ? ftp_server.BoundPort() : ftp_cfg.port,
                 ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred()
             );
+        }
 
-            // Poll active AI run live (~1 Hz while running)
-            if (!active_ai_run_id.empty() && active_ai_state.status == "running" && companion.IsConfigured()) {
-                std::string ai_err;
-                if (companion.PollAiRun(active_ai_run_id, active_ai_state, ai_err)) {
-                    ui.SetAiRunState(active_ai_state);
-                    if (active_ai_state.status != "running") {
-                        toast_msg = (active_ai_state.status == "completed")
-                            ? "AI Assistant finished — check reply or Download Queue."
-                            : ("AI run ended: " + active_ai_state.error);
-                        toast_timer = 210;
-                    }
-                }
-            }
-
-            // Refresh PC Companion connection status every ~15 seconds (or notify if wishlist ready)
-            if ((loop_frame % 900) == 0 && settings.companion_enabled && companion.IsConfigured()) {
-                std::string st_err;
-                bool was_connected = companion_status.connected;
-                companion.FetchStatus(companion_status, st_err);
-                ui.SetCompanionState(
-                    companion_status,
-                    companion.HostIp(),
-                    companion.HttpPort(),
-                    static_cast<int>(pending_wishlist.size())
-                );
-                if (companion_status.connected && !pending_wishlist.empty() && (!was_connected || !notified_wishlist_ready)) {
-                    char wbuf[128];
-                    C360_SNPRINTF(wbuf, sizeof(wbuf),
-                                  "%s online! %u wishlist game(s) ready — open PC Companion -> [LB] Sync.",
-                                  companion_status.badge_text.c_str(),
-                                  static_cast<unsigned int>(pending_wishlist.size()));
-                    toast_msg = wbuf;
-                    toast_timer = 240;
-                    notified_wishlist_ready = true;
+        // Poll active AI run live (~1 Hz ONLY while an AI run is explicitly active)
+        if ((loop_frame % 60) == 0 && !active_ai_run_id.empty() && active_ai_state.status == "running" && companion.IsConfigured()) {
+            std::string ai_err;
+            if (companion.PollAiRun(active_ai_run_id, active_ai_state, ai_err)) {
+                ui.SetAiRunState(active_ai_state);
+                if (active_ai_state.status != "running") {
+                    toast_msg = (active_ai_state.status == "completed")
+                        ? "AI Assistant finished — check reply or Download Queue."
+                        : ("AI run ended: " + active_ai_state.error);
+                    toast_timer = 210;
                 }
             }
         }
@@ -585,7 +566,7 @@ int main(int argc, char** argv) {
                 library.Save(db_path);
                 ui.RebuildFilteredList(library);
                 if (settings.auto_scrape_covers) {
-                    asset_scraper.EnqueueMissingCovers(library.Items(), 48);
+                    asset_scraper.EnqueueMissingCovers(library.Items(), 128);
                 }
                 char msg[96];
                 C360_SNPRINTF(msg, sizeof(msg), "Library synced: %u titles ready",
@@ -608,6 +589,18 @@ int main(int argc, char** argv) {
             }
             library.Save(db_path);
             ui.SetScraperStatus(asset_scraper.PendingCount(), asset_scraper.CompletedCount());
+        } else if ((loop_frame % 30) == 0) {
+            // Keep Aurora-style live cover scraper badge updated & prioritize focused game
+            ui.SetScraperStatus(asset_scraper.PendingCount(), asset_scraper.CompletedCount());
+            if (settings.auto_scrape_covers) {
+                const c360::LibraryItem* cur = ui.FocusedItem(library);
+                if (cur && cur->id != last_focused_scrape_id) {
+                    last_focused_scrape_id = cur->id;
+                    if (cur->cover_path.empty() || !c360::FileExists(cur->cover_path)) {
+                        asset_scraper.RequestCover(*cur);
+                    }
+                }
+            }
         }
 
         if (toast_timer > 0) {
@@ -724,7 +717,7 @@ int main(int argc, char** argv) {
                     toast_msg = "Cover already cached or queued.";
                 }
             } else {
-                size_t enq = asset_scraper.EnqueueMissingCovers(library.Items(), 64);
+                size_t enq = asset_scraper.EnqueueMissingCovers(library.Items(), 256);
                 char sbuf[96];
                 C360_SNPRINTF(sbuf, sizeof(sbuf), "Queued %u missing cover(s) for background scrape",
                               static_cast<unsigned int>(enq));

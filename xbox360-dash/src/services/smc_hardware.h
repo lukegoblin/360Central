@@ -64,6 +64,9 @@ public:
     // Direct hardware fan apply (enforces kSmcMinSafeFanPercent when manual=true)
     bool ApplyFanSpeedPercent(int percent, bool manual_mode);
 
+    // Hands fan control back to the Xbox 360 hardware SMC auto curve (quiet stock behavior)
+    bool RestoreSystemAutoFan();
+
     // Last polled telemetry snapshot
     const HardwareTelemetry& Latest() const { return latest_; }
 
