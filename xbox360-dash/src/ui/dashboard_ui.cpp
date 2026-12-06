@@ -32,8 +32,8 @@ static const int kQuickMenuCatCount = 5;
 static const char* kQuickMenuCatLabels[5] = {
     "View & Filters",
     "Library & Covers",
-    "Online & PC",
-    "System & Hardware",
+    "Audio, Video & PC",
+    "System & Network",
     "Power & Exit"
 };
 #endif
@@ -1046,31 +1046,31 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
                     act.type = ACTION_SAVE_SETTINGS;
                 }
             } else if (quick_menu_cat_ == 2) {
-                // Category 2: Online & PC Companion
+                // Category 2: Audio, Video & PC Link (Audio/Video right at the top!)
                 if (quick_menu_index_ == 0) {
-                    OpenOverlay(OVERLAY_COMPANION);
+                    OpenOverlay(OVERLAY_STREAMING);
                 } else if (quick_menu_index_ == 1) {
-                    OpenOverlay(OVERLAY_DISCOVER);
+                    OpenOverlay(OVERLAY_COMPANION);
                 } else if (quick_menu_index_ == 2) {
+                    OpenOverlay(OVERLAY_DISCOVER);
+                } else if (quick_menu_index_ == 3) {
                     OpenOverlay(OVERLAY_QUEUE);
                     act.type = ACTION_QUEUE_REFRESH;
-                } else if (quick_menu_index_ == 3) {
-                    OpenOverlay(OVERLAY_AI_CHAT);
                 } else if (quick_menu_index_ == 4) {
-                    const LibraryItem* cur = FocusedItem(db);
-                    act.type = ACTION_OPEN_SYSTEM_LINK;
-                    if (cur) act.item_id = cur->id;
+                    OpenOverlay(OVERLAY_AI_CHAT);
                 }
             } else if (quick_menu_cat_ == 3) {
-                // Category 3: System & Hardware
+                // Category 3: System & Network
                 if (quick_menu_index_ == 0) {
                     OpenOverlay(OVERLAY_SYSTEM_HARDWARE);
                 } else if (quick_menu_index_ == 1) {
-                    OpenOverlay(OVERLAY_FILE_MANAGER);
+                    const LibraryItem* cur = FocusedItem(db);
+                    act.type = ACTION_OPEN_SYSTEM_LINK;
+                    if (cur) act.item_id = cur->id;
                 } else if (quick_menu_index_ == 2) {
-                    OpenOverlay(OVERLAY_LAUNCH_INI);
+                    OpenOverlay(OVERLAY_FILE_MANAGER);
                 } else if (quick_menu_index_ == 3) {
-                    OpenOverlay(OVERLAY_STREAMING);
+                    OpenOverlay(OVERLAY_LAUNCH_INI);
                 }
             } else {
                 // Category 4: Power & Exit
@@ -1353,7 +1353,7 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
         return act;
     }
 
-    // 3k. Network Audio (Bluetooth Bridge) & Video Stream + Guide Home Branding overlay
+    // 3k. Plain-English Audio & Video Streaming + PC Auto-Find overlay
     if (overlay_ == OVERLAY_STREAMING) {
         static const int kStreamRows = 7;
         if (in.btn_b || in.btn_back) {
@@ -1366,6 +1366,10 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
             act.type = ACTION_STREAM_TEST_TONE;
             return act;
         }
+        if (in.btn_y) {
+            act.type = ACTION_STREAM_AUTO_FIND_PC;
+            return act;
+        }
         if (in.btn_a || in.nav_left || in.nav_right) {
             if (stream_menu_index_ == 0) {
                 stream_cfg_.audio_enabled = !stream_cfg_.audio_enabled;
@@ -1374,23 +1378,23 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
                 stream_cfg_.video_enabled = !stream_cfg_.video_enabled;
                 act.type = ACTION_STREAM_SAVE_CONFIG;
             } else if (stream_menu_index_ == 2) {
-                if (stream_cfg_.video_width == 480) {
+                if (stream_cfg_.video_width == 480 && stream_cfg_.video_fps <= 15) {
+                    stream_cfg_.video_width = 480; stream_cfg_.video_height = 270; stream_cfg_.video_fps = 20;
+                } else if (stream_cfg_.video_width == 480) {
                     stream_cfg_.video_width = 640; stream_cfg_.video_height = 360; stream_cfg_.video_fps = 15;
-                } else if (stream_cfg_.video_fps == 15) {
-                    stream_cfg_.video_width = 640; stream_cfg_.video_height = 360; stream_cfg_.video_fps = 30;
                 } else {
                     stream_cfg_.video_width = 480; stream_cfg_.video_height = 270; stream_cfg_.video_fps = 15;
                 }
                 act.type = ACTION_STREAM_SAVE_CONFIG;
-            } else if (stream_menu_index_ == 3) {
+            } else if (stream_menu_index_ == 3 && in.btn_a) {
+                act.type = ACTION_STREAM_SET_IP_OSK;
+            } else if (stream_menu_index_ == 4 && in.btn_a) {
+                act.type = ACTION_STREAM_TEST_TONE;
+            } else if (stream_menu_index_ == 5) {
                 stream_cfg_.guide_home_branding = !stream_cfg_.guide_home_branding;
                 act.type = ACTION_STREAM_SAVE_CONFIG;
-            } else if (stream_menu_index_ == 4 && in.btn_a) {
-                act.type = ACTION_STREAM_SET_IP_OSK;
-            } else if (stream_menu_index_ == 5 && in.btn_a) {
-                act.type = ACTION_STREAM_TOGGLE_PLUGIN2;
             } else if (stream_menu_index_ == 6 && in.btn_a) {
-                act.type = ACTION_STREAM_TEST_TONE;
+                act.type = ACTION_STREAM_TOGGLE_PLUGIN2;
             }
         }
         return act;
@@ -3569,9 +3573,16 @@ void DashboardUI::RenderQuickMenu() {
         titles.push_back(std::string("Salvia Auto-Resume Save State: ") + (salvia_auto_resume_ ? "On" : "Off"));
         descs.push_back("Automatically resume last save state when launching retro ROMs");
     } else if (quick_menu_cat_ == 2) {
-        std::string pc_tag = companion_status_.connected ? " [Connected]" : " [Offline]";
+        std::string st_tag;
+        if (stream_cfg_.audio_enabled && stream_cfg_.video_enabled) st_tag = " [Audio+Video ON]";
+        else if (stream_cfg_.audio_enabled) st_tag = " [Audio ON]";
+        else if (stream_cfg_.video_enabled) st_tag = " [Video ON]";
+        titles.push_back("Audio & Video Streaming (PC / OBS)" + st_tag);
+        descs.push_back("Send Xbox 360 sound to PC/Bluetooth headphones or video to Desktop & OBS");
+
+        std::string pc_tag = companion_status_.connected ? " [Connected]" : " [Auto-Discover]";
         titles.push_back("PC Companion Pairing (Win/macOS)" + pc_tag);
-        descs.push_back("Pair with desktop 360Central app over LAN using 6-digit PIN");
+        descs.push_back("Auto-find your PC on Wi-Fi/Ethernet and pair with a 6-digit PIN");
 
         titles.push_back("Discover Games (Internet Archive)");
         descs.push_back("Browse & queue Xbox 360 / retro titles or download lightweight ROMs");
@@ -3584,9 +3595,6 @@ void DashboardUI::RenderQuickMenu() {
 
         titles.push_back("AI Chat Assistant");
         descs.push_back("Ask your paired PC Companion to find, sort, or organize games");
-
-        titles.push_back("LiNK / XLink Kai System Link");
-        descs.push_back("Browse System Link multiplayer rooms and ping-patch status");
     } else if (quick_menu_cat_ == 3) {
         char hw_buf[96];
         C360_SNPRINTF(hw_buf, sizeof(hw_buf), "Hardware Temps, Fan & FTP Server (CPU %.0fC)",
@@ -3594,15 +3602,14 @@ void DashboardUI::RenderQuickMenu() {
         titles.push_back(hw_buf);
         descs.push_back("View CPU/GPU temps, fan mode (Stock Auto by default), and FTP server");
 
+        titles.push_back("LiNK / XLink Kai Multiplayer");
+        descs.push_back("Browse System Link multiplayer rooms and ping-patch status");
+
         titles.push_back("Dual-Pane File Manager");
         descs.push_back("Browse, copy, move, rename, or launch .xex files across drives");
 
         titles.push_back("DashLaunch (launch.ini) Editor");
         descs.push_back("Configure default boot path, liveblock anti-ban, and plugins");
-
-        std::string st_tag = (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) ? " [LIVE]" : "";
-        titles.push_back("Audio (Bluetooth Bridge) & Video Stream" + st_tag);
-        descs.push_back("Stream Xbox 360 audio/video over LAN to your PC/Mac");
     } else {
         titles.push_back("Exit to Xbox System Dashboard");
         descs.push_back("Save settings & library cache and return to stock Xbox 360 dashboard");
@@ -4568,42 +4575,49 @@ void DashboardUI::RenderStreamingOverlay() {
                                     190.0f, 1.28f,
                                     (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) ? 0xFF193524 : kColBgElevated,
                                     (stream_cfg_.audio_enabled || stream_cfg_.video_enabled) ? kColXboxGreen : kColTextMuted);
-    DrawTextFitted(mx + 26.0f, my + 18.0f, "PC Audio, Video Stream, Bluetooth Pad & Guide Home",
+    DrawTextFitted(mx + 26.0f, my + 18.0f, "Audio & Video Streaming (PC / Bluetooth / OBS)",
                    mw - bw - 64.0f, 1.72f, kColTextPrimary);
 
     DrawRect(mx + 24.0f, my + 56.0f, mw - 48.0f, 54.0f, kColBgPrimary);
     char sinfo[240];
-    C360_SNPRINTF(
-        sinfo, sizeof(sinfo),
-        "PC/Mac IP: %s  |  Audio: %d  |  Video: %d  |  BT Pad (UDP %d): %s",
-        stream_cfg_.target_ip.empty() ? "(not set - pre-config in Drive Builder or enter IP)" : stream_cfg_.target_ip.c_str(),
-        stream_cfg_.audio_port,
-        stream_cfg_.video_port,
-        kStreamDefaultPadUdpPort,
-        remote_pad_active_ ? "CONNECTED" : (network_online_ ? "Listening" : "Offline")
-    );
-    DrawTextFitted(mx + 36.0f, my + 75.0f, sinfo, mw - 72.0f, 1.28f,
-                   remote_pad_active_ ? kColXboxGreen : kColAccent);
+    if (stream_cfg_.target_ip.empty()) {
+        C360_SNPRINTF(
+            sinfo, sizeof(sinfo),
+            "PC Address: Not Set (press [Y] to Auto-Find PC!)  |  BT Pad: %s",
+            remote_pad_active_ ? "Connected" : (network_online_ ? "Ready" : "Offline")
+        );
+    } else {
+        C360_SNPRINTF(
+            sinfo, sizeof(sinfo),
+            "PC Address: %s  |  Network: %s  |  BT Pad: %s",
+            stream_cfg_.target_ip.c_str(),
+            network_online_ ? "Online" : "Offline",
+            remote_pad_active_ ? "Connected" : (network_online_ ? "Ready" : "Offline")
+        );
+    }
+    DrawTextFitted(mx + 36.0f, my + 75.0f, sinfo, mw - 72.0f, 1.32f,
+                   (!stream_cfg_.target_ip.empty() && network_online_) ? kColXboxGreen : kColWarning);
 
-    char qbuf[64];
-    C360_SNPRINTF(qbuf, sizeof(qbuf), "%dx%d @ %dfps (RGB565)", stream_cfg_.video_width, stream_cfg_.video_height, stream_cfg_.video_fps);
+    const char* qual_label = "Fast (480p, 15 fps)";
+    if (stream_cfg_.video_width >= 640) qual_label = "Sharp (640p, 15 fps)";
+    else if (stream_cfg_.video_fps >= 20) qual_label = "Smooth (480p, 20 fps)";
 
     std::string rows[7];
-    rows[0] = std::string("Network Audio Stream (PC Bluetooth) : ") + (stream_cfg_.audio_enabled ? "ON  (48kHz Stereo -> PC)" : "OFF");
-    rows[1] = std::string("Network Video Stream (PC Live View) : ") + (stream_cfg_.video_enabled ? "ON  (Live Preview)" : "OFF");
-    rows[2] = std::string("Video Resolution / Frame Rate       : ") + qbuf;
-    rows[3] = std::string("Xbox Guide Button Label             : ") + (stream_cfg_.guide_home_branding ? "360Central Home (ON)" : "Stock Xbox Home (OFF)");
-    rows[4] = std::string("Target Windows/macOS PC IP          : ") + (stream_cfg_.target_ip.empty() ? std::string("(press A to enter IP)") : stream_cfg_.target_ip);
-    rows[5] = std::string("Resident In-Game Plugin (plugin2)   : ") + (stream_plugin2_registered_ ? "Enabled in launch.ini (In-Game Audio + Guide HUD)" : "Disabled (press A to register in launch.ini)");
-    rows[6] = "Send Audio Test Chime to PC / OBS Now  [A or X]";
+    rows[0] = std::string("Send Audio to PC / Headphones : ") + (stream_cfg_.audio_enabled ? "ON  (Playing on PC / OBS)" : "OFF");
+    rows[1] = std::string("Send Video to PC / OBS Studio : ") + (stream_cfg_.video_enabled ? "ON  (Live Screen Active)" : "OFF");
+    rows[2] = std::string("Video Quality                 : ") + qual_label;
+    rows[3] = std::string("PC Address                    : ") + (stream_cfg_.target_ip.empty() ? std::string("Not set  ([Y] Auto-Find  |  [A] Type IP)") : (stream_cfg_.target_ip + "  ([A] Edit  |  [Y] Auto-Find)"));
+    rows[4] = "Test Audio Chime Now  [A or X]  (Sends a stereo chime to PC)";
+    rows[5] = std::string("Xbox Guide Button Name        : ") + (stream_cfg_.guide_home_branding ? "360Central Home (ON)" : "Stock Xbox Home (OFF)");
+    rows[6] = std::string("In-Game Audio & Guide Plugin  : ") + (stream_plugin2_registered_ ? "Enabled (active inside games)" : "Disabled (press A to enable in launch.ini)");
 
     for (int i = 0; i < 7; ++i) {
         float iy = my + 126.0f + i * 50.0f;
         bool sel = (i == stream_menu_index_);
-        u32 bg = sel ? (i == 6 ? kColXboxGreen : kColAccentSoft) : kColBgElevated;
-        u32 fg = sel ? (i == 6 ? kColBgPrimary : kColTextPrimary) : kColTextMuted;
+        u32 bg = sel ? (i == 4 ? kColXboxGreen : kColAccentSoft) : kColBgElevated;
+        u32 fg = sel ? (i == 4 ? kColBgPrimary : kColTextPrimary) : kColTextMuted;
         DrawRect(mx + 24.0f, iy, mw - 48.0f, 42.0f, bg);
-        if (sel && i != 6) DrawRect(mx + 24.0f, iy, 4.0f, 42.0f, kColAccent);
+        if (sel && i != 4) DrawRect(mx + 24.0f, iy, 4.0f, 42.0f, kColAccent);
         DrawTextFitted(mx + 40.0f, iy + 13.0f, rows[i], mw - 88.0f, 1.42f, fg);
     }
 
@@ -4611,7 +4625,7 @@ void DashboardUI::RenderStreamingOverlay() {
         DrawTextFitted(mx + 26.0f, my + mh - 68.0f, stream_note_, mw - 52.0f, 1.32f, kColXboxGreen);
     }
     DrawTextFitted(mx + 26.0f, my + mh - 36.0f,
-                   "[A / Left / Right] Toggle / Edit   [X] Send Audio Test Chime   [B] Close",
+                   "[A / Left / Right] Toggle   [Y] Auto-Find PC   [X] Test Audio Chime   [B] Close",
                    mw - 52.0f, 1.32f, kColTextMuted);
 }
 
@@ -4719,13 +4733,14 @@ void DashboardUI::Render(
     FlushBatch();
     xsdk_gpu_resolve(fb_addr, disp_w_, disp_h_, kColBgPrimary);
     if (video_capture_client != NULL && disp_w_ > 0u && disp_h_ > 0u) {
-        // Wait for resolve fence, then read downsampled BGRA rows straight from the resolved tiled frontbuffer!
+        // Wait for resolve fence, then read downsampled 0xAARRGGBB rows straight from resolved tiled frontbuffer
+        // and hand off to the async background TCP sender thread so 60fps UI never stutters!
         uint32_t cap_fence = xsdk_gpu_fence();
         xsdk_present_end();
-        if (NT_SUCCESS(xsdk_gpu_wait(cap_fence, 40))) {
+        if (NT_SUCCESS(xsdk_gpu_wait(cap_fence, 25))) {
             XsdkTexture fb_tex;
             std::memset(&fb_tex, 0, sizeof(fb_tex));
-            if (NT_SUCCESS(xsdk_texture_init(&fb_tex, XSDK_FORMAT_B8G8R8A8, disp_w_, disp_h_, 1, true))) {
+            if (NT_SUCCESS(xsdk_texture_init(&fb_tex, XSDK_FORMAT_A8R8G8B8, disp_w_, disp_h_, 1, true))) {
                 volatile uint32_t* px_ptr = xsdk_present_pixels(fb_addr);
                 if (px_ptr != NULL) {
                     xsdk_texture_attach(&fb_tex, px_ptr);
@@ -4733,26 +4748,33 @@ void DashboardUI::Render(
                     u16 out_h = static_cast<u16>(video_capture_client->Config().video_height > 0 ? video_capture_client->Config().video_height : 270);
                     if (out_w > 640) out_w = 640;
                     if (out_h > 360) out_h = 360;
-                    std::vector<u8> row_bgra(static_cast<size_t>(disp_w_) * 4u);
-                    std::vector<u8> rgb565(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 2u);
+                    static std::vector<u32> row_argb;
+                    static std::vector<u8> rgb565;
+                    if (row_argb.size() < static_cast<size_t>(disp_w_)) {
+                        row_argb.resize(static_cast<size_t>(disp_w_));
+                    }
+                    const size_t rgb_bytes = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 2u;
+                    if (rgb565.size() != rgb_bytes) {
+                        rgb565.resize(rgb_bytes);
+                    }
                     for (u16 y = 0; y < out_h; ++y) {
                         uint32_t sy = (static_cast<uint32_t>(y) * disp_h_) / static_cast<uint32_t>(out_h);
                         if (sy >= disp_h_) sy = disp_h_ - 1u;
-                        xsdk_texture_download_rows(&fb_tex, 0, sy, 1, &row_bgra[0], disp_w_ * 4u);
+                        xsdk_texture_download_rows(&fb_tex, 0, sy, 1, &row_argb[0], disp_w_ * 4u);
                         for (u16 x = 0; x < out_w; ++x) {
                             uint32_t sx = (static_cast<uint32_t>(x) * disp_w_) / static_cast<uint32_t>(out_w);
                             if (sx >= disp_w_) sx = disp_w_ - 1u;
-                            const size_t si = static_cast<size_t>(sx) * 4u;
-                            u16 b5 = static_cast<u16>(row_bgra[si + 0u] >> 3);
-                            u16 g6 = static_cast<u16>(row_bgra[si + 1u] >> 2);
-                            u16 r5 = static_cast<u16>(row_bgra[si + 2u] >> 3);
+                            u32 argb = row_argb[sx];
+                            u16 r5 = static_cast<u16>(((argb >> 16) & 0xFFu) >> 3);
+                            u16 g6 = static_cast<u16>(((argb >> 8)  & 0xFFu) >> 2);
+                            u16 b5 = static_cast<u16>((argb & 0xFFu) >> 3);
                             u16 px = static_cast<u16>((r5 << 11) | (g6 << 5) | b5);
                             const size_t di = (static_cast<size_t>(y) * static_cast<size_t>(out_w) + static_cast<size_t>(x)) * 2u;
                             rgb565[di]     = static_cast<u8>(px & 0xFFu);
                             rgb565[di + 1] = static_cast<u8>((px >> 8) & 0xFFu);
                         }
                     }
-                    video_capture_client->SendVideoFrame(
+                    video_capture_client->QueueVideoFrame(
                         kStreamVideoCodecRgb565, out_w, out_h, &rgb565[0], static_cast<u32>(rgb565.size())
                     );
                 }

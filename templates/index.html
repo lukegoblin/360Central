@@ -147,6 +147,14 @@
                     <span class="tab-badge" id="importQueueBadge" style="display: none;">0</span>
                 </button>
 
+                <button type="button" class="workspace-tab nav-tab" data-view="stream" role="tab" aria-selected="false">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+                    </svg>
+                    <span>Stream &amp; Link</span>
+                    <span class="tab-status-dot" id="streamNavDot" title="Audio/Video &amp; PC Companion status"></span>
+                </button>
+
                 <button type="button" class="workspace-tab nav-tab" data-view="builder" role="tab" aria-selected="false">
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                         <rect x="2" y="6" width="20" height="12" rx="2"/><line x1="6" y1="12" x2="6.01" y2="12"/><line x1="10" y1="12" x2="10.01" y2="12"/>
@@ -463,20 +471,124 @@
             </div>
         </section>
 
-        <!-- ==================== TAB 4: DRIVE BUILDER ==================== -->
+        <!-- ==================== TAB 5: STREAM & PC LINK (Audio, Video, OBS, Pairing & BT Pad) ==================== -->
+        <section id="viewStream" class="view-section" style="display: none;">
+            <!-- Card 1: Audio, Video & OBS Streaming (Clear, Top-Level Placement) -->
+            <div class="panel dash-build-panel" style="margin-top: 0;">
+                <div class="panel-header-row">
+                    <div>
+                        <div class="dash-panel-title-row">
+                            <h2>Xbox 360 Audio &amp; Video Streaming</h2>
+                            <span id="streamRxBadge" class="dash-toolchain-badge">Ready</span>
+                        </div>
+                        <p class="subtitle">Hear Xbox 360 sound on your PC speakers or Bluetooth headphones, watch your Xbox 360 screen live, or send both straight into <strong>OBS Studio</strong>.</p>
+                    </div>
+                </div>
+
+                <div id="streamRxStatusBox" class="sub-card">
+                    <p class="subtitle">Ready for your Xbox 360! Turn on <strong>Listen to Audio</strong>, <strong>Watch Video</strong>, or <strong>OBS Studio</strong> below, then open <strong>[Start] &rarr; Audio, Video &amp; PC &rarr; Audio &amp; Video Streaming</strong> on your Xbox 360.</p>
+                </div>
+
+                <div class="btn-row" style="margin-top: 12px; flex-wrap: wrap; align-items: center; gap: 10px;">
+                    <button type="button" class="btn btn-sm btn-primary" id="streamListenAudioBtn">Listen to Audio: OFF</button>
+                    <button type="button" class="btn btn-sm btn-primary" id="streamToggleVideoBtn">Watch Video: OFF</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="streamObsToggleBtn">OBS Studio: OFF</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="streamMuteAudioBtn" style="display: none;">Mute</button>
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--text-secondary);">
+                        Volume
+                        <input type="range" id="streamVolumeSlider" min="0" max="100" value="90" style="width:96px;">
+                    </label>
+                    <div style="flex:1; min-width:120px; max-width:220px; height:10px; background:var(--bg-elevated); border-radius:6px; overflow:hidden;" title="Live Xbox 360 Audio Level">
+                        <div id="streamAudioVuFill" style="width:0%; height:100%; background:#3fb950; transition:width 80ms linear;"></div>
+                    </div>
+                    <button type="button" class="btn btn-sm btn-outline" id="streamFullscreenVideoBtn" style="display: none;">Fullscreen</button>
+                </div>
+
+                <div id="streamObsBox" class="sub-card" style="display:none; margin-top:12px;">
+                    <div class="list-row-top" style="margin-bottom: 6px; justify-content: space-between; align-items: center;">
+                        <strong>OBS Studio / Streaming Software Setup</strong>
+                        <span class="status-pill status-completed">OBS Ready</span>
+                    </div>
+                    <p class="subtitle" style="margin-bottom: 8px;">In OBS, click <strong>+ &rarr; Browser Source</strong> (1280&times;720), paste the <strong>Video + Audio</strong> link below, and check <em>&ldquo;Control audio via OBS&rdquo;</em> — or copy separate Video / Audio links.</p>
+                    <div style="display:flex; flex-direction:column; gap:6px;">
+                        <div class="inline-field" style="gap:6px; align-items:center;">
+                            <span class="badge badge-accent" style="min-width:142px; text-align:center;">Video + Audio (OBS)</span>
+                            <input type="text" id="obsCombinedUrl" readonly style="flex:1; font-family:monospace; font-size:0.82rem;">
+                            <button type="button" class="btn btn-sm btn-outline" data-copy-input="obsCombinedUrl">Copy</button>
+                        </div>
+                        <div class="inline-field" style="gap:6px; align-items:center;">
+                            <span class="badge badge-guest" style="min-width:142px; text-align:center;">Video Only</span>
+                            <input type="text" id="obsVideoUrl" readonly style="flex:1; font-family:monospace; font-size:0.82rem;">
+                            <button type="button" class="btn btn-sm btn-outline" data-copy-input="obsVideoUrl">Copy</button>
+                        </div>
+                        <div class="inline-field" style="gap:6px; align-items:center;">
+                            <span class="badge badge-guest" style="min-width:142px; text-align:center;">Audio Only</span>
+                            <input type="text" id="obsAudioUrl" readonly style="flex:1; font-family:monospace; font-size:0.82rem;">
+                            <button type="button" class="btn btn-sm btn-outline" data-copy-input="obsAudioUrl">Copy</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="streamVideoWrap" class="sub-card" style="display:none; margin-top:12px; text-align:center;">
+                    <img id="streamVideoImg" alt="Xbox 360 Live Video Stream" style="max-width:100%; max-height:420px; border-radius:8px; background:#000;">
+                </div>
+                <div id="streamRxOutput" class="result-output"></div>
+            </div>
+
+            <!-- Card 2: Automatic PC Connection & Pairing -->
+            <div class="panel dash-build-panel" style="margin-top: 0;">
+                <div class="panel-header-row">
+                    <div>
+                        <div class="dash-panel-title-row">
+                            <h2>PC Connection &amp; Xbox 360 Pairing</h2>
+                            <span id="companionStatusBadge" class="dash-toolchain-badge ready">Active</span>
+                        </div>
+                        <p class="subtitle">Runs automatically on your Wi-Fi/Ethernet network so your Xbox 360 can auto-find this PC for streaming, AI Chat, and downloading games.</p>
+                    </div>
+                    <button type="button" class="btn btn-sm btn-outline" id="companionToggleBtn">Pause PC Server</button>
+                </div>
+
+                <div id="companionConfigBox" class="sub-card">
+                    <p class="subtitle">Loading PC address &amp; 6-digit pairing PIN...</p>
+                </div>
+
+                <div class="btn-row" style="margin-top: 10px; flex-wrap: wrap;">
+                    <button type="button" class="btn btn-sm btn-outline" id="companionAutoFindXboxBtn">Auto-Find Xbox 360</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="companionRegenPinBtn">New 6-Digit PIN</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="companionSyncWishlistBtn">Sync Xbox Wishlist</button>
+                </div>
+                <div id="companionPairedList" style="margin-top: 10px;"></div>
+                <div id="companionActionOutput" class="result-output"></div>
+            </div>
+
+            <!-- Card 3: Bluetooth Controller Bridge -->
+            <div class="panel dash-build-panel" style="margin-top: 0;">
+                <div class="panel-header-row" style="margin-bottom: 8px;">
+                    <div>
+                        <h2 style="margin: 0; font-size: 1.05rem;">Use a PC Bluetooth Controller on Xbox 360</h2>
+                        <p class="subtitle" style="margin-top: 4px;">Pair an Xbox Wireless, PS4/PS5 DualSense, Switch Pro, or 8BitDo controller to this PC/Mac and navigate 360Central on your Xbox 360 over Wi-Fi/Ethernet.</p>
+                    </div>
+                    <button type="button" class="btn btn-sm btn-primary" id="btPadToggleBtn">Start BT Controller</button>
+                </div>
+                <div class="inline-field" style="gap: 8px; align-items: center; flex-wrap: wrap;">
+                    <input type="text" id="btPadXboxIp" placeholder="Xbox 360 IP (auto-filled when paired, e.g. 192.168.1.42)" style="flex:1; min-width:200px;">
+                    <button type="button" class="btn btn-sm btn-outline" id="btPadAutoFindBtn">Auto-Find Xbox</button>
+                    <span id="btPadStatusText" class="subtitle" style="margin: 0; white-space: nowrap;">Idle &mdash; press a button on your Bluetooth controller</span>
+                </div>
+            </div>
+        </section>
+
+        <!-- ==================== TAB 6: DRIVE BUILDER ==================== -->
         <section id="viewBuilder" class="view-section" style="display: none;">
-            <!-- Sub-Tab Navigation Bar: Clean Essentials vs Companion vs Advanced -->
+            <!-- Sub-Tab Navigation Bar: Clean Essentials vs Advanced -->
             <div class="builder-subnav" role="tablist" aria-label="Drive Builder sections">
                 <button type="button" class="builder-subtab active" data-builder-tab="drive" role="tab" aria-selected="true">
                     <span>Playable Drive</span>
                 </button>
-                <button type="button" class="builder-subtab" data-builder-tab="companion" role="tab" aria-selected="false">
-                    <span>Companion &amp; Audio/Video</span>
-                    <span class="builder-subtab-dot" id="builderCompanionDot" style="display: none;"></span>
-                </button>
                 <button type="button" class="builder-subtab" data-builder-tab="advanced" role="tab" aria-selected="false">
                     <span>Advanced</span>
                 </button>
+                <button type="button" class="btn btn-sm btn-outline" id="builderOpenStreamShortcutBtn" style="margin-left: auto;">Open Stream &amp; Link &rarr;</button>
             </div>
 
             <!-- SUB-TAB 1: PLAYABLE DRIVE (Simple, New-User-Friendly Setup) -->
@@ -770,113 +882,6 @@
                     </div>
                     <div id="ogCompatOutput" class="result-output"></div>
                 </div>
-            </div>
-
-            <!-- SUB-TAB 2: PC COMPANION & AUDIO/VIDEO STREAM RECEIVER -->
-            <div class="builder-pane" data-builder-pane="companion" style="display: none;">
-            <!-- Card 4: Windows & macOS PC Companion LAN Server (Phase 5) -->
-            <div class="panel dash-build-panel" style="margin-top: 0;">
-                <div class="panel-header-row">
-                    <div>
-                        <div class="dash-panel-title-row">
-                            <h2>Console Companion Server (Xbox 360 LAN Bridge)</h2>
-                            <span id="companionStatusBadge" class="dash-toolchain-badge">Disabled</span>
-                        </div>
-                        <p class="subtitle">Pair your Xbox 360 over Wi-Fi/Ethernet so the TV dashboard can browse Internet Archive, run AI Chat, and offload heavy Xbox 360 ISO&rarr;GOD / Xbox OG / <code>.7z</code> conversions directly to this Windows/macOS machine.</p>
-                    </div>
-                    <button type="button" class="btn btn-sm btn-primary" id="companionToggleBtn">Enable Companion Server</button>
-                </div>
-
-                <div id="companionConfigBox" class="sub-card">
-                    <p class="subtitle">Click <strong>Enable Companion Server</strong> to start UDP LAN discovery (port <code>36000</code>) and display your 6-digit Xbox 360 pairing PIN.</p>
-                </div>
-
-                <div class="btn-row" style="margin-top: 10px; flex-wrap: wrap;">
-                    <button type="button" class="btn btn-sm btn-outline" id="companionRegenPinBtn">New 6-Digit PIN</button>
-                    <button type="button" class="btn btn-sm btn-outline" id="companionSyncWishlistBtn">Sync &amp; Start Xbox Wishlist</button>
-                    <button type="button" class="btn btn-sm btn-outline" id="companionAutoFindXboxBtn">Auto-Find Xbox 360</button>
-                </div>
-                <div id="companionPairedList" style="margin-top: 10px;"></div>
-                <div id="companionActionOutput" class="result-output"></div>
-            </div>
-
-            <!-- Card 5: Xbox 360 Network Audio (PC/Mac Bluetooth Bridge), Video & OBS Source -->
-            <div class="panel dash-build-panel" style="margin-top: 0;">
-                <div class="panel-header-row">
-                    <div>
-                        <div class="dash-panel-title-row">
-                            <h2>Xbox 360 Audio, Video &amp; OBS Streaming</h2>
-                            <span id="streamRxBadge" class="dash-toolchain-badge">Off</span>
-                        </div>
-                        <p class="subtitle">One-click toggle for live 48 kHz stereo Xbox 360 audio (PC speakers / Bluetooth headphones), live video preview, or streaming both directly into <strong>OBS Studio / Streamlabs / VLC</strong>.</p>
-                    </div>
-                </div>
-
-                <div id="streamRxStatusBox" class="sub-card">
-                    <p class="subtitle">Toggle <strong>Audio Stream</strong>, <strong>Video Stream</strong>, or <strong>OBS Source</strong> ON to start listening automatically on UDP <code>36002</code> / TCP <code>36003</code>.</p>
-                </div>
-
-                <div class="btn-row" style="margin-top: 10px; flex-wrap: wrap; align-items: center; gap: 8px;">
-                    <button type="button" class="btn btn-sm btn-primary" id="streamListenAudioBtn">Audio Stream: OFF</button>
-                    <button type="button" class="btn btn-sm btn-primary" id="streamToggleVideoBtn">Video Stream: OFF</button>
-                    <button type="button" class="btn btn-sm btn-outline" id="streamObsToggleBtn">OBS Source: OFF</button>
-                    <button type="button" class="btn btn-sm btn-outline" id="streamMuteAudioBtn" style="display: none;">Mute</button>
-                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--text-secondary);">
-                        Vol
-                        <input type="range" id="streamVolumeSlider" min="0" max="100" value="90" style="width:90px;">
-                    </label>
-                    <div style="flex:1; min-width:110px; max-width:200px; height:10px; background:var(--bg-elevated); border-radius:6px; overflow:hidden;" title="Live Xbox 360 Stereo Audio Level">
-                        <div id="streamAudioVuFill" style="width:0%; height:100%; background:#3fb950; transition:width 80ms linear;"></div>
-                    </div>
-                    <button type="button" class="btn btn-sm btn-outline" id="streamFullscreenVideoBtn" style="display: none;">Fullscreen</button>
-                </div>
-
-                <div id="streamObsBox" class="sub-card" style="display:none; margin-top:10px;">
-                    <div class="list-row-top" style="margin-bottom: 6px; justify-content: space-between; align-items: center;">
-                        <strong>OBS Studio / Streaming Software Sources (Audio + Video)</strong>
-                        <span class="status-pill status-completed">OBS Ready</span>
-                    </div>
-                    <p class="subtitle" style="margin-bottom: 8px;">Add a <strong>Browser Source</strong> in OBS (1280&times;720) with the Combined URL below and check <em>&ldquo;Control audio via OBS&rdquo;</em> to stream both Xbox 360 video and audio together — or add separate Media Sources.</p>
-                    <div style="display:flex; flex-direction:column; gap:6px;">
-                        <div class="inline-field" style="gap:6px; align-items:center;">
-                            <span class="badge badge-accent" style="min-width:136px; text-align:center;">Video + Audio (OBS)</span>
-                            <input type="text" id="obsCombinedUrl" readonly style="flex:1; font-family:monospace; font-size:0.82rem;">
-                            <button type="button" class="btn btn-sm btn-outline" data-copy-input="obsCombinedUrl">Copy</button>
-                        </div>
-                        <div class="inline-field" style="gap:6px; align-items:center;">
-                            <span class="badge badge-guest" style="min-width:136px; text-align:center;">Video Only (MJPEG)</span>
-                            <input type="text" id="obsVideoUrl" readonly style="flex:1; font-family:monospace; font-size:0.82rem;">
-                            <button type="button" class="btn btn-sm btn-outline" data-copy-input="obsVideoUrl">Copy</button>
-                        </div>
-                        <div class="inline-field" style="gap:6px; align-items:center;">
-                            <span class="badge badge-guest" style="min-width:136px; text-align:center;">Audio Only (WAV)</span>
-                            <input type="text" id="obsAudioUrl" readonly style="flex:1; font-family:monospace; font-size:0.82rem;">
-                            <button type="button" class="btn btn-sm btn-outline" data-copy-input="obsAudioUrl">Copy</button>
-                        </div>
-                    </div>
-                </div>
-
-                <div id="streamVideoWrap" class="sub-card" style="display:none; margin-top:10px; text-align:center;">
-                    <img id="streamVideoImg" alt="Xbox 360 Live Video Stream" style="max-width:100%; max-height:380px; border-radius:8px; background:#000;">
-                </div>
-                <div id="streamRxOutput" class="result-output"></div>
-
-                <!-- PC/Mac Bluetooth Controller -> Xbox 360 LAN Bridge -->
-                <div class="sub-card" style="margin-top: 14px;">
-                    <div class="panel-header-row" style="margin-bottom: 8px;">
-                        <div>
-                            <h3 style="margin: 0; font-size: 1rem;">PC/Mac Bluetooth Controller Bridge (UDP <code>36012</code>)</h3>
-                            <p class="subtitle" style="margin-top: 3px;">Pair any Bluetooth controller (Xbox Wireless, PS4/PS5 DualSense, Switch Pro, 8BitDo) to this PC/Mac and control the 360Central Xbox 360 dashboard directly over Wi-Fi/Ethernet.</p>
-                        </div>
-                        <button type="button" class="btn btn-sm btn-primary" id="btPadToggleBtn">Start BT Controller</button>
-                    </div>
-                    <div class="inline-field" style="gap: 8px; align-items: center; flex-wrap: wrap;">
-                        <input type="text" id="btPadXboxIp" placeholder="Xbox 360 LAN IP (auto-filled when paired, e.g. 192.168.1.42)" style="flex:1; min-width:200px;">
-                        <button type="button" class="btn btn-sm btn-outline" id="btPadAutoFindBtn">Auto-Find Xbox</button>
-                        <span id="btPadStatusText" class="subtitle" style="margin: 0; white-space: nowrap;">Idle &mdash; press a button on your Bluetooth controller</span>
-                    </div>
-                </div>
-            </div>
             </div>
         </section>
     </main>

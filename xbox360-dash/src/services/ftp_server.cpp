@@ -309,6 +309,12 @@ bool FtpServer::Start(const FtpServerConfig& cfg) {
     for (int pi = 0; pi < candidate_count; ++pi) {
         int try_port = candidate_ports[pi];
         FtpSocket cand = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#ifdef __XSDK__
+        if (cand == kInvalidSock) {
+            EnsureXsdkInsecureSocketsReady(true);
+            cand = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        }
+#endif
         if (cand == kInvalidSock) {
 #if !defined(_XBOX) && !defined(_WIN32)
             int serr = errno;

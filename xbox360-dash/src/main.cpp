@@ -37,11 +37,13 @@
 #include <xtl.h>
 #include <d3d9.h>
 #elif defined(__XSDK__)
+#include <pthread.h>
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
 #include "xsdk/net.h"
 #include "xsdk/present.h"
+#include "xsdk/thread.h"
 #include "xsdk/xam.h"
 
 // Raise XAM socket/buffer limits so FTP & cover/ROM downloads run at full LAN speed.
@@ -300,6 +302,136 @@ static bool EnsureFirstBootConsoleBackup(
     return ok;
 }
 
+#ifdef __XSDK__
+// Non-blocking background PC Companion boot probe + LAN auto-discovery so dashboard boot
+// and returning from games stay locked at 60fps with ZERO network freezes on the UI thread!
+struct AsyncBootCompanionProbe {
+    pthread_mutex_t lock;
+    pthread_t thread_handle;
+    bool has_thread;
+    bool done;
+    bool connected;
+    bool allow_sweep;
+    std::string hint_ip;
+    int hint_port;
+    std::string token;
+    std::string connected_ip;
+    int connected_port;
+    c360::CompanionStatus status;
+    std::vector<c360::DiscoveredCompanionHost> hosts;
+
+    AsyncBootCompanionProbe()
+        : has_thread(false),
+          done(false),
+          connected(false),
+          allow_sweep(false),
+          hint_port(c360::kCompanionDefaultHttpPort),
+          connected_port(c360::kCompanionDefaultHttpPort) {
+        pthread_mutex_init(&lock, NULL);
+    }
+
+    ~AsyncBootCompanionProbe() {
+        if (has_thread) {
+            pthread_join(thread_handle, NULL);
+            has_thread = false;
+        }
+        pthread_mutex_destroy(&lock);
+    }
+
+    void Start(const std::string& ip, int port, const std::string& tok, bool sweep) {
+        if (has_thread) return;
+        hint_ip = ip;
+        hint_port = port > 0 ? port : c360::kCompanionDefaultHttpPort;
+        token = tok;
+        allow_sweep = sweep;
+        done = false;
+        connected = false;
+        if (pthread_create(&thread_handle, NULL, ThreadProc, this) == 0) {
+            has_thread = true;
+            HANDLE th = xsdk_pthread_handle(thread_handle);
+            if (th) {
+                xsdk_thread_place(th, 5);
+                xsdk_thread_set_priority(th, -2, NULL);
+            }
+        }
+    }
+
+    static void* ThreadProc(void* param) {
+        AsyncBootCompanionProbe* self = reinterpret_cast<AsyncBootCompanionProbe*>(param);
+        c360::CompanionStatus st;
+        std::vector<c360::DiscoveredCompanionHost> found;
+        bool ok_conn = false;
+        std::string out_ip = self->hint_ip;
+        int out_port = self->hint_port;
+
+        if (!self->hint_ip.empty() && !self->token.empty()) {
+            c360::CompanionClient cli;
+            cli.Configure(self->hint_ip, self->hint_port, self->token);
+            std::string err;
+            if (cli.FetchStatus(st, err)) {
+                ok_conn = true;
+            }
+        }
+        if (!ok_conn) {
+            c360::CompanionClient::DiscoverHostsOnLan(
+                found, c360::kCompanionUdpPort, 800, "255.255.255.255",
+                self->hint_ip, self->hint_port, self->allow_sweep
+            );
+            if (!found.empty() && !self->token.empty()) {
+                for (size_t i = 0; i < found.size(); ++i) {
+                    c360::CompanionClient cli;
+                    cli.Configure(found[i].host_ip, found[i].http_port, self->token);
+                    std::string err;
+                    if (cli.FetchStatus(st, err)) {
+                        ok_conn = true;
+                        out_ip = found[i].host_ip;
+                        out_port = found[i].http_port;
+                        break;
+                    }
+                }
+            }
+        }
+
+        pthread_mutex_lock(&self->lock);
+        self->connected = ok_conn;
+        self->connected_ip = out_ip;
+        self->connected_port = out_port;
+        self->status = st;
+        self->hosts.swap(found);
+        self->done = true;
+        pthread_mutex_unlock(&self->lock);
+        return NULL;
+    }
+
+    bool TakeIfDone(
+        bool& out_connected,
+        std::string& out_ip,
+        int& out_port,
+        c360::CompanionStatus& out_status,
+        std::vector<c360::DiscoveredCompanionHost>& out_hosts
+    ) {
+        if (!has_thread) return false;
+        if (pthread_mutex_trylock(&lock) != 0) return false;
+        bool is_done = done;
+        if (is_done) {
+            out_connected = connected;
+            out_ip = connected_ip;
+            out_port = connected_port;
+            out_status = status;
+            out_hosts.swap(hosts);
+            done = false;
+        }
+        pthread_mutex_unlock(&lock);
+        if (is_done) {
+            pthread_join(thread_handle, NULL);
+            has_thread = false;
+            return true;
+        }
+        return false;
+    }
+};
+#endif
+
 } // namespace
 
 #ifdef _XBOX
@@ -320,6 +452,9 @@ int main(int argc, char** argv) {
     // 1. Mount storage partitions & read .txbm v5 + dashboard.json + consoles.json
     c360::MountStandardDrives(drives);
     c360::LoadTxbmFromDrives(drives, txbm_cfg);
+    // Ensure XAM XNet starts with XNET_STARTUP_BYPASS_SECURITY (0x01) so FTP, UDP streaming,
+    // PC auto-discovery, and cover downloads work on both RGH and ABadAvatar/retail consoles!
+    c360::EnsureXsdkInsecureSocketsReady(false);
 
     std::string dash_dir = ResolveDashboardDir(drives, txbm_cfg);
     c360::EnsureDir(dash_dir);
@@ -568,8 +703,13 @@ int main(int argc, char** argv) {
     bool was_online = c360::IsNetworkOnline();
     bool prev_guide_open = false;
     int ftp_boot_retries = 0;
-    size_t partial_saved_count = 0;
-    bool companion_boot_discovered = false;
+    bool library_db_dirty = false;
+    unsigned int last_db_save_frame = 0;
+    unsigned int last_partial_merge_frame = 0;
+    bool companion_boot_started = false;
+#ifdef __XSDK__
+    AsyncBootCompanionProbe boot_comp_probe;
+#endif
     c360::OverlayMode prev_overlay = ui.CurrentOverlay();
 
     for (;;) {
@@ -583,6 +723,7 @@ int main(int argc, char** argv) {
             }
             if (now_online && !was_online) {
                 ftp_boot_retries = 0;
+                c360::EnsureXsdkInsecureSocketsReady(false);
                 if (settings.ftp_enabled && !ftp_server.IsRunning()) {
                     ftp_server.SetMountsFromDrives(drives);
                     ftp_server.Start(ftp_cfg);
@@ -590,13 +731,7 @@ int main(int argc, char** argv) {
                 if (!remote_pad.IsListening()) {
                     remote_pad.Start(c360::kStreamDefaultPadUdpPort);
                 }
-                if (settings.companion_enabled && companion.IsConfigured() && !companion_status.connected) {
-                    std::string cerr_boot;
-                    if (companion.FetchStatus(companion_status, cerr_boot)) {
-                        ui.SetCompanionState(companion_status, settings.companion_host, settings.companion_port,
-                                             static_cast<int>(pending_wishlist.size()));
-                    }
-                }
+                companion_boot_started = false; // Allow async background PC reconnect now that link is up
                 if (settings.auto_scrape_covers && !scanner.IsRunning()) {
                     asset_scraper.ResetFailed();
                     asset_scraper.EnqueueMissingCovers(library.Items(), 64);
@@ -631,62 +766,67 @@ int main(int argc, char** argv) {
             if (now_online && !remote_pad.IsListening()) {
                 remote_pad.Start(c360::kStreamDefaultPadUdpPort);
             }
-            if (now_online && !companion_status.connected && (!companion_boot_discovered || loop_frame <= 360)) {
-                bool connected_now = false;
-                if (settings.companion_enabled && companion.IsConfigured()) {
-                    std::string cerr_retry;
-                    if (companion.FetchStatus(companion_status, cerr_retry)) {
-                        connected_now = true;
-                        ui.SetCompanionState(companion_status, settings.companion_host, settings.companion_port,
-                                             static_cast<int>(pending_wishlist.size()));
-                    }
-                }
-                if (!connected_now && !companion_boot_discovered && loop_frame >= 60) {
-                    companion_boot_discovered = true;
-                    std::string hint_ip = !settings.companion_host.empty() ? settings.companion_host : stream_cfg.target_ip;
-                    int hint_port = settings.companion_port > 0 ? settings.companion_port : c360::kCompanionDefaultHttpPort;
-                    // Run automatic LAN discovery (also recovers if PC DHCP IP changed since pre-config!)
-                    discovered_hosts.clear();
-                    bool allow_sweep = companion.IsConfigured();
-                    if (c360::CompanionClient::DiscoverHostsOnLan(
-                            discovered_hosts, c360::kCompanionUdpPort, 700, "255.255.255.255",
-                            hint_ip, hint_port, allow_sweep) && !discovered_hosts.empty()) {
-                        if (stream_cfg.target_ip.empty()) {
-                            stream_cfg.target_ip = discovered_hosts[0].host_ip;
-                            c360::SaveStreamConfig(dash_dir, stream_cfg);
-                            stream_client.Configure(stream_cfg);
-                            ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg);
-                        }
-                        if (!settings.companion_token.empty()) {
-                            for (size_t di = 0; di < discovered_hosts.size(); ++di) {
-                                companion.Configure(discovered_hosts[di].host_ip, discovered_hosts[di].http_port, settings.companion_token);
-                                std::string rerr;
-                                if (companion.FetchStatus(companion_status, rerr)) {
-                                    settings.companion_enabled = true;
-                                    settings.companion_host = discovered_hosts[di].host_ip;
-                                    settings.companion_port = discovered_hosts[di].http_port;
-                                    c360::SaveDashboardSettings(dash_dir, settings);
-                                    stream_cfg.target_ip = discovered_hosts[di].host_ip;
-                                    c360::SaveStreamConfig(dash_dir, stream_cfg);
-                                    stream_client.Configure(stream_cfg);
-                                    ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg);
-                                    ui.SetCompanionState(companion_status, settings.companion_host, settings.companion_port,
-                                                         static_cast<int>(pending_wishlist.size()),
-                                                         "Auto-connected to " + discovered_hosts[di].name + "!");
-                                    break;
-                                }
-                            }
-                        } else {
-                            char fbuf[128];
-                            C360_SNPRINTF(fbuf, sizeof(fbuf), "Auto-found %s (%s) on LAN. Press [A] to pair.",
-                                          discovered_hosts[0].name.c_str(), discovered_hosts[0].host_ip.c_str());
-                            ui.SetDiscoveredHosts(discovered_hosts, fbuf);
-                        }
-                    }
-                }
+            // Run automatic PC Companion reconnect & LAN discovery off the 60fps UI thread!
+            if (now_online && !companion_status.connected && !companion_boot_started) {
+                companion_boot_started = true;
+                std::string hint_ip = !settings.companion_host.empty() ? settings.companion_host : stream_cfg.target_ip;
+                int hint_port = settings.companion_port > 0 ? settings.companion_port : c360::kCompanionDefaultHttpPort;
+#ifdef __XSDK__
+                boot_comp_probe.Start(hint_ip, hint_port, settings.companion_token, true);
+#else
+                (void)hint_ip;
+                (void)hint_port;
+#endif
             }
             was_online = now_online;
         }
+
+#ifdef __XSDK__
+        // Harvest completed background PC Companion boot discovery without dropping a single frame!
+        {
+            bool bg_conn = false;
+            std::string bg_ip;
+            int bg_port = c360::kCompanionDefaultHttpPort;
+            c360::CompanionStatus bg_st;
+            std::vector<c360::DiscoveredCompanionHost> bg_hosts;
+            if (boot_comp_probe.TakeIfDone(bg_conn, bg_ip, bg_port, bg_st, bg_hosts)) {
+                if (!bg_hosts.empty()) {
+                    discovered_hosts.swap(bg_hosts);
+                    if (stream_cfg.target_ip.empty()) {
+                        stream_cfg.target_ip = discovered_hosts[0].host_ip;
+                        c360::SaveStreamConfig(dash_dir, stream_cfg);
+                        stream_client.Configure(stream_cfg);
+                        ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg);
+                    }
+                }
+                if (bg_conn) {
+                    companion_status = bg_st;
+                    bool ip_changed = (bg_ip != settings.companion_host || bg_port != settings.companion_port);
+                    settings.companion_enabled = true;
+                    settings.companion_host = bg_ip;
+                    settings.companion_port = bg_port;
+                    companion.Configure(bg_ip, bg_port, settings.companion_token);
+                    if (ip_changed) {
+                        c360::SaveDashboardSettings(dash_dir, settings);
+                    }
+                    if (stream_cfg.target_ip.empty() || ip_changed) {
+                        stream_cfg.target_ip = bg_ip;
+                        c360::SaveStreamConfig(dash_dir, stream_cfg);
+                        stream_client.Configure(stream_cfg);
+                        ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg);
+                    }
+                    ui.SetCompanionState(companion_status, settings.companion_host, settings.companion_port,
+                                         static_cast<int>(pending_wishlist.size()),
+                                         "Connected to " + companion_status.badge_text);
+                } else if (!discovered_hosts.empty()) {
+                    char fbuf[128];
+                    C360_SNPRINTF(fbuf, sizeof(fbuf), "Auto-found %s (%s) on LAN. Press [A] to pair.",
+                                  discovered_hosts[0].name.c_str(), discovered_hosts[0].host_ip.c_str());
+                    ui.SetDiscoveredHosts(discovered_hosts, fbuf);
+                }
+            }
+        }
+#endif
 
         // Poll SMC hardware sensors & FTP stats every ~5 seconds (300 frames) so I2C bus never stutters 60fps UI
         if ((loop_frame % 300) == 0) {
@@ -714,17 +854,17 @@ int main(int argc, char** argv) {
         }
         ++loop_frame;
 
-        // Stream incremental scan batches to the UI WITHOUT clearing cached games
-        if (scanner.HasPartialResults()) {
+        // Stream incremental scan batches to the UI WITHOUT clearing cached games or stuttering:
+        //  - First batch merges immediately when library is empty so user leaves the scanning screen in <1s
+        //  - Subsequent batches throttle to once every ~1.5s (90 frames) so Coverflow/Grid stays locked at 60fps
+        if (scanner.HasPartialResults() &&
+            (library.Items().empty() || (loop_frame - last_partial_merge_frame) >= 90u)) {
             std::vector<c360::LibraryItem> partial;
             if (scanner.TakePartialResults(partial)) {
+                last_partial_merge_frame = loop_frame;
                 if (library.MergeIncrementalItems(partial)) {
                     ui.RebuildFilteredList(library);
-                    // Checkpoint library.db after the first batch and every 500 newly discovered games
-                    if (partial_saved_count == 0 || library.Items().size() >= partial_saved_count + 500) {
-                        library.Save(db_path);
-                        partial_saved_count = library.Items().size();
-                    }
+                    library_db_dirty = true;
                 }
             }
         }
@@ -735,7 +875,8 @@ int main(int argc, char** argv) {
             if (scanner.TakeResults(scanned)) {
                 library.MergeScannedItems(scanned);
                 library.Save(db_path);
-                partial_saved_count = library.Items().size();
+                library_db_dirty = false;
+                last_db_save_frame = loop_frame;
                 ui.RebuildFilteredList(library);
                 if (settings.auto_scrape_covers && c360::IsNetworkOnline()) {
                     const c360::LibraryItem* cur_cov = ui.FocusedItem(library);
@@ -752,7 +893,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Apply newly scraped on-console boxart live without rebooting
+        // Apply newly scraped on-console boxart live without rewriting library.db on every single cover!
         std::vector<c360::ScrapedAssetResult> scraped_covers;
         if (asset_scraper.TakeCompleted(scraped_covers)) {
             for (size_t s = 0; s < scraped_covers.size(); ++s) {
@@ -761,9 +902,9 @@ int main(int argc, char** argv) {
                 if (li) {
                     li->cover_path = scraped_covers[s].cover_path;
                     ui.Cache().Invalidate(li->id);
+                    library_db_dirty = true;
                 }
             }
-            library.Save(db_path);
             ui.SetScraperStatus(asset_scraper.PendingCount(), asset_scraper.CompletedCount());
         } else if ((loop_frame % 30) == 0) {
             // Keep Aurora-style live cover scraper badge updated & prioritize focused game
@@ -777,6 +918,13 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+        }
+
+        // Debounced library.db persistence: at most once every 10 seconds when idle & scan is not actively hammering USB
+        if (library_db_dirty && !scanner.IsRunning() && (loop_frame - last_db_save_frame) >= 600u) {
+            library.Save(db_path);
+            library_db_dirty = false;
+            last_db_save_frame = loop_frame;
         }
 
         if (toast_timer > 0) {
@@ -903,7 +1051,7 @@ int main(int argc, char** argv) {
             ftp_server.SetMountsFromDrives(drives);
             ui.BindServices(drives, &file_manager, &launch_ini, &theme_manager);
             ui.SetSalviaContext(salvia_backend, consoles);
-            partial_saved_count = 0;
+            last_partial_merge_frame = 0;
             scanner.Start(drives, txbm_cfg, consoles, &settings.custom_scan_paths);
             toast_msg = "Rescanning all storage devices...";
             toast_timer = 120;
@@ -1417,6 +1565,27 @@ int main(int argc, char** argv) {
                 toast_msg = "Stream target IP set to " + stream_cfg.target_ip;
                 toast_timer = 180;
             }
+        } else if (act.type == c360::ACTION_STREAM_AUTO_FIND_PC) {
+            discovered_hosts.clear();
+            std::string hint_ip = !stream_cfg.target_ip.empty() ? stream_cfg.target_ip : settings.companion_host;
+            int hint_port = settings.companion_port > 0 ? settings.companion_port : c360::kCompanionDefaultHttpPort;
+            if (c360::CompanionClient::DiscoverHostsOnLan(
+                    discovered_hosts, c360::kCompanionUdpPort, 1100, "255.255.255.255", hint_ip, hint_port, true) &&
+                !discovered_hosts.empty()) {
+                stream_cfg.target_ip = discovered_hosts[0].host_ip;
+                c360::SaveStreamConfig(dash_dir, stream_cfg);
+                stream_client.Configure(stream_cfg);
+                if (settings.companion_host.empty()) {
+                    settings.companion_host = discovered_hosts[0].host_ip;
+                    settings.companion_port = discovered_hosts[0].http_port;
+                    c360::SaveDashboardSettings(dash_dir, settings);
+                }
+                toast_msg = "Found PC: " + discovered_hosts[0].name + " (" + stream_cfg.target_ip + ") — Ready to stream!";
+            } else {
+                toast_msg = "No 360Central PC found on LAN. Open 360Central on your PC or press [A] on PC Address to type IP.";
+            }
+            ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg, toast_msg);
+            toast_timer = 210;
         } else if (act.type == c360::ACTION_STREAM_TOGGLE_PLUGIN2) {
             std::string cur_p2 = launch_ini.GetPlugin(2);
             bool is_reg = (c360::ToLowerAscii(cur_p2).find("360centralplugin.xex") != std::string::npos);
@@ -1440,8 +1609,18 @@ int main(int argc, char** argv) {
                 stream_cfg.target_ip = settings.companion_host;
                 stream_client.Configure(stream_cfg);
             }
+            if (stream_cfg.target_ip.empty() && c360::IsNetworkOnline()) {
+                std::vector<c360::DiscoveredCompanionHost> auto_h;
+                if (c360::CompanionClient::DiscoverHostsOnLan(
+                        auto_h, c360::kCompanionUdpPort, 800, "255.255.255.255", "", c360::kCompanionDefaultHttpPort, true) &&
+                    !auto_h.empty()) {
+                    stream_cfg.target_ip = auto_h[0].host_ip;
+                    c360::SaveStreamConfig(dash_dir, stream_cfg);
+                    stream_client.Configure(stream_cfg);
+                }
+            }
             if (stream_cfg.target_ip.empty()) {
-                toast_msg = "Set Target PC/Mac IP (or pair PC Companion) before sending audio test chime.";
+                toast_msg = "No PC Address set — press [Y] to Auto-Find your PC first.";
             } else {
                 // Auto-wake PC stream receiver if Companion Bridge is configured
                 if (companion.IsConfigured()) {

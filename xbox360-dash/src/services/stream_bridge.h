@@ -122,8 +122,17 @@ public:
     // Transmits a crisp short UI feedback tone (0=nav tick, 1=confirm, 2=back) when dashboard audio is ON
     bool SendUiNavTone(int kind);
 
-    // Sends a single C360V1 TCP video frame (JPEG, RGB565, or BMP)
+    // Sends a single C360V1 TCP video frame (JPEG, RGB565, or BMP) synchronously
     bool SendVideoFrame(
+        u8 codec,
+        u16 width,
+        u16 height,
+        const u8* payload,
+        u32 payload_bytes
+    );
+
+    // Non-blocking latest-frame enqueue (dispatches on a background thread on __XSDK__ so 60fps UI never stutters)
+    void QueueVideoFrame(
         u8 codec,
         u16 width,
         u16 height,
@@ -142,8 +151,14 @@ private:
     StreamBridgeConfig cfg_;
     int audio_sock_;
     int video_sock_;
+#ifdef __XSDK__
+    int xam_audio_handle_;
+    struct AsyncVideoImpl;
+    AsyncVideoImpl* async_video_;
+#endif
     u32 audio_seq_;
     u32 video_frames_sent_;
+    u64 video_next_retry_unix_;
     std::string last_error_;
 
     bool EnsureAudioSocket();

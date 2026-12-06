@@ -22,12 +22,15 @@ typedef SOCKET c360_st_sock_t;
 #define C360_ST_CLOSE(s) closesocket(static_cast<SOCKET>(s))
 #else
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 #ifdef __XSDK__
+#include <poll.h>
+#include <pthread.h>
 #include "xsdk/kernel.h"
 #include "xsdk/net.h"
 #include "xsdk/thread.h"
@@ -256,7 +259,13 @@ bool RemotePadReceiver::Start(int udp_port) {
     Stop();
     port_ = udp_port > 0 ? udp_port : kStreamDefaultPadUdpPort;
 
-    int s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    int s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, 0));
+#ifdef __XSDK__
+    if (s == C360_ST_INVALID) {
+        EnsureXsdkInsecureSocketsReady(true);
+        s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, 0));
+    }
+#endif
     if (s == C360_ST_INVALID) return false;
 
     int reuse = 1;
@@ -332,13 +341,109 @@ RemotePadState RemotePadReceiver::Poll() {
     return state_;
 }
 
+#ifdef __XSDK__
+struct StreamBridgeClient::AsyncVideoImpl {
+    pthread_mutex_t lock;
+    pthread_t thread_handle;
+    bool has_thread;
+    volatile bool stop_requested;
+    bool has_frame;
+    u8 codec;
+    u16 width;
+    u16 height;
+    std::vector<u8> payload;
+    StreamBridgeClient* owner;
+
+    AsyncVideoImpl(StreamBridgeClient* o)
+        : has_thread(false),
+          stop_requested(false),
+          has_frame(false),
+          codec(0),
+          width(0),
+          height(0),
+          owner(o) {
+        pthread_mutex_init(&lock, NULL);
+    }
+
+    ~AsyncVideoImpl() {
+        Stop();
+        pthread_mutex_destroy(&lock);
+    }
+
+    void Start() {
+        if (has_thread) return;
+        stop_requested = false;
+        if (pthread_create(&thread_handle, NULL, ThreadProc, this) == 0) {
+            has_thread = true;
+            HANDLE th = xsdk_pthread_handle(thread_handle);
+            if (th) {
+                xsdk_thread_place(th, 5);
+                xsdk_thread_set_priority(th, -2, NULL);
+            }
+        }
+    }
+
+    void Stop() {
+        stop_requested = true;
+        if (has_thread) {
+            pthread_join(thread_handle, NULL);
+            has_thread = false;
+        }
+        pthread_mutex_lock(&lock);
+        has_frame = false;
+        payload.clear();
+        pthread_mutex_unlock(&lock);
+    }
+
+    static void* ThreadProc(void* param) {
+        AsyncVideoImpl* self = reinterpret_cast<AsyncVideoImpl*>(param);
+        std::vector<u8> local_buf;
+        while (!self->stop_requested) {
+            u8 c = 0;
+            u16 w = 0, h = 0;
+            bool got = false;
+            pthread_mutex_lock(&self->lock);
+            if (self->has_frame) {
+                c = self->codec;
+                w = self->width;
+                h = self->height;
+                local_buf.swap(self->payload);
+                self->has_frame = false;
+                got = true;
+            }
+            pthread_mutex_unlock(&self->lock);
+
+            if (!got) {
+                xsdk_thread_sleep(10);
+                continue;
+            }
+            if (!local_buf.empty() && self->owner) {
+                self->owner->SendVideoFrame(c, w, h, &local_buf[0], static_cast<u32>(local_buf.size()));
+            }
+        }
+        return NULL;
+    }
+};
+#endif
+
 StreamBridgeClient::StreamBridgeClient()
     : audio_sock_(C360_ST_INVALID),
       video_sock_(C360_ST_INVALID),
+#ifdef __XSDK__
+      xam_audio_handle_(-1),
+      async_video_(NULL),
+#endif
       audio_seq_(0),
-      video_frames_sent_(0) {}
+      video_frames_sent_(0),
+      video_next_retry_unix_(0) {}
 
 StreamBridgeClient::~StreamBridgeClient() {
+#ifdef __XSDK__
+    if (async_video_) {
+        delete async_video_;
+        async_video_ = NULL;
+    }
+#endif
     CloseSockets();
 }
 
@@ -348,6 +453,7 @@ void StreamBridgeClient::Configure(const StreamBridgeConfig& cfg) {
                            cfg.video_port != cfg_.video_port);
     cfg_ = cfg;
     if (target_changed) {
+        video_next_retry_unix_ = 0;
         CloseSockets();
     }
 }
@@ -357,6 +463,12 @@ void StreamBridgeClient::CloseSockets() {
         C360_ST_CLOSE(audio_sock_);
         audio_sock_ = C360_ST_INVALID;
     }
+#ifdef __XSDK__
+    if (xam_audio_handle_ != -1) {
+        (void)NetDll_closesocket(XNCALLER_TITLE, static_cast<int32_t>(xam_audio_handle_));
+        xam_audio_handle_ = -1;
+    }
+#endif
     if (video_sock_ != C360_ST_INVALID) {
         C360_ST_CLOSE(video_sock_);
         video_sock_ = C360_ST_INVALID;
@@ -369,12 +481,43 @@ bool StreamBridgeClient::EnsureAudioSocket() {
         return false;
     }
     if (audio_sock_ != C360_ST_INVALID) return true;
+#ifdef __XSDK__
+    if (xam_audio_handle_ != -1) return true;
+    int s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, 0));
+    if (s == C360_ST_INVALID) {
+        // Re-initialize XNet with XNET_STARTUP_BYPASS_SECURITY (0x01) and retry!
+        EnsureXsdkInsecureSocketsReady(true);
+        s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, 0));
+    }
+    if (s != C360_ST_INVALID) {
+        audio_sock_ = s;
+        last_error_.clear();
+        return true;
+    }
+    // Direct XAM NetDll fallback if xsdk's one-time socket wrapper cached a boot-time error
+    int32_t xh = NetDll_socket(XNCALLER_TITLE, AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (xh == -1) {
+        xh = NetDll_socket(XNCALLER_TITLE, AF_INET, SOCK_DGRAM, 0);
+    }
+    if (xh != -1) {
+        uint32_t on = 1;
+        (void)NetDll_setsockopt(XNCALLER_TITLE, xh, SOL_SOCKET, 0x5801, &on, sizeof(on));
+        xam_audio_handle_ = static_cast<int>(xh);
+        last_error_.clear();
+        return true;
+    }
+    char ebuf[128];
+    int err_no = errno;
+    int wsa_err = static_cast<int>(NetDll_WSAGetLastError());
+    C360_SNPRINTF(ebuf, sizeof(ebuf), "UDP socket failed (errno=%d wsa=%d — check Ethernet/Wi-Fi)", err_no, wsa_err);
+    last_error_ = ebuf;
+    return false;
+#else
     int s = static_cast<int>(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
     if (s == C360_ST_INVALID) {
         last_error_ = "UDP socket creation failed (check Ethernet/Wi-Fi)";
         return false;
     }
-    // Bind ephemeral local port so embedded/Xbox network stacks always assign a valid source endpoint
     struct sockaddr_in local_addr;
     std::memset(&local_addr, 0, sizeof(local_addr));
     local_addr.sin_family = AF_INET;
@@ -384,6 +527,7 @@ bool StreamBridgeClient::EnsureAudioSocket() {
     audio_sock_ = s;
     last_error_.clear();
     return true;
+#endif
 }
 
 bool StreamBridgeClient::EnsureVideoSocket() {
@@ -392,19 +536,31 @@ bool StreamBridgeClient::EnsureVideoSocket() {
         return false;
     }
     if (video_sock_ != C360_ST_INVALID) return true;
-    int s = static_cast<int>(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    u64 now_u = CurrentUnixTimestamp();
+    if (video_next_retry_unix_ != 0 && now_u < video_next_retry_unix_) {
+        return false;
+    }
+
+    int s = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
+#ifdef __XSDK__
     if (s == C360_ST_INVALID) {
+        EnsureXsdkInsecureSocketsReady(true);
+        s = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
+    }
+#endif
+    if (s == C360_ST_INVALID) {
+        video_next_retry_unix_ = now_u + 3ULL;
         last_error_ = "TCP socket creation failed (check Ethernet/Wi-Fi)";
         return false;
     }
 
 #if defined(_XBOX) || defined(_WIN32)
-    DWORD tv = 1500;
+    DWORD tv = 1200;
     setsockopt(static_cast<SOCKET>(s), SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
 #else
     struct timeval tv;
     tv.tv_sec = 1;
-    tv.tv_usec = 500000;
+    tv.tv_usec = 200000;
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
 
@@ -416,24 +572,53 @@ bool StreamBridgeClient::EnsureVideoSocket() {
     if (inet_pton(AF_INET, cfg_.target_ip.c_str(), &dst.sin_addr) != 1) {
         last_error_ = "Invalid PC IPv4 address: " + cfg_.target_ip;
         C360_ST_CLOSE(s);
+        video_next_retry_unix_ = now_u + 3ULL;
         return false;
     }
+    // Non-blocking connect with short 350ms timeout so unreachable PC never stalls streaming
+    int orig_fl = fcntl(s, F_GETFL, 0);
+    if (orig_fl < 0) orig_fl = 0;
+    fcntl(s, F_SETFL, orig_fl | O_NONBLOCK);
+    int crc = connect(s, reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst));
+    bool ok_conn = (crc == 0);
+    if (!ok_conn && (errno == EINPROGRESS || errno == EWOULDBLOCK)) {
+        struct pollfd pfd;
+        pfd.fd = s;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 350) > 0 && (pfd.revents & POLLOUT)) {
+            int so_err = 0;
+            socklen_t elen = sizeof(so_err);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &elen) == 0 && so_err == 0) {
+                ok_conn = true;
+            }
+        }
+    }
+    if (!ok_conn) {
+        last_error_ = "Cannot reach PC video receiver at " + cfg_.target_ip + " (open Stream & Link on PC)";
+        C360_ST_CLOSE(s);
+        video_next_retry_unix_ = now_u + 3ULL;
+        return false;
+    }
+    fcntl(s, F_SETFL, orig_fl & ~O_NONBLOCK);
 #else
     unsigned long ip = inet_addr(cfg_.target_ip.c_str());
     if (ip == INADDR_NONE) {
         last_error_ = "Invalid PC IPv4 address: " + cfg_.target_ip;
         C360_ST_CLOSE(s);
+        video_next_retry_unix_ = now_u + 3ULL;
         return false;
     }
     dst.sin_addr.s_addr = ip;
-#endif
-
     if (connect(s, reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst)) != 0) {
         last_error_ = "Cannot reach PC video receiver at " + cfg_.target_ip + " (enable Video Stream on PC)";
         C360_ST_CLOSE(s);
+        video_next_retry_unix_ = now_u + 3ULL;
         return false;
     }
+#endif
     video_sock_ = s;
+    video_next_retry_unix_ = 0;
     last_error_.clear();
     return true;
 }
@@ -485,7 +670,63 @@ bool StreamBridgeClient::SendAudioPcmFrame(
     dst.sin_addr.s_addr = ip;
 #endif
 
-    int sent = static_cast<int>(sendto(
+    int sent = -1;
+#ifdef __XSDK__
+    if (audio_sock_ != C360_ST_INVALID) {
+        sent = static_cast<int>(sendto(
+            audio_sock_,
+            reinterpret_cast<const char*>(&pkt[0]),
+            static_cast<int>(pkt.size()),
+            0,
+            reinterpret_cast<struct sockaddr*>(&dst),
+            sizeof(dst)
+        ));
+    } else if (xam_audio_handle_ != -1) {
+        sent = static_cast<int>(NetDll_sendto(
+            XNCALLER_TITLE,
+            static_cast<int32_t>(xam_audio_handle_),
+            &pkt[0],
+            static_cast<int32_t>(pkt.size()),
+            0,
+            &dst,
+            static_cast<int32_t>(sizeof(dst))
+        ));
+    }
+    if (sent != static_cast<int>(pkt.size())) {
+        // Reopen socket once in case network interface cycled (DHCP/Ethernet reconnect)
+        if (audio_sock_ != C360_ST_INVALID) {
+            C360_ST_CLOSE(audio_sock_);
+            audio_sock_ = C360_ST_INVALID;
+        }
+        if (xam_audio_handle_ != -1) {
+            (void)NetDll_closesocket(XNCALLER_TITLE, static_cast<int32_t>(xam_audio_handle_));
+            xam_audio_handle_ = -1;
+        }
+        if (EnsureAudioSocket()) {
+            if (audio_sock_ != C360_ST_INVALID) {
+                sent = static_cast<int>(sendto(
+                    audio_sock_,
+                    reinterpret_cast<const char*>(&pkt[0]),
+                    static_cast<int>(pkt.size()),
+                    0,
+                    reinterpret_cast<struct sockaddr*>(&dst),
+                    sizeof(dst)
+                ));
+            } else if (xam_audio_handle_ != -1) {
+                sent = static_cast<int>(NetDll_sendto(
+                    XNCALLER_TITLE,
+                    static_cast<int32_t>(xam_audio_handle_),
+                    &pkt[0],
+                    static_cast<int32_t>(pkt.size()),
+                    0,
+                    &dst,
+                    static_cast<int32_t>(sizeof(dst))
+                ));
+            }
+        }
+    }
+#else
+    sent = static_cast<int>(sendto(
         audio_sock_,
         reinterpret_cast<const char*>(&pkt[0]),
         static_cast<int>(pkt.size()),
@@ -494,7 +735,6 @@ bool StreamBridgeClient::SendAudioPcmFrame(
         sizeof(dst)
     ));
     if (sent != static_cast<int>(pkt.size())) {
-        // Reopen socket once in case network interface cycled (DHCP/Ethernet reconnect)
         C360_ST_CLOSE(audio_sock_);
         audio_sock_ = C360_ST_INVALID;
         if (EnsureAudioSocket()) {
@@ -508,6 +748,7 @@ bool StreamBridgeClient::SendAudioPcmFrame(
             ));
         }
     }
+#endif
     if (sent != static_cast<int>(pkt.size())) {
         last_error_ = "UDP send failed to " + cfg_.target_ip + " (check Ethernet/Wi-Fi & firewall)";
         return false;
@@ -622,6 +863,31 @@ bool StreamBridgeClient::SendVideoFrame(
 
     ++video_frames_sent_;
     return true;
+}
+
+void StreamBridgeClient::QueueVideoFrame(
+    u8 codec,
+    u16 width,
+    u16 height,
+    const u8* payload,
+    u32 payload_bytes
+) {
+    if (!payload || payload_bytes == 0 || payload_bytes > 2 * 1024 * 1024) return;
+#ifdef __XSDK__
+    if (!async_video_) {
+        async_video_ = new AsyncVideoImpl(this);
+        async_video_->Start();
+    }
+    pthread_mutex_lock(&async_video_->lock);
+    async_video_->codec = codec;
+    async_video_->width = width;
+    async_video_->height = height;
+    async_video_->payload.assign(payload, payload + payload_bytes);
+    async_video_->has_frame = true;
+    pthread_mutex_unlock(&async_video_->lock);
+#else
+    (void)SendVideoFrame(codec, width, height, payload, payload_bytes);
+#endif
 }
 
 bool StreamBridgeClient::SendSyntheticRgb565Frame(u16 width, u16 height) {

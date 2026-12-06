@@ -58,6 +58,7 @@ bool LaunchIniDocument::Load(const std::string& path) {
             "noupdater = true\n"
             "signnotice = true\n"
             "xhttp = true\n"
+            "sockpatch = true\n"
             "; Full Aurora / DashLaunch game & content patches\n"
             "contpatch = true\n"
             "xblapatch = true\n"
@@ -295,6 +296,7 @@ void LaunchIniDocument::ApplyHardenedAntiBanDefaults() {
     SetNoUpdater(true);
     SetSignNotice(true);
     SetXHttp(true);
+    SetBool("Settings", "sockpatch", true);
 
     // Ensure essential Aurora / DashLaunch game patches are explicitly configured
     if (GetValue("Settings", "contpatch", "").empty())   SetContPatch(true);

@@ -492,7 +492,13 @@ bool CompanionClient::DiscoverHostsOnLan(
 ) {
     out_hosts.clear();
 
-    c360_csock_t sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    c360_csock_t sock = socket(AF_INET, SOCK_DGRAM, 0);
+#ifdef __XSDK__
+    if (sock == C360_CSOCK_INVALID) {
+        EnsureXsdkInsecureSocketsReady(true);
+        sock = socket(AF_INET, SOCK_DGRAM, 0);
+    }
+#endif
     if (sock != C360_CSOCK_INVALID) {
         int bcast = 1;
         setsockopt(sock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
@@ -689,7 +695,13 @@ bool CompanionClient::SendJsonRequest(
     }
 #endif
 
-    c360_csock_t sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    c360_csock_t sock = socket(AF_INET, SOCK_STREAM, 0);
+#ifdef __XSDK__
+    if (sock == C360_CSOCK_INVALID) {
+        EnsureXsdkInsecureSocketsReady(true);
+        sock = socket(AF_INET, SOCK_STREAM, 0);
+    }
+#endif
     if (sock == C360_CSOCK_INVALID) {
         out_error = "socket() failed";
         return false;

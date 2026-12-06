@@ -258,9 +258,10 @@ void TextureCache::DrainDeferredFrees(bool force_all) {
 void TextureCache::DrainReadyUploads() {
     if (!decoder_) return;
     // Upload at most 1 pre-decoded cover texture per frame (~0.25ms pure memcpy -> locked 60fps!)
+    // Use trylock so the main 60fps UI thread never waits on background stbi decoding.
     AsyncDecoder::Decoded dec;
     bool has_one = false;
-    pthread_mutex_lock(&decoder_->lock);
+    if (pthread_mutex_trylock(&decoder_->lock) != 0) return;
     if (!decoder_->ready.empty()) {
         dec = decoder_->ready.front();
         decoder_->ready.pop_front();
@@ -526,18 +527,24 @@ TextureHandle TextureCache::GetOrLoadCover(const LibraryItem& item) {
         return NULL;
     }
 
-    pthread_mutex_lock(&decoder_->lock);
-    if (decoder_->queued_ids.find(item.id) == decoder_->queued_ids.end() && decoder_->pending.size() < 48) {
-        AsyncDecoder::Job job;
-        job.item_id = item.id;
-        job.cover_path = item.cover_path;
-        job.launch_path = item.launch_path;
-        job.has_embedded_icon = item.has_embedded_icon;
-        job.is_xbox_cover = (item.category == CAT_XBOX360 || item.category == CAT_XBLA || item.category == CAT_XBOX_OG);
-        decoder_->queued_ids.insert(item.id);
-        decoder_->pending.push_back(job);
+    if (pthread_mutex_trylock(&decoder_->lock) == 0) {
+        if (decoder_->queued_ids.find(item.id) == decoder_->queued_ids.end()) {
+            // Keep pending queue tightly bounded so freshly visible items jump ahead of scrolled-past covers
+            while (decoder_->pending.size() >= 18) {
+                decoder_->queued_ids.erase(decoder_->pending.front().item_id);
+                decoder_->pending.pop_front();
+            }
+            AsyncDecoder::Job job;
+            job.item_id = item.id;
+            job.cover_path = item.cover_path;
+            job.launch_path = item.launch_path;
+            job.has_embedded_icon = item.has_embedded_icon;
+            job.is_xbox_cover = (item.category == CAT_XBOX360 || item.category == CAT_XBLA || item.category == CAT_XBOX_OG);
+            decoder_->queued_ids.insert(item.id);
+            decoder_->pending.push_back(job);
+        }
+        pthread_mutex_unlock(&decoder_->lock);
     }
-    pthread_mutex_unlock(&decoder_->lock);
     return (found != entries_.end()) ? found->second.texture : NULL;
 }
 #else

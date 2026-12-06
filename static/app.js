@@ -93,6 +93,7 @@ class Central360 {
         this.loadLibrary();
         this.loadDownloadHistory(true);
         this.loadQueue();
+        this.loadCompanionServerConfig();
         this.maybeShowFirstUseGuide();
     }
 
@@ -419,6 +420,9 @@ class Central360 {
         document.getElementById('companionToggleBtn')?.addEventListener('click', () => this.toggleCompanionServer());
         document.getElementById('companionRegenPinBtn')?.addEventListener('click', () => this.regenerateCompanionPin());
         document.getElementById('companionSyncWishlistBtn')?.addEventListener('click', () => this.syncCompanionWishlist());
+        document.getElementById('builderOpenStreamShortcutBtn')?.addEventListener('click', () => {
+            this.switchView('stream');
+        });
         document.getElementById('companionAutoFindXboxBtn')?.addEventListener('click', () => this.autoFindXboxOnLan('companion'));
         document.getElementById('streamListenAudioBtn')?.addEventListener('click', () => this.toggleWebAudioPlayback());
         document.getElementById('streamMuteAudioBtn')?.addEventListener('click', () => this.toggleWebAudioMute());
@@ -510,6 +514,7 @@ class Central360 {
             queue: 'viewQueue',
             library: 'viewLibrary',
             import: 'viewImport',
+            stream: 'viewStream',
             builder: 'viewBuilder',
         };
 
@@ -534,6 +539,10 @@ class Central360 {
             this.loadLibrary();
         } else {
             this.stopAssetPoll();
+        }
+        if (viewName === 'stream') {
+            this.loadCompanionServerConfig();
+            this.loadStreamReceiverStatus();
         }
         if (viewName === 'builder') {
             this.loadDetectedDrives();
@@ -3515,13 +3524,14 @@ class Central360 {
     }
 
     _updateBuilderCompanionDot() {
-        const dot = document.getElementById('builderCompanionDot');
-        if (!dot) return;
         const live = Boolean(
             (this.companionConfig && this.companionConfig.enabled) ||
             (this.streamRxState && this.streamRxState.running)
         );
-        dot.style.display = live ? 'inline-block' : 'none';
+        const navDot = document.getElementById('streamNavDot');
+        if (navDot) {
+            navDot.classList.toggle('ready', live);
+        }
     }
 
     async loadSalviaBridgeStatus() {
@@ -3943,7 +3953,7 @@ class Central360 {
             }
 
             if (obsBtn) {
-                obsBtn.textContent = this._obsStreamEnabled ? 'OBS Source: ON' : 'OBS Source: OFF';
+                obsBtn.textContent = this._obsStreamEnabled ? 'OBS Studio: ON' : 'OBS Studio: OFF';
                 obsBtn.className = this._obsStreamEnabled ? 'btn btn-sm btn-primary' : 'btn btn-sm btn-outline';
             }
             if (obsBox) {
@@ -3962,18 +3972,15 @@ class Central360 {
             }
 
             const chips = [
-                `<span class="badge badge-guest">PC IP: ${this.escapeHtml(st.host_ip || '127.0.0.1')}</span>`,
-                `<span class="badge ${st.audio_active ? 'badge-accent' : 'badge-guest'}">Audio UDP: ${st.audio_port}${st.audio_active ? ` (${st.audio_kbps} kbps · ${st.audio_sample_rate}Hz)` : ''}</span>`,
-                `<span class="badge ${st.video_active ? 'badge-accent' : 'badge-guest'}">Video TCP: ${st.video_port}${st.video_active ? ` (${st.video_width}x${st.video_height} @ ${st.video_fps}fps)` : ''}</span>`,
+                `<span class="badge badge-accent">Your PC IP: ${this.escapeHtml(st.host_ip || '127.0.0.1')}</span>`,
+                `<span class="badge ${st.audio_active ? 'badge-accent' : 'badge-guest'}">Audio: ${st.audio_active ? `Receiving (${st.audio_kbps} kbps)` : 'Waiting for Xbox'}</span>`,
+                `<span class="badge ${st.video_active ? 'badge-accent' : 'badge-guest'}">Video: ${st.video_active ? `${st.video_width}x${st.video_height} @ ${st.video_fps}fps` : 'Waiting for Xbox'}</span>`,
             ];
-            if (st.audio_dropped > 0) {
-                chips.push(`<span class="badge badge-guest">Dropped: ${st.audio_dropped}</span>`);
-            }
             box.innerHTML = `
                 <div class="list-row-top" style="gap: 8px; flex-wrap: wrap; margin-bottom: 6px;">${chips.join('')}</div>
                 <p class="subtitle">${st.running
-                    ? 'Receiver active! On your Xbox 360, open <strong>[Start] &rarr; System &rarr; Audio &amp; Video Stream</strong> to stream sound &amp; live preview to this PC/Mac or OBS Studio.'
-                    : 'Toggle <strong>Audio Stream</strong>, <strong>Video Stream</strong>, or <strong>OBS Source</strong> ON — the receiver starts automatically.'
+                    ? 'Ready! On your Xbox 360, press <strong>[Start] &rarr; Audio, Video &amp; PC &rarr; Audio &amp; Video Streaming</strong>, toggle Audio or Video ON, and press <strong>[X]</strong> to test sound.'
+                    : 'Click <strong>Listen to Audio</strong>, <strong>Watch Video</strong>, or <strong>OBS Studio</strong> below to start receiving.'
                 }</p>
             `;
 
@@ -4215,11 +4222,11 @@ class Central360 {
             this._audioAbort = new AbortController();
             this._audioPlayActive = true;
             if (btn) {
-                btn.textContent = 'Audio Stream: ON';
+                btn.textContent = 'Listen to Audio: ON';
                 btn.className = 'btn btn-sm btn-outline';
             }
             if (muteBtn) muteBtn.style.display = 'inline-flex';
-            if (out) out.innerHTML = '<div class="success-box">Audio Stream ON — listening on UDP 36002 and routing live Xbox 360 audio to PC / Bluetooth output.</div>';
+            if (out) out.innerHTML = '<div class="success-box">Listening for Xbox 360 audio — sound will play through your PC speakers or Bluetooth headphones.</div>';
 
             const resp = await fetch('/api/stream/audio.pcm', { signal: this._audioAbort.signal });
             if (!resp.ok || !resp.body) throw new Error('Audio stream unavailable');
@@ -4250,8 +4257,8 @@ class Central360 {
                     }
                 }
                 const now = this._audioCtx.currentTime;
-                if (nextPlayTime < now + 0.015 || nextPlayTime > now + 0.18) {
-                    nextPlayTime = now + 0.035;
+                if (nextPlayTime < now + 0.015 || nextPlayTime > now + 0.45) {
+                    nextPlayTime = now + 0.04;
                 }
                 const src = this._audioCtx.createBufferSource();
                 src.buffer = audioBuf;
@@ -4278,7 +4285,7 @@ class Central360 {
         const btn = document.getElementById('streamListenAudioBtn');
         const muteBtn = document.getElementById('streamMuteAudioBtn');
         if (btn) {
-            btn.textContent = 'Audio Stream: OFF';
+            btn.textContent = 'Listen to Audio: OFF';
             btn.className = 'btn btn-sm btn-primary';
         }
         if (muteBtn) muteBtn.style.display = 'none';
@@ -4327,11 +4334,11 @@ class Central360 {
             wrap.style.display = 'block';
             img.src = `/api/stream/video.mjpg?t=${Date.now()}`;
             if (btn) {
-                btn.textContent = 'Video Stream: ON';
+                btn.textContent = 'Watch Video: ON';
                 btn.className = 'btn btn-sm btn-outline';
             }
             if (fsBtn) fsBtn.style.display = 'inline-flex';
-            if (out) out.innerHTML = '<div class="success-box">Video Stream ON — listening on TCP 36003 for live Xbox 360 video frames.</div>';
+            if (out) out.innerHTML = '<div class="success-box">Video preview active — enable Video on your Xbox 360 to see live screen here.</div>';
         }
     }
 
@@ -4344,7 +4351,7 @@ class Central360 {
         if (wrap) wrap.style.display = 'none';
         if (img) img.removeAttribute('src');
         if (btn) {
-            btn.textContent = 'Video Stream: OFF';
+            btn.textContent = 'Watch Video: OFF';
             btn.className = 'btn btn-sm btn-primary';
         }
         if (fsBtn) fsBtn.style.display = 'none';

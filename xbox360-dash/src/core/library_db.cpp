@@ -394,6 +394,19 @@ bool LibraryDb::RecordLaunch(const std::string& id, u64 now_unix) {
     return true;
 }
 
+static int CompareAsciiNoCase(const std::string& a, const std::string& b) {
+    const size_t n = a.size() < b.size() ? a.size() : b.size();
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + 32);
+        if (ca != cb) return (ca < cb) ? -1 : 1;
+    }
+    if (a.size() != b.size()) return (a.size() < b.size()) ? -1 : 1;
+    return 0;
+}
+
 struct ItemComparator {
     const std::vector<LibraryItem>* items;
     std::string mode;
@@ -414,13 +427,11 @@ struct ItemComparator {
                 return ia.size_bytes > ib.size_bytes;
             }
         } else if (mode == "console") {
-            std::string ca = ToLowerAscii(ia.console_name);
-            std::string cb = ToLowerAscii(ib.console_name);
-            if (ca != cb) return ca < cb;
+            int cc = CompareAsciiNoCase(ia.console_name, ib.console_name);
+            if (cc != 0) return cc < 0;
         }
-        std::string ta = ToLowerAscii(ia.title);
-        std::string tb = ToLowerAscii(ib.title);
-        if (ta != tb) return ta < tb;
+        int tc = CompareAsciiNoCase(ia.title, ib.title);
+        if (tc != 0) return tc < 0;
         return ia.id < ib.id;
     }
 };

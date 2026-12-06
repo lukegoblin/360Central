@@ -196,6 +196,10 @@ bool ListDirectory(const std::string& dir_path, std::vector<DirEntry>& out_entri
 // (uses dirent d_type on POSIX/xsdk; drastically faster on FAT32 USB with thousands of ROMs)
 bool ListDirectoryFast(const std::string& dir_path, std::vector<DirEntry>& out_entries, bool fetch_stats = false);
 
+// Ensures XAM XNet is initialized with XNET_STARTUP_BYPASS_SECURITY (0x01) on Xbox 360 xsdk
+// so insecure LAN/HTTP/UDP sockets work on both RGH and retail/ABadAvatar consoles.
+bool EnsureXsdkInsecureSocketsReady(bool force_reinit = false);
+
 // Minimal, zero-dependency JSON helpers (C++03 / VS2010 safe)
 bool ExtractJsonStringField(const std::string& json_text, const char* key, std::string& out_value);
 bool ExtractJsonIntField(const std::string& json_text, const char* key, int& out_value);
