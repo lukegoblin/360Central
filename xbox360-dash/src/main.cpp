@@ -570,7 +570,7 @@ int main(int argc, char** argv) {
     int ftp_boot_retries = 0;
     size_t partial_saved_count = 0;
     bool companion_boot_discovered = false;
-    c360::UiOverlay prev_overlay = ui.CurrentOverlay();
+    c360::OverlayMode prev_overlay = ui.CurrentOverlay();
 
     for (;;) {
         // Check network link every ~2 seconds (120 frames): the instant Ethernet/Wi-Fi connects,
@@ -1573,7 +1573,7 @@ int main(int argc, char** argv) {
         }
 
         // Auto-discover desktop server the first time user opens the PC Companion overlay
-        c360::UiOverlay cur_ov = ui.CurrentOverlay();
+        c360::OverlayMode cur_ov = ui.CurrentOverlay();
         if (cur_ov == c360::OVERLAY_COMPANION && prev_overlay != c360::OVERLAY_COMPANION &&
             !companion_status.connected && discovered_hosts.empty() && c360::IsNetworkOnline()) {
             std::string hint_ip = !settings.companion_host.empty() ? settings.companion_host : stream_cfg.target_ip;
