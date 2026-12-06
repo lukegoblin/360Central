@@ -691,7 +691,8 @@ int main(int argc, char** argv) {
 #ifdef _XBOX
                 XLaunchNewImage(act.item_id.c_str(), 0);
 #else
-                xsdk_launch(act.item_id.c_str(), NULL, 0);
+                std::string kernel_xex = c360::MapDrivePathToKernelDevice(act.item_id);
+                xsdk_launch(kernel_xex.c_str(), NULL, 0);
 #endif
             } else {
                 toast_msg = "Executable not found: " + act.item_id;

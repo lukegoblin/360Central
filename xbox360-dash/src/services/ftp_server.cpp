@@ -33,6 +33,9 @@ static inline void CloseFtpSocket(FtpSocket s) { if (s != INVALID_SOCKET) closes
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef __XSDK__
+#include "xsdk/net.h"
+#endif
 typedef int       FtpSocket;
 typedef socklen_t FtpSockLen;
 static const FtpSocket kInvalidSock = -1;
@@ -641,7 +644,11 @@ void FtpServer::HandleClient(s64 client_sock_raw) {
             sockaddr_in paddr;
             std::memset(&paddr, 0, sizeof(paddr));
             paddr.sin_family = AF_INET;
+#ifdef __XSDK__
+            paddr.sin_addr.s_addr = htonl(INADDR_ANY);
+#else
             paddr.sin_addr.s_addr = ctrl_local.sin_addr.s_addr;
+#endif
             paddr.sin_port = 0; // Ephemeral port
 
             if (bind(ps, reinterpret_cast<sockaddr*>(&paddr), sizeof(paddr)) != 0 ||
@@ -657,6 +664,14 @@ void FtpServer::HandleClient(s64 client_sock_raw) {
 
             u8 ipb[4];
             std::memcpy(ipb, &ctrl_local.sin_addr.s_addr, 4);
+#ifdef __XSDK__
+            if (ipb[0] == 0 && ipb[1] == 0 && ipb[2] == 0 && ipb[3] == 0) {
+                struct in_addr xip;
+                if (xsdk_net_address(&xip) == 0) {
+                    std::memcpy(ipb, &xip.s_addr, 4);
+                }
+            }
+#endif
             if (ipb[0] == 0 && ipb[1] == 0 && ipb[2] == 0 && ipb[3] == 0) {
                 ipb[0] = 127; ipb[1] = 0; ipb[2] = 0; ipb[3] = 1;
             }

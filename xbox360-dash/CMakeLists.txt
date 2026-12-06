@@ -7,7 +7,7 @@ if(NOT XSDK)
         "(see xbox360-dash/BUILD.md or run xbox360-dash/scripts/build_xsdk.sh).")
 endif()
 
-set(C360_XEX_VERSION "0.0.4.0" CACHE STRING "Four-part XEX2 version (major.minor.build.qfe)")
+set(C360_XEX_VERSION "0.0.5.0" CACHE STRING "Four-part XEX2 version (major.minor.build.qfe)")
 
 # Target name must start with a letter so xsdk_add_shaders generates a valid C/C++ #ifndef guard.
 add_executable(c360central

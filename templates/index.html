@@ -526,13 +526,13 @@
                     </div>
 
                     <div class="checks-grid">
-                        <label class="check-label"><input type="checkbox" id="drvInc360Central" checked> 360Central Dashboard (<code>Apps/360Central</code> — auto-downloads/builds <code>360Central.xex</code>)</label>
-                        <label class="check-label"><input type="checkbox" id="drvIncAurora"> Aurora Dashboard (<code>Apps/Aurora</code> — optional fallback)</label>
-                        <label class="check-label"><input type="checkbox" id="drvIncSalvia" checked> Salvia 360 Retro Emulators (<code>Apps/Salvia/roms</code>)</label>
-                        <label class="check-label"><input type="checkbox" id="drvIncludeBios" checked> Salvia 360 BIOS Updater (auto-downloads missing BIOS files)</label>
-                        <label class="check-label"><input type="checkbox" id="drvIncXexMenu" checked> XeXMenu 1.2</label>
-                        <label class="check-label"><input type="checkbox" id="drvSyncCovers" checked> Sync PC covers to drive</label>
-                        <label class="check-label"><input type="checkbox" id="drvAutoMap" checked> Auto-map all 360Central paths</label>
+                        <label class="check-label"><input type="checkbox" id="drvInc360Central" checked><span>360Central Dashboard (<code>Apps/360Central</code> &mdash; auto-downloads/builds <code>360Central.xex</code>)</span></label>
+                        <label class="check-label"><input type="checkbox" id="drvIncAurora"><span>Aurora Dashboard (<code>Apps/Aurora</code> &mdash; optional fallback)</span></label>
+                        <label class="check-label"><input type="checkbox" id="drvIncSalvia" checked><span>Salvia 360 Retro Emulators (<code>Apps/Salvia/roms</code>)</span></label>
+                        <label class="check-label"><input type="checkbox" id="drvIncludeBios" checked><span>Salvia 360 BIOS Updater (auto-downloads missing BIOS files)</span></label>
+                        <label class="check-label"><input type="checkbox" id="drvIncXexMenu" checked><span>XeXMenu 1.2</span></label>
+                        <label class="check-label"><input type="checkbox" id="drvSyncCovers" checked><span>Sync PC covers to drive</span></label>
+                        <label class="check-label"><input type="checkbox" id="drvAutoMap" checked><span>Auto-map all 360Central paths</span></label>
                     </div>
 
                     <!-- Format Drive Toggle (Protected — highlights only when armed) -->
@@ -571,7 +571,7 @@
                                 </div>
                             </div>
                             <div class="checks-grid" style="grid-column: 1 / -1;">
-                                <label class="check-label"><input type="checkbox" id="drvIncNandFlasher"> Simple 360 NAND Flasher (Read-Only v1.5b)</label>
+                                <label class="check-label"><input type="checkbox" id="drvIncNandFlasher"><span>Simple 360 NAND Flasher (Read-Only v1.5b)</span></label>
                             </div>
                             <div class="form-group">
                                 <label for="ovExploit">Exploit .zip</label>
@@ -803,7 +803,7 @@
             </div>
 
             <!-- Card 5: Xbox 360 Network Audio (PC/Mac Bluetooth Bridge) & Video Stream Receiver -->
-            <div class="panel dash-build-panel" style="margin-top: 16px;">
+            <div class="panel dash-build-panel" style="margin-top: 0;">
                 <div class="panel-header-row">
                     <div>
                         <div class="dash-panel-title-row">
@@ -1017,15 +1017,15 @@
                         <input type="password" id="ftpPass" value="xboxftp" placeholder="Password">
                         <input type="text" id="ftpDevice" value="Hdd1" placeholder="Device (Hdd1/Usb0)">
                         <div class="btn-row">
-                            <label class="check-label"><input type="checkbox" id="ftpPassive" checked> Passive</label>
+                            <label class="check-label"><input type="checkbox" id="ftpPassive" checked><span>Passive</span></label>
                             <button type="button" class="btn btn-sm btn-primary" id="ftpConnectBtn">Connect</button>
                         </div>
                     </div>
 
                     <div class="target-options-row">
-                        <label class="check-label"><input type="checkbox" id="optAutoValidate" checked> Auto-extract, convert 360 to GOD &amp; delete invalid files</label>
-                        <label class="check-label"><input type="checkbox" id="optAutoSortAll" checked> Auto-sort "All Consoles" downloads (unspecified &rarr; <code>Downloads</code>)</label>
-                        <label class="check-label"><input type="checkbox" id="optStripSU" checked> Strip <code>$SystemUpdate</code></label>
+                        <label class="check-label"><input type="checkbox" id="optAutoValidate" checked><span>Auto-extract, convert 360 to GOD &amp; delete invalid files</span></label>
+                        <label class="check-label"><input type="checkbox" id="optAutoSortAll" checked><span>Auto-sort "All Consoles" downloads (unspecified &rarr; <code>Downloads</code>)</span></label>
+                        <label class="check-label"><input type="checkbox" id="optStripSU" checked><span>Strip <code>$SystemUpdate</code></span></label>
                         <select id="optCoverSource" class="console-filter" style="min-width: 170px; padding: 5px 10px;">
                             <option value="xboxunity">Covers: XboxUnity</option>
                             <option value="libretro">Covers: Libretro</option>
@@ -1105,7 +1105,7 @@
 
                     <label class="check-label" style="margin-bottom: 10px;">
                         <input type="checkbox" id="aiAutoSortFallback" checked>
-                        Use AI as an Auto-Sort tiebreaker for ambiguous files
+                        <span>Use AI as an Auto-Sort tiebreaker for ambiguous files</span>
                     </label>
 
                     <details class="overrides-details">

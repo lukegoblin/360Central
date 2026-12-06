@@ -5681,6 +5681,7 @@ def build_playable_drive(
             os.path.join(repo_dir, 'cache', 'packages', '360Central-Xbox360-local.zip'),
         ]
         chosen_dash_pkg = next((p for p in dash_candidates if p and os.path.isfile(p)), '')
+        dash_dl_err = ''
         if not chosen_dash_pkg:
             # Check if a compiled 360Central-Xbox360.zip asset is published in GitHub Releases
             try:
@@ -5690,41 +5691,23 @@ def build_playable_drive(
                     sub_frac=0.15,
                     log_line='Checking lukegoblin/360Central releases for 360Central-Xbox360.zip...',
                 )
-                d_url, d_name, d_tag = _fetch_latest_github_asset(
-                    ['lukegoblin/360Central'], asset_hint='360central-xbox360', require_hint=True
+                dl_pkg, dl_tag = download_latest_dashboard_package(
+                    cache_root,
+                    cancel_event=cancel_event,
+                    progress_cb=lambda msg, frac: _emit(
+                        'Downloading 360Central Dashboard...',
+                        msg,
+                        sub_frac=0.2 + 0.55 * frac,
+                        log_line=msg if frac <= 0.1 else None,
+                    ),
                 )
-                cached_dash = os.path.join(cache_root, sanitize_folder_name(f'360central_{d_tag}_{d_name}'))
-                if not os.path.isfile(cached_dash) or os.path.getsize(cached_dash) == 0:
-                    part_dash = cached_dash + '.part'
-                    try:
-                        _emit(
-                            'Downloading 360Central Dashboard...',
-                            f'{d_name} ({d_tag or "latest"})',
-                            sub_frac=0.35,
-                            log_line=f'Downloading {d_name} ({d_tag or "latest"})...',
-                        )
-                        with requests.get(d_url, stream=True, timeout=(15, 60), headers={'User-Agent': '360Central/1.0'}) as resp:
-                            resp.raise_for_status()
-                            with open(part_dash, 'wb') as out_f:
-                                for chunk in resp.iter_content(chunk_size=65536):
-                                    _check_cancel()
-                                    if chunk:
-                                        out_f.write(chunk)
-                        os.replace(part_dash, cached_dash)
-                    except Exception:
-                        try:
-                            if os.path.isfile(part_dash):
-                                os.remove(part_dash)
-                        except OSError:
-                            pass
-                        raise
-                if os.path.isfile(cached_dash):
-                    chosen_dash_pkg = cached_dash
-                    _add_step(f'Downloaded 360Central Dashboard release ({d_tag or d_name})')
+                if dl_pkg and os.path.isfile(dl_pkg):
+                    chosen_dash_pkg = dl_pkg
+                    _add_step(f'Downloaded 360Central Dashboard release ({dl_tag or os.path.basename(dl_pkg)})')
             except InterruptedError:
                 raise
-            except Exception:
-                pass
+            except Exception as dl_exc:
+                dash_dl_err = str(dl_exc)
 
         existing_dash_xex = target.resolve(dash_rel_dir, '360Central.xex')
         if not chosen_dash_pkg and os.path.isfile(existing_dash_xex):
@@ -5810,9 +5793,10 @@ def build_playable_drive(
                 f'Prepared {dash_rel_dir}/ config & themes'
             )
             tc_missing = detect_xdk_toolchain(src_root, pkg_cache_dir=cache_root)
+            dl_note = f"download: {dash_dl_err}; " if dash_dl_err else ""
             _add_warning(
-                f"360Central.xex could not be compiled on this PC yet ({tc_missing.get('note', 'VS2010 + Xbox 360 SDK not detected')}). "
-                f"Install Visual Studio 2010 + Xbox 360 SDK (XDK) so Drive Builder compiles 360Central.xex automatically onto {dash_rel_dir}/, "
+                f"360Central.xex could not be downloaded or compiled locally ({dl_note}{tc_missing.get('note', 'offline')}). "
+                f"Connect to the internet so Drive Builder can auto-download 360Central-Xbox360.zip from GitHub Releases, "
                 f"or select a prebuilt 360Central.xex / .zip override."
             )
 
@@ -6373,6 +6357,77 @@ def detect_xdk_toolchain(repo_root, pkg_cache_dir=''):
     }
 
 
+def download_latest_dashboard_package(cache_dir, cancel_event=None, progress_cb=None):
+    """Download and cache the latest clean-room xsdk 360Central-Xbox360.zip from GitHub Releases,
+    verifying it is a valid ZIP containing an XEX2 360Central.xex binary.
+    Falls back to GitHub's zero-rate-limit /releases/latest/download/ redirect if the API is rate-limited.
+    """
+    os.makedirs(cache_dir, exist_ok=True)
+    direct_fallback = [
+        (
+            'https://github.com/lukegoblin/360Central/releases/latest/download/360Central-Xbox360.zip',
+            '360Central-Xbox360.zip',
+            'latest',
+        )
+    ]
+    d_url, d_name, d_tag = _fetch_latest_github_asset(
+        ['lukegoblin/360Central'],
+        asset_hint='360central-xbox360',
+        direct_urls=direct_fallback,
+        require_hint=True,
+    )
+    cached_dash = os.path.join(cache_dir, sanitize_folder_name(f'360central_{d_tag}_{d_name}'))
+
+    def _is_valid_dash_zip(zpath):
+        if not os.path.isfile(zpath) or os.path.getsize(zpath) < 1024:
+            return False
+        try:
+            with zipfile.ZipFile(zpath, 'r') as zf:
+                for info in zf.infolist():
+                    if info.filename.lower().endswith('360central.xex'):
+                        with zf.open(info, 'r') as xf:
+                            if xf.read(4) == b'XEX2':
+                                return True
+        except Exception:
+            return False
+        return False
+
+    if d_tag != 'latest' and _is_valid_dash_zip(cached_dash):
+        return cached_dash, d_tag
+
+    part_dash = cached_dash + '.part'
+    if progress_cb:
+        progress_cb(f'Downloading {d_name} ({d_tag or "latest"})...', 0.05)
+    try:
+        with requests.get(d_url, stream=True, timeout=(15, 60), headers={'User-Agent': '360Central/1.0'}) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get('Content-Length') or 0)
+            got = 0
+            with open(part_dash, 'wb') as out_f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError('Cancelled by user.')
+                    if chunk:
+                        out_f.write(chunk)
+                        got += len(chunk)
+                        if progress_cb and total > 0:
+                            progress_cb(f'Downloading {d_name} ({got // 1024:,} KB / {total // 1024:,} KB)', min(0.95, got / total))
+        if not _is_valid_dash_zip(part_dash):
+            raise ValueError(f'Downloaded {d_name} did not contain a valid XEX2 360Central.xex')
+        os.replace(part_dash, cached_dash)
+    except BaseException:
+        try:
+            if os.path.isfile(part_dash):
+                os.remove(part_dash)
+        except OSError:
+            pass
+        raise
+
+    if progress_cb:
+        progress_cb(f'Downloaded {d_name} ({d_tag or "latest"})', 1.0)
+    return cached_dash, d_tag
+
+
 def _package_compiled_dashboard_zip(
     xex_path,
     out_zip,
@@ -6406,7 +6461,7 @@ def _package_compiled_dashboard_zip(
     dash_cfg = {
         'schema_version': 1,
         'dashboard_name': '360Central',
-        'dashboard_version': '0.0.4',
+        'dashboard_version': '0.0.5',
         'title_id': xex_meta.get('title_id') or '360C0001',
         'built_at_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         'theme': '360central-dark',
@@ -7255,7 +7310,7 @@ def inspect_aurora_migration(target, repo_root='', pkg_cache_dir='', assets_cach
         'has_txbm': has_txbm,
         'local_dashboard_pkg': tc.get('local_package_path', ''),
         'cached_desktop_covers': cached_covers,
-        'can_replace': bool(has_360central or tc.get('local_package_path')),
+        'can_replace': True,
         'can_restore_aurora': bool(has_backup_bak or has_aurora),
         'safety_guarantee': 'Non-destructive migration: 0 games, 0 ROMs, 0 saves, 0 DLC, and 0 Aurora files will be deleted.',
         'planned_actions': planned_actions,
@@ -7301,24 +7356,11 @@ def replace_aurora_with_360central(
         pkg_path = tc.get('local_package_path', '')
     if not pkg_path:
         try:
-            d_url, d_name, d_tag = _fetch_latest_github_asset(
-                ['lukegoblin/360Central'], asset_hint='360central-xbox360', require_hint=True
-            )
             dl_dir = pkg_cache_dir or os.path.join(tempfile.gettempdir(), '360central_pkg_cache')
-            os.makedirs(dl_dir, exist_ok=True)
-            cached_dash = os.path.join(dl_dir, sanitize_folder_name(f'360central_{d_tag}_{d_name}'))
-            if not os.path.isfile(cached_dash) or os.path.getsize(cached_dash) == 0:
-                part_dash = cached_dash + '.part'
-                with requests.get(d_url, stream=True, timeout=(15, 60), headers={'User-Agent': '360Central/1.0'}) as resp:
-                    resp.raise_for_status()
-                    with open(part_dash, 'wb') as out_f:
-                        for chunk in resp.iter_content(chunk_size=65536):
-                            if chunk:
-                                out_f.write(chunk)
-                os.replace(part_dash, cached_dash)
-            if os.path.isfile(cached_dash):
-                pkg_path = cached_dash
-                steps.append(f'Downloaded 360Central Dashboard release ({d_tag or d_name})')
+            dl_pkg, dl_tag = download_latest_dashboard_package(dl_dir)
+            if dl_pkg and os.path.isfile(dl_pkg):
+                pkg_path = dl_pkg
+                steps.append(f'Downloaded 360Central Dashboard release ({dl_tag or os.path.basename(dl_pkg)})')
         except Exception:
             pass
 

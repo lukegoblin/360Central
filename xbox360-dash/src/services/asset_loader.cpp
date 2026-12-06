@@ -447,6 +447,13 @@ void AsyncAssetScraper::Start(const AssetScraperConfig& cfg) {
 #else
     if (pthread_create(&impl_->thread_handle, NULL, AsyncAssetScraper::ThreadProc, impl_) == 0) {
         impl_->has_thread = true;
+#ifdef __XSDK__
+        HANDLE th = xsdk_pthread_handle(impl_->thread_handle);
+        if (th) {
+            xsdk_thread_place(th, 5);
+            xsdk_thread_set_priority(th, -2, NULL);
+        }
+#endif
     } else {
         impl_->running = false;
     }

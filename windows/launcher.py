@@ -29,7 +29,7 @@ import urllib.request
 import webbrowser
 
 APP_NAME = '360Central'
-APP_VERSION = '0.0.4'
+APP_VERSION = '0.0.5'
 APP_USER_MODEL_ID = '360Central.Desktop.App'
 
 IS_FROZEN = bool(getattr(sys, 'frozen', False))

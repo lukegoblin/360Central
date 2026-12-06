@@ -174,7 +174,8 @@ LaunchResult LaunchLibraryItem(
             std::string ld = SerializeSalviaHandoffJson(payload);
             const void* ld_ptr = (ld.size() <= XSDK_LAUNCH_DATA_MAX_BYTES) ? ld.data() : NULL;
             size_t ld_len = (ld.size() <= XSDK_LAUNCH_DATA_MAX_BYTES) ? ld.size() : 0;
-            xsdk_launch(salvia_xex.c_str(), ld_ptr, ld_len);
+            std::string kernel_salvia = MapDrivePathToKernelDevice(salvia_xex);
+            xsdk_launch(kernel_salvia.c_str(), ld_ptr, ld_len);
         }
 #endif
         return res;
@@ -214,7 +215,7 @@ LaunchResult LaunchLibraryItem(
 #elif defined(__XSDK__)
         if (!dry_run) {
             InvokeXamLaunchTitleEx(kernel_path.c_str(), mount_dir.c_str());
-            xsdk_launch(target.c_str(), NULL, 0);
+            xsdk_launch(kernel_path.c_str(), NULL, 0);
         }
 #endif
         return res;
@@ -235,7 +236,8 @@ LaunchResult LaunchLibraryItem(
             if (!DirExists("HddX:/Compatibility")) {
                 xsdk_log_write("[360Central] Notice: HddX:/Compatibility not detected; OG Xbox title may require hacked compatibility files.");
             }
-            xsdk_launch(target.c_str(), NULL, 0);
+            std::string kernel_og = MapDrivePathToKernelDevice(target);
+            xsdk_launch(kernel_og.c_str(), NULL, 0);
         }
 #endif
         return res;
@@ -250,7 +252,8 @@ LaunchResult LaunchLibraryItem(
     }
 #elif defined(__XSDK__)
     if (!dry_run) {
-        xsdk_launch(target.c_str(), NULL, 0);
+        std::string kernel_xex = MapDrivePathToKernelDevice(target);
+        xsdk_launch(kernel_xex.c_str(), NULL, 0);
     }
 #endif
     return res;

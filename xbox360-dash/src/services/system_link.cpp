@@ -22,7 +22,11 @@ typedef SOCKET c360_sl_sock_t;
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#ifdef __XSDK__
+#include <poll.h>
+#else
 #include <sys/select.h>
+#endif
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -263,6 +267,13 @@ bool DiscoverXlinkKaiEngine(
         return false;
     }
 
+#ifdef __XSDK__
+    struct pollfd pfd;
+    pfd.fd = sock;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int ready = poll(&pfd, 1, timeout_ms);
+#else
     fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(sock, &rfds);
@@ -271,6 +282,7 @@ bool DiscoverXlinkKaiEngine(
     tv.tv_usec = (timeout_ms % 1000) * 1000;
 
     int ready = select(static_cast<int>(sock) + 1, &rfds, NULL, NULL, &tv);
+#endif
     if (ready <= 0) {
         C360_SL_CLOSESOCK(sock);
         return false;

@@ -10,7 +10,7 @@ REPO_ROOT="$(cd "$DASH_DIR/.." && pwd)"
 XSDK_ROOT="${XSDK_ROOT:-$HOME/xsdk}"
 XSDK_TOOLCHAIN="${XSDK_TOOLCHAIN:-$HOME/xsdk-gcc}"
 BUILD_DIR="${BUILD_DIR:-$DASH_DIR/build-xsdk}"
-VERSION_STR="${VERSION_STR:-0.0.4}"
+VERSION_STR="${VERSION_STR:-0.0.5}"
 OUT_ZIP="${OUT_ZIP:-$REPO_ROOT/dist/360Central-Xbox360.zip}"
 CACHE_COPY="${CACHE_COPY:-$REPO_ROOT/cache/packages/360Central-Xbox360-local.zip}"
 SKIP_PACKAGE=0
@@ -46,10 +46,10 @@ if [[ ! -f "$XSDK_ROOT/build/libxsdk.a" ]]; then
     exit 1
 fi
 
-# Convert tag/version like v0.0.4 or 0.0.4-beta into four-part XEX2 version a.b.c.0
+# Convert tag/version like v0.0.5 or 0.0.5-beta into four-part XEX2 version a.b.c.0
 CLEAN_VER="$(echo "$VERSION_STR" | sed -E 's/^v//; s/[^0-9.].*$//')"
-IFS='.' read -r V1 V2 V3 V4 <<< "${CLEAN_VER:-0.0.4}"
-XEX_VER="${V1:-0}.${V2:-0}.${V3:-4}.${V4:-0}"
+IFS='.' read -r V1 V2 V3 V4 <<< "${CLEAN_VER:-0.0.5}"
+XEX_VER="${V1:-0}.${V2:-0}.${V3:-5}.${V4:-0}"
 
 GENERATOR="Ninja"
 if ! command -v ninja >/dev/null 2>&1; then

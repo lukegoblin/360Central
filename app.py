@@ -4469,8 +4469,16 @@ def api_dashboard_deploy():
         tc = x360.detect_xdk_toolchain(BASE_DIR, pkg_cache_dir=PKG_CACHE_DIR)
         pkg_path = tc.get('local_package_path', '')
     if not pkg_path:
+        try:
+            dl_pkg, _ = x360.download_latest_dashboard_package(PKG_CACHE_DIR)
+            pkg_path = dl_pkg or ''
+        except Exception as dl_err:
+            return jsonify({
+                'error': f'Could not auto-download 360Central-Xbox360.zip ({dl_err}). Check internet access or pick a local .zip / .xex file.'
+            }), 400
+    if not pkg_path:
         return jsonify({
-            'error': 'No built 360Central-Xbox360.zip found. Compile 360Central.xex first or select a prebuilt .zip / .xex file.'
+            'error': 'No 360Central-Xbox360.zip available. Check internet access or select a local .zip / .xex file.'
         }), 400
 
     drive_root = clean_user_path(data.get('drive_root', ''))
@@ -4589,7 +4597,7 @@ def _companion_status_summary():
 
 COMPANION_MGR = comp_mod.CompanionManager(
     state_file=os.path.join(DATA_DIR, 'companion.json'),
-    app_version='1.0.0',
+    app_version='0.0.5',
     status_provider=_companion_status_summary,
 )
 

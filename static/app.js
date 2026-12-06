@@ -4055,6 +4055,18 @@ class Central360 {
                 el.innerHTML = html;
                 el.style.display = drives.length > 0 ? 'flex' : 'none';
             });
+            const drvInp = document.getElementById('drvPath');
+            if (drvInp && !drvInp.value.trim() && drives.length > 0) {
+                const activeLocal = (this.targetSettings?.local_path || '').trim().toLowerCase();
+                const match = activeLocal
+                    ? drives.find(d => (d.path || '').trim().toLowerCase() === activeLocal)
+                    : null;
+                if (match) {
+                    drvInp.value = match.path;
+                } else if (drives.length === 1) {
+                    drvInp.value = drives[0].path;
+                }
+            }
         } catch (err) {
             console.error('Failed to detect removable drives:', err);
         }

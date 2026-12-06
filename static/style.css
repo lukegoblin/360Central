@@ -46,7 +46,7 @@ code {
     background: var(--bg-tertiary);
     padding: 1px 5px;
     border-radius: 4px;
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
 }
 
 /* Header & Workspace Tab Navigation */
@@ -1547,23 +1547,29 @@ code {
     align-items: start;
 }
 
-.builder-grid .panel {
+.builder-grid .panel,
+.builder-pane .panel {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 14px;
+    margin-bottom: 0;
+}
+
+.builder-pane .panel > .panel-header-row,
+.builder-pane .panel > .sub-card {
     margin-bottom: 0;
 }
 
 .two-col {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 10px;
+    gap: 12px;
 }
 
 .form-group {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
     min-width: 0;
 }
 
@@ -1586,17 +1592,30 @@ code {
 
 .checks-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-    gap: 6px;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 10px 18px;
+    padding: 4px 2px;
 }
 
 .check-label {
     display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 0.8rem;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 0.82rem;
+    line-height: 1.45;
     color: var(--text-secondary);
     cursor: pointer;
+    min-width: 0;
+}
+
+.check-label input[type="checkbox"] {
+    flex-shrink: 0;
+    margin-top: 3px;
+}
+
+.check-label > span {
+    min-width: 0;
+    overflow-wrap: break-word;
 }
 
 .format-toggle-box {
