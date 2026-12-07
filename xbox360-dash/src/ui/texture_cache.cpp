@@ -194,7 +194,7 @@ TextureCache::TextureCache()
 #else
     :
 #endif
-      max_budget_bytes_(32 * 1024 * 1024),
+      max_budget_bytes_(36 * 1024 * 1024),
       current_bytes_(0),
       frame_counter_(0),
       loads_this_frame_(0),
@@ -529,10 +529,10 @@ TextureHandle TextureCache::GetOrLoadCover(const LibraryItem& item) {
 
     if (pthread_mutex_trylock(&decoder_->lock) == 0) {
         if (decoder_->queued_ids.find(item.id) == decoder_->queued_ids.end()) {
-            // Keep pending queue tightly bounded so freshly visible items jump ahead of scrolled-past covers
+            // Keep pending queue tightly bounded and LIFO-prioritized so visible covers decode FIRST!
             while (decoder_->pending.size() >= 18) {
-                decoder_->queued_ids.erase(decoder_->pending.front().item_id);
-                decoder_->pending.pop_front();
+                decoder_->queued_ids.erase(decoder_->pending.back().item_id);
+                decoder_->pending.pop_back();
             }
             AsyncDecoder::Job job;
             job.item_id = item.id;
@@ -541,7 +541,7 @@ TextureHandle TextureCache::GetOrLoadCover(const LibraryItem& item) {
             job.has_embedded_icon = item.has_embedded_icon;
             job.is_xbox_cover = (item.category == CAT_XBOX360 || item.category == CAT_XBLA || item.category == CAT_XBOX_OG);
             decoder_->queued_ids.insert(item.id);
-            decoder_->pending.push_back(job);
+            decoder_->pending.push_front(job);
         }
         pthread_mutex_unlock(&decoder_->lock);
     }

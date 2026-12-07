@@ -118,6 +118,7 @@ bool LoadStreamConfig(const std::string& dash_dir, StreamBridgeConfig& out_cfg) 
 
     ExtractJsonBoolField(text, "audio_enabled", out_cfg.audio_enabled);
     ExtractJsonBoolField(text, "video_enabled", out_cfg.video_enabled);
+    ExtractJsonBoolField(text, "audio_surround", out_cfg.audio_surround);
     ExtractJsonBoolField(text, "guide_home_branding", out_cfg.guide_home_branding);
     ExtractJsonStringField(text, "target_ip", out_cfg.target_ip);
     ExtractJsonIntField(text, "audio_port", out_cfg.audio_port);
@@ -142,6 +143,7 @@ bool SaveStreamConfig(const std::string& dash_dir, const StreamBridgeConfig& cfg
     out << "  \"schema_version\": 1,\n";
     out << "  \"audio_enabled\": " << (cfg.audio_enabled ? "true" : "false") << ",\n";
     out << "  \"video_enabled\": " << (cfg.video_enabled ? "true" : "false") << ",\n";
+    out << "  \"audio_surround\": " << (cfg.audio_surround ? "true" : "false") << ",\n";
     out << "  \"guide_home_branding\": " << (cfg.guide_home_branding ? "true" : "false") << ",\n";
     out << "  \"target_ip\": \"" << EscapeJsonString(cfg.target_ip) << "\",\n";
     out << "  \"audio_port\": " << (cfg.audio_port > 0 ? cfg.audio_port : kStreamDefaultAudioUdpPort) << ",\n";
@@ -157,6 +159,98 @@ std::string FindResidentPluginPath(const std::string& dash_dir) {
     std::string cand = JoinPath(dash_dir, "360CentralPlugin.xex");
     if (FileExists(cand)) return cand;
     return "";
+}
+
+bool IsResidentPluginLoaded() {
+#ifdef __XSDK__
+    HANDLE h_mod = 0;
+    if (XexGetModuleHandle("360CentralPlugin.xex", &h_mod) == 0 && h_mod != 0) return true;
+    if (XexGetModuleHandle("c360plugin.xex", &h_mod) == 0 && h_mod != 0) return true;
+    return false;
+#else
+    return false;
+#endif
+}
+
+bool EnsureResidentPluginLoaded(const std::string& dash_dir, std::string* out_status) {
+#ifdef __XSDK__
+    if (IsResidentPluginLoaded()) {
+        if (out_status) *out_status = "360CentralPlugin.xex already active in memory";
+        return true;
+    }
+    std::string ppath = FindResidentPluginPath(dash_dir);
+    if (ppath.empty()) {
+        if (out_status) *out_status = "360CentralPlugin.xex not found in Apps/360Central";
+        return false;
+    }
+
+    // Translate drive path (Usb0:/..., Hdd1:/...) to kernel NT device path with backslashes
+    std::string kpath = ppath;
+    for (size_t i = 0; i < kpath.size(); ++i) {
+        if (kpath[i] == '/') kpath[i] = '\\';
+    }
+    std::string lo = ToLowerAscii(kpath);
+    if (lo.compare(0, 5, "usb0:") == 0) {
+        kpath = "\\Device\\Mass0" + kpath.substr(5);
+    } else if (lo.compare(0, 5, "usb1:") == 0) {
+        kpath = "\\Device\\Mass1" + kpath.substr(5);
+    } else if (lo.compare(0, 5, "usb2:") == 0) {
+        kpath = "\\Device\\Mass2" + kpath.substr(5);
+    } else if (lo.compare(0, 5, "hdd1:") == 0) {
+        kpath = "\\Device\\Harddisk0\\Partition1" + kpath.substr(5);
+    } else if (lo.compare(0, 6, "intmu:") == 0) {
+        kpath = "\\Device\\BuiltInMuSfc" + kpath.substr(6);
+    }
+
+    HANDLE krnl = 0;
+    if (XexGetModuleHandle("xboxkrnl.exe", &krnl) != 0 || krnl == 0) {
+        if (out_status) *out_status = "xboxkrnl.exe handle unavailable";
+        return false;
+    }
+    void* proc = NULL;
+    if (!NT_SUCCESS(XexGetProcedureAddress(krnl, 0x199u, &proc)) || proc == NULL) {
+        if (out_status) *out_status = "XexLoadImage ordinal 0x199 unavailable";
+        return false;
+    }
+
+    typedef NTSTATUS (*PFN_XexLoadImage)(const char* path, uint32_t flags, uint32_t min_ver, HANDLE* out_mod);
+    PFN_XexLoadImage fn_load = reinterpret_cast<PFN_XexLoadImage>(proc);
+
+    // Temporarily elevate current thread process-type byte (KTHREAD + 0x73) to 2 (system)
+    // per xsdk docs/GUIDE.md ("Loading one from a title") so the DLL stays resident across titles!
+    uint32_t kpcr = 0;
+    __asm__ volatile("mr %0, 13" : "=r"(kpcr));
+    uint8_t* proc_type_ptr = NULL;
+    uint8_t saved_proc_type = 0;
+    if (kpcr != 0 && MmIsAddressValid(reinterpret_cast<const void*>(static_cast<uintptr_t>(kpcr + 0x100u)))) {
+        uint32_t kthread = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(kpcr + 0x100u));
+        if (kthread != 0 && MmIsAddressValid(reinterpret_cast<const void*>(static_cast<uintptr_t>(kthread + 0x73u)))) {
+            proc_type_ptr = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(kthread + 0x73u));
+            saved_proc_type = *proc_type_ptr;
+            *proc_type_ptr = 2u;
+        }
+    }
+
+    HANDLE loaded_mod = 0;
+    NTSTATUS st = fn_load(kpath.c_str(), 8u, 0u, &loaded_mod);
+
+    if (proc_type_ptr != NULL) {
+        *proc_type_ptr = saved_proc_type;
+    }
+
+    if (NT_SUCCESS(st) || IsResidentPluginLoaded()) {
+        if (out_status) *out_status = "In-game audio & video plugin loaded into system memory!";
+        return true;
+    }
+    char errbuf[96];
+    C360_SNPRINTF(errbuf, sizeof(errbuf), "XexLoadImage returned 0x%08X (enable plugin2 in launch.ini)", static_cast<unsigned>(st));
+    if (out_status) *out_status = errbuf;
+    return false;
+#else
+    (void)dash_dir;
+    if (out_status) *out_status = "Host build";
+    return false;
+#endif
 }
 
 int PatchUtf16GuideHomeBuffer(u8* buffer, size_t byte_len, bool big_endian_utf16) {
@@ -769,7 +863,7 @@ bool StreamBridgeClient::SendAudioPcmFrame(
     u8 channels,
     bool is_test_tone
 ) {
-    if (!pcm_s16le || sample_frames == 0 || (channels != 1 && channels != 2)) return false;
+    if (!pcm_s16le || sample_frames == 0 || (channels != 1 && channels != 2 && channels != 6)) return false;
     if (!EnsureAudioSocket()) return false;
 
     size_t pcm_bytes = static_cast<size_t>(sample_frames) * static_cast<size_t>(channels) * 2;
@@ -777,7 +871,8 @@ bool StreamBridgeClient::SendAudioPcmFrame(
 
     std::vector<u8> pkt(16 + pcm_bytes);
     std::memcpy(&pkt[0], "C360A1", 6);
-    WriteU16LE(&pkt[6], is_test_tone ? 1 : 0);
+    u16 flags = (is_test_tone ? 1u : 0u) | (channels == 6 ? 2u : 0u);
+    WriteU16LE(&pkt[6], flags);
     WriteU32LE(&pkt[8], ++audio_seq_);
     WriteU16LE(&pkt[12], static_cast<u16>(sample_rate / 10));
     pkt[14] = channels;
@@ -905,9 +1000,10 @@ bool StreamBridgeClient::SendTestToneBurst(int duration_ms) {
     if (duration_ms > 1500) duration_ms = 1500;
 
     const u32 sr = 48000;
-    const u16 chunk_frames = 256;
+    const u8 ch = cfg_.audio_surround ? 6 : 2;
+    const u16 chunk_frames = cfg_.audio_surround ? 64 : 128;
     const int total_frames = (static_cast<int>(sr) * duration_ms) / 1000;
-    std::vector<short> buf(chunk_frames * 2);
+    std::vector<short> buf(static_cast<size_t>(chunk_frames) * static_cast<size_t>(ch));
 
     const double pi2 = 6.283185307179586;
     int sent_ok = 0;
@@ -916,28 +1012,47 @@ bool StreamBridgeClient::SendTestToneBurst(int duration_ms) {
             int idx = base + static_cast<int>(i);
             double t = static_cast<double>(idx) / static_cast<double>(sr);
             double frac = static_cast<double>(idx) / static_cast<double>(total_frames);
-            // Pleasant two-step stereo chime (A4/E5 -> E5/A5) unmistakable on headphones & OBS
-            double f_left  = (frac < 0.45) ? 440.0 : 659.25;
-            double f_right = (frac < 0.45) ? 659.25 : 880.0;
             double env = 1.0;
             if (idx < 600) env = static_cast<double>(idx) / 600.0;
             if (idx > total_frames - 1800) env = static_cast<double>(total_frames - idx) / 1800.0;
             if (env < 0.0) env = 0.0;
-            double left  = std::sin(pi2 * f_left  * t) * 11000.0 * env;
-            double right = std::sin(pi2 * f_right * t) * 11000.0 * env;
-            buf[i * 2]     = static_cast<short>(left);
-            buf[i * 2 + 1] = static_cast<short>(right);
+
+            if (ch == 6) {
+                // 5.1 Surround test sweep: FL -> FC -> FR -> BR -> BL + subtle 90Hz LFE warmth
+                double tone = std::sin(pi2 * (frac < 0.5 ? 440.0 : 659.25) * t) * 11000.0 * env;
+                double lfe  = std::sin(pi2 * 90.0 * t) * 5200.0 * env;
+                double fl = (frac < 0.35) ? tone : (tone * 0.25);
+                double fc = (frac >= 0.18 && frac < 0.55) ? tone : (tone * 0.15);
+                double fr = (frac >= 0.35 && frac < 0.72) ? tone : (tone * 0.25);
+                double br = (frac >= 0.55 && frac < 0.88) ? tone : (tone * 0.15);
+                double bl = (frac >= 0.70) ? tone : (tone * 0.15);
+                buf[i * 6 + 0] = static_cast<short>(fl);
+                buf[i * 6 + 1] = static_cast<short>(fr);
+                buf[i * 6 + 2] = static_cast<short>(fc);
+                buf[i * 6 + 3] = static_cast<short>(lfe);
+                buf[i * 6 + 4] = static_cast<short>(bl);
+                buf[i * 6 + 5] = static_cast<short>(br);
+            } else {
+                // Pleasant two-step stereo chime (A4/E5 -> E5/A5) unmistakable on headphones & OBS
+                double f_left  = (frac < 0.45) ? 440.0 : 659.25;
+                double f_right = (frac < 0.45) ? 659.25 : 880.0;
+                double left  = std::sin(pi2 * f_left  * t) * 11000.0 * env;
+                double right = std::sin(pi2 * f_right * t) * 11000.0 * env;
+                buf[i * 2]     = static_cast<short>(left);
+                buf[i * 2 + 1] = static_cast<short>(right);
+            }
         }
-        if (SendAudioPcmFrame(&buf[0], chunk_frames, sr, 2, true)) {
+        if (SendAudioPcmFrame(&buf[0], chunk_frames, sr, ch, true)) {
             ++sent_ok;
         }
-        // Pace at ~4ms per 5.33ms chunk so the chime plays smoothly over Bluetooth without bursting
+        // Pace smoothly so the chime plays cleanly over Bluetooth/5.1 without bursting
+        int sleep_ms = (ch == 6) ? 1 : 2;
 #if defined(_XBOX) || defined(_WIN32)
-        Sleep(4);
+        Sleep(static_cast<DWORD>(sleep_ms));
 #elif defined(__XSDK__)
-        xsdk_thread_sleep(4);
+        xsdk_thread_sleep(static_cast<uint32_t>(sleep_ms));
 #else
-        usleep(4000);
+        usleep(static_cast<useconds_t>(sleep_ms * 1000));
 #endif
     }
     return sent_ok > 0;

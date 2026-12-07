@@ -602,6 +602,13 @@ void AsyncAssetScraper::WorkerLoop(AsyncAssetScraper::Impl* impl) {
             continue;
         }
 
+        if (!next_item.cover_path.empty() && FileExists(next_item.cover_path)) {
+            impl->Lock();
+            impl->busy = false;
+            impl->Unlock();
+            continue;
+        }
+
         std::string saved_path;
         std::string err_msg;
         bool ok = AsyncAssetScraper::ScrapeSingleCover(cfg_copy, next_item, saved_path, &err_msg);
@@ -710,7 +717,7 @@ void AsyncAssetScraper::Stop() {
 
 bool AsyncAssetScraper::RequestCover(const LibraryItem& item) {
     if (!impl_->running) return false;
-    if (!item.cover_path.empty() && FileExists(item.cover_path)) return false;
+    if (!item.cover_path.empty()) return false;
     if (item.category == CAT_HOMEBREW) return false;
 
     impl_->Lock();
@@ -730,7 +737,7 @@ bool AsyncAssetScraper::RequestCover(const LibraryItem& item) {
 
 bool AsyncAssetScraper::PrioritizeCover(const LibraryItem& item) {
     if (!impl_->running) return false;
-    if (!item.cover_path.empty() && FileExists(item.cover_path)) return false;
+    if (!item.cover_path.empty()) return false;
     if (item.category == CAT_HOMEBREW) return false;
 
     impl_->Lock();

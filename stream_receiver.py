@@ -10,11 +10,13 @@ Pure Python standard library (zero native PortAudio/PyAudio build dependencies):
     and serves them as an MJPEG multipart stream for live viewing in the Desktop App.
 """
 
+import array
 import collections
 import math
 import queue
 import socket
 import struct
+import sys
 import threading
 import time
 
@@ -30,42 +32,55 @@ CODEC_RGB565 = 2
 CODEC_BMP = 3
 
 
+_RGB565_BGR_LUT = None
+
+
+def _get_rgb565_bgr_lut():
+    """Precompute 65536-entry RGB565 -> 3-byte BGR24 table once (~10x faster than per-pixel Python math)."""
+    global _RGB565_BGR_LUT
+    if _RGB565_BGR_LUT is None:
+        _RGB565_BGR_LUT = tuple(
+            bytes((
+                ((px & 0x1F) * 255) // 31,
+                (((px >> 5) & 0x3F) * 255) // 63,
+                (((px >> 11) & 0x1F) * 255) // 31,
+            ))
+            for px in range(65536)
+        )
+    return _RGB565_BGR_LUT
+
+
 def _rgb565_to_bmp(width, height, rgb565_bytes):
-    """Convert a raw little-endian RGB565 frame into an uncompressed 24-bit BMP (zero external deps)."""
+    """Convert a raw little-endian RGB565 frame into an uncompressed 24-bit BMP at C-speed (zero external deps)."""
     expected = width * height * 2
     if width <= 0 or height <= 0 or len(rgb565_bytes) < expected:
         return b""
+    lut = _get_rgb565_bgr_lut()
+    px_arr = array.array("H")
+    px_arr.frombytes(rgb565_bytes[:expected])
+    if sys.byteorder != "little":
+        px_arr.byteswap()
+
     row_stride = (width * 3 + 3) & ~3
     pad = b"\x00" * (row_stride - width * 3)
-    pixel_rows = bytearray()
+    lut_get = lut.__getitem__
+    join_b = b"".join
+    rows = []
     # BMP stores rows bottom-to-top, BGR order
     for y in range(height - 1, -1, -1):
-        row_off = y * width * 2
-        row = bytearray(width * 3)
-        dst = 0
-        for x in range(width):
-            lo = rgb565_bytes[row_off + x * 2]
-            hi = rgb565_bytes[row_off + x * 2 + 1]
-            px = lo | (hi << 8)
-            r = ((px >> 11) & 0x1F) * 255 // 31
-            g = ((px >> 5) & 0x3F) * 255 // 63
-            b = (px & 0x1F) * 255 // 31
-            row[dst] = b
-            row[dst + 1] = g
-            row[dst + 2] = r
-            dst += 3
-        pixel_rows.extend(row)
-        if pad:
-            pixel_rows.extend(pad)
+        start = y * width
+        row_b = join_b(map(lut_get, px_arr[start:start + width]))
+        rows.append(row_b + pad if pad else row_b)
+    pixel_data = join_b(rows)
 
-    img_size = len(pixel_rows)
+    img_size = len(pixel_data)
     file_size = 54 + img_size
     bmp_header = struct.pack(
         "<2sIHHI", b"BM", file_size, 0, 0, 54
     ) + struct.pack(
         "<IiiHHIIiiII", 40, width, height, 1, 24, 0, img_size, 2835, 2835, 0, 0
     )
-    return bytes(bmp_header) + bytes(pixel_rows)
+    return bmp_header + pixel_data
 
 
 def _build_standby_bmp(width=640, height=360):
@@ -101,9 +116,35 @@ def get_standby_bmp_bytes():
 
 
 def build_streaming_wav_header(sample_rate=48000, channels=2, bits_per_sample=16):
-    """Build a standard 44-byte RIFF/WAVE header with streaming indeterminate data length for OBS/VLC/FFmpeg."""
-    byte_rate = int(sample_rate) * int(channels) * (int(bits_per_sample) // 8)
-    block_align = int(channels) * (int(bits_per_sample) // 8)
+    """Build a streaming RIFF/WAVE header (44-byte PCM for 1/2ch, 68-byte WAVE_FORMAT_EXTENSIBLE for 5.1 6ch)."""
+    sr = int(sample_rate)
+    ch = int(channels)
+    bps = int(bits_per_sample)
+    byte_rate = sr * ch * (bps // 8)
+    block_align = ch * (bps // 8)
+    if ch == 6:
+        # WAVE_FORMAT_EXTENSIBLE with 5.1 speaker mask (FL|FR|FC|LFE|BL|BR = 0x3F) for OBS/VLC/FFmpeg
+        ks_pcm_guid = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+        return struct.pack(
+            "<4sI4s4sIHHIIHHHHI16s4sI",
+            b"RIFF",
+            0xFFFFFFFF,
+            b"WAVE",
+            b"fmt ",
+            40,
+            0xFFFE,
+            ch,
+            sr,
+            byte_rate,
+            block_align,
+            bps,
+            22,
+            bps,
+            0x0000003F,
+            ks_pcm_guid,
+            b"data",
+            0xFFFFFFFF,
+        )
     return struct.pack(
         "<4sI4s4sIHHIIHH4sI",
         b"RIFF",
@@ -112,14 +153,69 @@ def build_streaming_wav_header(sample_rate=48000, channels=2, bits_per_sample=16
         b"fmt ",
         16,
         1,
-        int(channels),
-        int(sample_rate),
+        ch,
+        sr,
         byte_rate,
         block_align,
-        int(bits_per_sample),
+        bps,
         b"data",
         0xFFFFFFFF,
     )
+
+
+def convert_pcm_channels(pcm_bytes, src_ch, dst_ch):
+    """Convert interleaved 16-bit s16le PCM between 1/2/6 channels without glitches."""
+    src_ch = int(src_ch or 2)
+    dst_ch = int(dst_ch or 2)
+    if src_ch == dst_ch or not pcm_bytes:
+        return pcm_bytes
+    samples = array.array("h")
+    usable = len(pcm_bytes) - (len(pcm_bytes) % (src_ch * 2))
+    if usable <= 0:
+        return b""
+    samples.frombytes(pcm_bytes[:usable])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    n_frames = len(samples) // src_ch
+    out = array.array("h", [0]) * (n_frames * dst_ch)
+
+    if src_ch == 6 and dst_ch == 2:
+        # ITU-R BS.775 stereo downmix with gentle LFE warmth
+        for i in range(n_frames):
+            base = i * 6
+            fl, fr, fc, lfe, bl, br = (
+                samples[base], samples[base + 1], samples[base + 2],
+                samples[base + 3], samples[base + 4], samples[base + 5],
+            )
+            fc_m = (fc * 181) >> 8
+            lfe_m = (lfe * 96) >> 8
+            l = fl + fc_m + lfe_m + ((bl * 181) >> 8)
+            r = fr + fc_m + lfe_m + ((br * 181) >> 8)
+            out[i * 2] = 32767 if l > 32767 else (-32767 if l < -32767 else l)
+            out[i * 2 + 1] = 32767 if r > 32767 else (-32767 if r < -32767 else r)
+    elif src_ch == 2 and dst_ch == 6:
+        # Route stereo cleanly to Front-Left / Front-Right of 5.1 bed
+        for i in range(n_frames):
+            out[i * 6] = samples[i * 2]
+            out[i * 6 + 1] = samples[i * 2 + 1]
+    elif src_ch == 1 and dst_ch == 2:
+        for i in range(n_frames):
+            s = samples[i]
+            out[i * 2] = s
+            out[i * 2 + 1] = s
+    elif src_ch == 1 and dst_ch == 6:
+        for i in range(n_frames):
+            s = samples[i]
+            out[i * 6] = s
+            out[i * 6 + 1] = s
+            out[i * 6 + 2] = s
+    else:
+        for i in range(n_frames):
+            out[i * dst_ch] = samples[i * src_ch]
+
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
 
 
 def _compute_pcm_rms_level(pcm_bytes):
@@ -334,19 +430,23 @@ class StreamReceiverManager:
                 continue
 
             _flags, seq, sr_div10, channels, bits = struct.unpack_from("<HIHBB", data, 6)
-            if bits != 16 or channels not in (1, 2):
+            if bits != 16 or channels not in (1, 2, 6):
                 continue
             pcm = data[16:]
             if len(pcm) < 4:
                 continue
-            # Ensure whole stereo/mono 16-bit samples
+            # Ensure whole 1ch/2ch/6ch 16-bit samples
             frame_align = channels * 2
             rem = len(pcm) % frame_align
             if rem:
                 pcm = pcm[:-rem]
+            if not pcm:
+                continue
 
             now = time.time()
             level = _compute_pcm_rms_level(pcm)
+            sr_hz = max(8000, int(sr_div10) * 10)
+            pkt_item = (sr_hz, int(channels), pcm)
 
             with self._lock:
                 # Reset rate window and sequence baseline after an idle gap or sender restart
@@ -358,7 +458,7 @@ class StreamReceiverManager:
                 self._audio_bytes += len(pcm)
                 self._audio_last_rx = now
                 self._audio_source_ip = addr[0]
-                self._audio_sample_rate = max(8000, int(sr_div10) * 10)
+                self._audio_sample_rate = sr_hz
                 self._audio_channels = int(channels)
                 self._audio_level = level
                 self._audio_rate_window.append((now, len(pcm)))
@@ -371,15 +471,15 @@ class StreamReceiverManager:
 
             for q in subs:
                 try:
-                    q.put_nowait(pcm)
+                    q.put_nowait(pkt_item)
                 except queue.Full:
-                    # Drop oldest packet to keep Bluetooth latency strictly bounded
+                    # Drop oldest packet to keep Bluetooth / 5.1 latency strictly bounded
                     try:
                         q.get_nowait()
                     except queue.Empty:
                         pass
                     try:
-                        q.put_nowait(pcm)
+                        q.put_nowait(pkt_item)
                     except queue.Full:
                         pass
 
@@ -455,53 +555,83 @@ class StreamReceiverManager:
             except OSError:
                 pass
 
-    def iter_audio_pcm_chunks(self):
-        """Generator yielding live s16le PCM chunks for HTTP streaming to WebAudio.
-        Immediately flushes a tiny 5ms silent frame so fetch() resolves headers instantly without stalling.
-        """
-        q = queue.Queue(maxsize=32)
+    def iter_audio_pcm_chunks(self, target_channels=2):
+        """Generator yielding fixed-channel s16le PCM chunks (normalizes 1/2/6ch cleanly)."""
+        dst_ch = int(target_channels) if int(target_channels or 0) in (1, 2, 6) else 2
+        q = queue.Queue(maxsize=48)
         with self._lock:
             self._audio_subscribers.add(q)
-        silence_keepalive = b"\x00" * (256 * 2 * 2)
+            stop_ev = self._stop
+        silence_keepalive = b"\x00" * (256 * dst_ch * 2)
         try:
             yield silence_keepalive
-            while not self._stop.is_set():
+            while not stop_ev.is_set():
                 try:
-                    chunk = q.get(timeout=0.4)
+                    item = q.get(timeout=0.4)
                 except queue.Empty:
                     if not self.is_running():
                         break
                     yield silence_keepalive
                     continue
-                if chunk is None:
+                if item is None:
                     break
-                yield chunk
+                _sr, src_ch, pcm = item
+                yield convert_pcm_channels(pcm, src_ch, dst_ch)
         finally:
             with self._lock:
                 self._audio_subscribers.discard(q)
 
-    def iter_audio_wav_stream(self):
-        """Continuous real-time 48kHz 16-bit stereo WAV HTTP stream for OBS Media Source / VLC / FFmpeg."""
-        q = queue.Queue(maxsize=48)
+    def iter_audio_framed_chunks(self):
+        """Channel-tagged PCM stream (<HHI: sample_rate_div10, channels, payload_bytes + s16le PCM).
+        Allows WebAudio to seamlessly switch between Stereo (2ch) and 5.1 Surround (6ch) live with zero static!
+        """
+        q = queue.Queue(maxsize=64)
+        with self._lock:
+            self._audio_subscribers.add(q)
+            stop_ev = self._stop
+        silence_pcm = b"\x00" * (256 * 2 * 2)
+        silence_frame = struct.pack("<HHI", 4800, 2, len(silence_pcm)) + silence_pcm
+        try:
+            yield silence_frame
+            while not stop_ev.is_set():
+                try:
+                    item = q.get(timeout=0.35)
+                except queue.Empty:
+                    if not self.is_running():
+                        break
+                    yield silence_frame
+                    continue
+                if item is None:
+                    break
+                sr_hz, ch, pcm = item
+                yield struct.pack("<HHI", max(800, int(sr_hz) // 10), int(ch), len(pcm)) + pcm
+        finally:
+            with self._lock:
+                self._audio_subscribers.discard(q)
+
+    def iter_audio_wav_stream(self, target_channels=None):
+        """Continuous real-time 48kHz 16-bit Stereo or 5.1 Surround WAV HTTP stream for OBS/VLC/FFmpeg."""
+        q = queue.Queue(maxsize=64)
         with self._lock:
             sr = int(self._audio_sample_rate or 48000)
-            ch = int(self._audio_channels or 2)
+            ch = int(target_channels) if target_channels in (1, 2, 6) else int(self._audio_channels or 2)
             self._audio_subscribers.add(q)
+            stop_ev = self._stop
         silence_idle = b"\x00" * (max(1, sr // 10) * ch * 2)
-        stop_ev = self._stop
         try:
             yield build_streaming_wav_header(sample_rate=sr, channels=ch, bits_per_sample=16)
             while not stop_ev.is_set():
                 try:
-                    chunk = q.get(timeout=0.12)
+                    item = q.get(timeout=0.12)
                 except queue.Empty:
                     if not self.is_running():
                         break
                     yield silence_idle
                     continue
-                if chunk is None:
+                if item is None:
                     break
-                yield chunk
+                _sr, src_ch, pcm = item
+                yield convert_pcm_channels(pcm, src_ch, ch)
         finally:
             with self._lock:
                 self._audio_subscribers.discard(q)
@@ -571,6 +701,8 @@ class StreamReceiverManager:
                 "audio_source_ip": self._audio_source_ip if audio_active else "",
                 "audio_sample_rate": self._audio_sample_rate,
                 "audio_channels": self._audio_channels,
+                "audio_surround": (self._audio_channels == 6),
+                "audio_layout": "5.1 Surround" if self._audio_channels == 6 else ("Mono" if self._audio_channels == 1 else "Stereo"),
                 "audio_packets": self._audio_packets,
                 "audio_dropped": self._audio_dropped,
                 "audio_kbps": audio_kbps if audio_active else 0.0,

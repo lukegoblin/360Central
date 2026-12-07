@@ -87,10 +87,20 @@ if [[ ! -f "$XEX_OUT" ]]; then
 fi
 ls -lh "$XEX_OUT"
 
+PLUGIN_OUT="$BUILD_DIR/360CentralPlugin.xex"
+PLUGIN_ARGS=()
+if [[ -f "$PLUGIN_OUT" ]]; then
+    ls -lh "$PLUGIN_OUT"
+    PLUGIN_ARGS=(--plugin "$PLUGIN_OUT")
+else
+    echo "WARNING: 360CentralPlugin.xex not found at $PLUGIN_OUT" >&2
+fi
+
 if [[ "$SKIP_PACKAGE" -eq 0 ]]; then
     echo "==> Packaging 360Central-Xbox360.zip"
     python3 "$DASH_DIR/scripts/package_dash.py" \
         --xex "$XEX_OUT" \
+        "${PLUGIN_ARGS[@]}" \
         --out "$OUT_ZIP" \
         --cache-copy "$CACHE_COPY" \
         --version "$VERSION_STR"

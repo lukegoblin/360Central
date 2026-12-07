@@ -4050,9 +4050,10 @@ class Central360 {
                 vu.style.width = `${pct}%`;
             }
 
+            const audioLayout = st.audio_layout || (st.audio_channels === 6 ? '5.1 Surround' : 'Stereo');
             const chips = [
                 `<span class="badge badge-accent">Your PC IP: ${this.escapeHtml(st.host_ip || '127.0.0.1')}</span>`,
-                `<span class="badge ${st.audio_active ? 'badge-accent' : 'badge-guest'}">Audio: ${st.audio_active ? `Receiving (${st.audio_kbps} kbps)` : 'Waiting for Xbox'}</span>`,
+                `<span class="badge ${st.audio_active ? 'badge-accent' : 'badge-guest'}">Audio: ${st.audio_active ? `${this.escapeHtml(audioLayout)} (${st.audio_kbps} kbps)` : 'Waiting for Xbox'}</span>`,
                 `<span class="badge ${st.video_active ? 'badge-accent' : 'badge-guest'}">Video: ${st.video_active ? `${st.video_width}x${st.video_height} @ ${st.video_fps}fps` : 'Waiting for Xbox'}</span>`,
             ];
             box.innerHTML = `
@@ -4310,6 +4311,21 @@ class Central360 {
             }
             await this._audioCtx.resume();
             if (!this._audioStarting || !this._audioCtx) return;
+
+            const audioMode = document.getElementById('streamAudioModeSelect')?.value || 'auto';
+            let discrete51 = false;
+            try {
+                const maxCh = this._audioCtx.destination?.maxChannelCount || 2;
+                if (maxCh >= 6 && audioMode !== 'stereo') {
+                    this._audioCtx.destination.channelCount = 6;
+                    this._audioCtx.destination.channelCountMode = 'explicit';
+                    this._audioCtx.destination.channelInterpretation = 'discrete';
+                    discrete51 = true;
+                }
+            } catch (_) {
+                discrete51 = false;
+            }
+
             this._audioGain = this._audioCtx.createGain();
             const vol = Number(document.getElementById('streamVolumeSlider')?.value ?? 90) / 100;
             this._audioGain.gain.value = this._audioMuted ? 0 : vol;
@@ -4324,45 +4340,100 @@ class Central360 {
                 btn.className = 'btn btn-sm btn-outline';
             }
             if (muteBtn) muteBtn.style.display = 'inline-flex';
-            if (out) out.innerHTML = '<div class="success-box">Listening for Xbox 360 audio — sound will play through your PC speakers or Bluetooth headphones.</div>';
+            if (out) {
+                const modeMsg = discrete51
+                    ? 'True 5.1 Surround Sound active (6 discrete channels)'
+                    : 'Spatial Virtual Surround + Stereo active (optimized for headphones & speakers)';
+                out.innerHTML = `<div class="success-box">Listening for Xbox 360 game &amp; dashboard audio — ${modeMsg}.</div>`;
+            }
 
-            const resp = await fetch('/api/stream/audio.pcm', { signal: this._audioAbort.signal });
+            const resp = await fetch('/api/stream/audio.pcm?framed=1', { signal: this._audioAbort.signal });
             if (!resp.ok || !resp.body) throw new Error('Audio stream unavailable');
-            const sr = Number(resp.headers.get('X-Audio-Sample-Rate') || 48000);
-            const ch = Number(resp.headers.get('X-Audio-Channels') || 2);
             const reader = resp.body.getReader();
             let nextPlayTime = this._audioCtx.currentTime + 0.04;
             let carry = new Uint8Array(0);
-            const frameBytes = ch * 2;
 
             while (this._audioPlayActive && this._audioCtx) {
                 const { value, done } = await reader.read();
                 if (done || !value || !this._audioPlayActive || !this._audioCtx) break;
-                let merged = new Uint8Array(carry.length + value.length);
+                const merged = new Uint8Array(carry.length + value.length);
                 merged.set(carry, 0);
                 merged.set(value, carry.length);
-                const usable = merged.length - (merged.length % frameBytes);
-                carry = merged.slice(usable);
-                if (usable < frameBytes) continue;
+                let off = 0;
+                const dv = new DataView(merged.buffer, merged.byteOffset, merged.byteLength);
+                const liveMode = document.getElementById('streamAudioModeSelect')?.value || 'auto';
 
-                const frames = usable / frameBytes;
-                const audioBuf = this._audioCtx.createBuffer(ch, frames, sr);
-                const dv = new DataView(merged.buffer, merged.byteOffset, usable);
-                for (let c = 0; c < ch; c++) {
-                    const outCh = audioBuf.getChannelData(c);
-                    for (let i = 0; i < frames; i++) {
-                        outCh[i] = dv.getInt16((i * ch + c) * 2, true) / 32768.0;
+                while (off + 8 <= merged.byteLength) {
+                    const sr = Math.max(8000, dv.getUint16(off, true) * 10);
+                    const srcCh = dv.getUint16(off + 2, true) || 2;
+                    const plen = dv.getUint32(off + 4, true);
+                    if (plen === 0 || plen > 65536) {
+                        off = merged.byteLength;
+                        break;
                     }
+                    if (off + 8 + plen > merged.byteLength) break;
+
+                    const frames = Math.floor(plen / (srcCh * 2));
+                    if (frames > 0) {
+                        const use6ch = (srcCh === 6 && discrete51 && liveMode !== 'stereo');
+                        const outCh = use6ch ? 6 : 2;
+                        const audioBuf = this._audioCtx.createBuffer(outCh, frames, sr);
+                        const base = off + 8;
+
+                        if (srcCh === 6 && use6ch) {
+                            // Discrete 5.1 Surround Sound (FL, FR, FC, LFE, BL, BR)
+                            for (let c = 0; c < 6; c++) {
+                                const chData = audioBuf.getChannelData(c);
+                                for (let i = 0; i < frames; i++) {
+                                    chData[i] = dv.getInt16(base + (i * 6 + c) * 2, true) / 32768.0;
+                                }
+                            }
+                        } else if (srcCh === 6) {
+                            // Spatial Virtual Surround downmix (ITU-R BS.775 + cross-ear rear spatial width + LFE warmth)
+                            const outL = audioBuf.getChannelData(0);
+                            const outR = audioBuf.getChannelData(1);
+                            const spatial = (liveMode !== 'stereo');
+                            for (let i = 0; i < frames; i++) {
+                                const b = base + i * 12;
+                                const fl  = dv.getInt16(b,      true) / 32768.0;
+                                const fr  = dv.getInt16(b + 2,  true) / 32768.0;
+                                const fc  = dv.getInt16(b + 4,  true) / 32768.0;
+                                const lfe = dv.getInt16(b + 6,  true) / 32768.0;
+                                const bl  = dv.getInt16(b + 8,  true) / 32768.0;
+                                const br  = dv.getInt16(b + 10, true) / 32768.0;
+                                const center = fc * 0.707 + lfe * 0.38;
+                                if (spatial) {
+                                    outL[i] = Math.tanh(fl + center + bl * 0.78 - br * 0.14);
+                                    outR[i] = Math.tanh(fr + center + br * 0.78 - bl * 0.14);
+                                } else {
+                                    outL[i] = Math.tanh(fl + center + bl * 0.707);
+                                    outR[i] = Math.tanh(fr + center + br * 0.707);
+                                }
+                            }
+                        } else {
+                            const outL = audioBuf.getChannelData(0);
+                            const outR = audioBuf.getChannelData(1);
+                            for (let i = 0; i < frames; i++) {
+                                const s0 = dv.getInt16(base + (i * srcCh) * 2, true) / 32768.0;
+                                const s1 = srcCh >= 2 ? dv.getInt16(base + (i * srcCh + 1) * 2, true) / 32768.0 : s0;
+                                outL[i] = s0;
+                                outR[i] = s1;
+                            }
+                        }
+
+                        const now = this._audioCtx.currentTime;
+                        if (nextPlayTime < now + 0.015 || nextPlayTime > now + 0.35) {
+                            nextPlayTime = now + 0.04;
+                        }
+                        const src = this._audioCtx.createBufferSource();
+                        src.buffer = audioBuf;
+                        src.connect(this._audioGain);
+                        src.start(nextPlayTime);
+                        nextPlayTime += audioBuf.duration;
+                    }
+                    off += 8 + plen;
                 }
-                const now = this._audioCtx.currentTime;
-                if (nextPlayTime < now + 0.015 || nextPlayTime > now + 0.45) {
-                    nextPlayTime = now + 0.04;
-                }
-                const src = this._audioCtx.createBufferSource();
-                src.buffer = audioBuf;
-                src.connect(this._audioGain);
-                src.start(nextPlayTime);
-                nextPlayTime += audioBuf.duration;
+                carry = merged.slice(off);
             }
         } catch (err) {
             if (err.name !== 'AbortError' && this._audioPlayActive && out) {

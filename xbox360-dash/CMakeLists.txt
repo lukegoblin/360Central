@@ -97,3 +97,29 @@ add_custom_command(TARGET c360central POST_BUILD
         "$<TARGET_FILE_DIR:c360central>/360Central.xex"
     VERBATIM
 )
+
+# Clean-room resident DashLaunch system plugin (360CentralPlugin.xex):
+# Stays loaded across all games for 5.1 surround/stereo game audio + live video streaming + Guide branding.
+# Base 0x91580000 sits in the verified empty gap (0x91429000-0x91680000) on retail kernel 17559.
+add_library(c360plugin OBJECT
+    "${CMAKE_CURRENT_SOURCE_DIR}/../xbox360-plugin/src/plugin_xsdk.c"
+)
+target_compile_options(c360plugin PRIVATE
+    -O2
+    -Wall
+    -Wextra
+    -fno-builtin
+)
+xsdk_add_plugin(c360plugin BASE 0x91580000)
+
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/360CentralPlugin.xex"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_CURRENT_BINARY_DIR}/c360plugin.xex"
+        "${CMAKE_CURRENT_BINARY_DIR}/360CentralPlugin.xex"
+    DEPENDS c360plugin_xex
+    VERBATIM
+)
+add_custom_target(c360central_plugin ALL
+    DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/360CentralPlugin.xex"
+)

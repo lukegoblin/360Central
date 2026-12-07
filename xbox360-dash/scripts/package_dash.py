@@ -138,6 +138,7 @@ def package_dashboard(
         "schema_version": 1,
         "audio_enabled": False,
         "video_enabled": False,
+        "audio_surround": True,
         "guide_home_branding": True,
         "target_ip": "",
         "audio_port": 36002,

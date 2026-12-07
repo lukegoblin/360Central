@@ -5128,7 +5128,7 @@ def _companion_status_summary():
 
 COMPANION_MGR = comp_mod.CompanionManager(
     state_file=os.path.join(DATA_DIR, 'companion.json'),
-    app_version='0.0.12',
+    app_version='0.0.13',
     status_provider=_companion_status_summary,
 )
 
@@ -5994,37 +5994,72 @@ def obs_browser_source_page():
             const AC = window.AudioContext || window.webkitAudioContext;
             try {{ ctx = new AC({{ sampleRate: 48000, latencyHint: 'interactive' }}); }} catch (_) {{ ctx = new AC(); }}
             try {{ await ctx.resume(); }} catch (_) {{}}
-            const resp = await fetch('/obs/audio.pcm?t=' + Date.now());
+            try {{
+              if (ctx.destination && ctx.destination.maxChannelCount >= 6) {{
+                ctx.destination.channelCount = 6;
+                ctx.destination.channelCountMode = 'explicit';
+                ctx.destination.channelInterpretation = 'discrete';
+              }}
+            }} catch (_) {{}}
+            const resp = await fetch('/obs/audio.pcm?framed=1&t=' + Date.now());
             if (!resp.ok || !resp.body) throw new Error('stream unavailable');
-            const sr = Number(resp.headers.get('X-Audio-Sample-Rate') || 48000);
-            const ch = Number(resp.headers.get('X-Audio-Channels') || 2);
             const reader = resp.body.getReader();
             let nextTime = ctx.currentTime + 0.04;
             let carry = new Uint8Array(0);
-            const frameBytes = ch * 2;
+            const hwCh = (ctx.destination && ctx.destination.channelCount >= 6) ? 6 : 2;
             while (active) {{
               const {{ value, done }} = await reader.read();
               if (done || !value) break;
               const merged = new Uint8Array(carry.length + value.length);
               merged.set(carry, 0);
               merged.set(value, carry.length);
-              const usable = merged.length - (merged.length % frameBytes);
-              carry = merged.slice(usable);
-              if (usable < frameBytes) continue;
-              const frames = usable / frameBytes;
-              const buf = ctx.createBuffer(ch, frames, sr);
-              const dv = new DataView(merged.buffer, merged.byteOffset, usable);
-              for (let c = 0; c < ch; c++) {{
-                const out = buf.getChannelData(c);
-                for (let i = 0; i < frames; i++) out[i] = dv.getInt16((i * ch + c) * 2, true) / 32768.0;
+              let off = 0;
+              const dv = new DataView(merged.buffer, merged.byteOffset, merged.byteLength);
+              while (off + 8 <= merged.byteLength) {{
+                const sr = Math.max(8000, dv.getUint16(off, true) * 10);
+                const srcCh = dv.getUint16(off + 2, true) || 2;
+                const plen = dv.getUint32(off + 4, true);
+                if (plen === 0 || plen > 65536) {{ off = merged.byteLength; break; }}
+                if (off + 8 + plen > merged.byteLength) break;
+                const frames = Math.floor(plen / (srcCh * 2));
+                if (frames > 0) {{
+                  const outCh = (srcCh === 6 && hwCh >= 6) ? 6 : 2;
+                  const buf = ctx.createBuffer(outCh, frames, sr);
+                  const base = off + 8;
+                  if (srcCh === 6 && outCh === 6) {{
+                    for (let c = 0; c < 6; c++) {{
+                      const chArr = buf.getChannelData(c);
+                      for (let i = 0; i < frames; i++) chArr[i] = dv.getInt16(base + (i * 6 + c) * 2, true) / 32768.0;
+                    }}
+                  }} else if (srcCh === 6 && outCh === 2) {{
+                    const oL = buf.getChannelData(0), oR = buf.getChannelData(1);
+                    for (let i = 0; i < frames; i++) {{
+                      const b = base + i * 12;
+                      const fl = dv.getInt16(b, true) / 32768.0, fr = dv.getInt16(b + 2, true) / 32768.0;
+                      const fc = dv.getInt16(b + 4, true) / 32768.0, lfe = dv.getInt16(b + 6, true) / 32768.0;
+                      const bl = dv.getInt16(b + 8, true) / 32768.0, br = dv.getInt16(b + 10, true) / 32768.0;
+                      oL[i] = Math.tanh(fl + fc * 0.707 + lfe * 0.38 + bl * 0.78 - br * 0.14);
+                      oR[i] = Math.tanh(fr + fc * 0.707 + lfe * 0.38 + br * 0.78 - bl * 0.14);
+                    }}
+                  }} else {{
+                    const oL = buf.getChannelData(0), oR = buf.getChannelData(1);
+                    for (let i = 0; i < frames; i++) {{
+                      const s0 = dv.getInt16(base + (i * srcCh) * 2, true) / 32768.0;
+                      const s1 = srcCh >= 2 ? dv.getInt16(base + (i * srcCh + 1) * 2, true) / 32768.0 : s0;
+                      oL[i] = s0; oR[i] = s1;
+                    }}
+                  }}
+                  const now = ctx.currentTime;
+                  if (nextTime < now + 0.015 || nextTime > now + 0.25) nextTime = now + 0.04;
+                  const src = ctx.createBufferSource();
+                  src.buffer = buf;
+                  src.connect(ctx.destination);
+                  src.start(nextTime);
+                  nextTime += buf.duration;
+                }}
+                off += 8 + plen;
               }}
-              const now = ctx.currentTime;
-              if (nextTime < now + 0.015 || nextTime > now + 0.2) nextTime = now + 0.035;
-              const src = ctx.createBufferSource();
-              src.buffer = buf;
-              src.connect(ctx.destination);
-              src.start(nextTime);
-              nextTime += buf.duration;
+              carry = merged.slice(off);
             }}
           }} catch (_) {{
             await new Promise(r => setTimeout(r, 1500));
@@ -6058,13 +6093,16 @@ def obs_video_mjpg():
 
 @app.route('/obs/audio.wav', methods=['GET'])
 def obs_audio_wav():
-    """Continuous 48kHz 16-bit stereo WAV HTTP stream for OBS Studio Media Source / FFmpeg / VLC."""
+    """Continuous 48kHz 16-bit Stereo or 5.1 Surround WAV HTTP stream for OBS Studio Media Source / FFmpeg / VLC."""
     if not _obs_access_allowed():
         return jsonify({'error': 'OBS Source is disabled in 360Central Desktop App'}), 403
     if not STREAM_RX.is_running():
         STREAM_RX.start()
+    req_ch = request.args.get('channels', type=int)
+    if req_ch not in (1, 2, 6):
+        req_ch = None
     return Response(
-        stream_with_context(STREAM_RX.iter_audio_wav_stream()),
+        stream_with_context(STREAM_RX.iter_audio_wav_stream(target_channels=req_ch)),
         mimetype='audio/wav',
         headers={'Cache-Control': 'no-store, no-cache', 'Access-Control-Allow-Origin': '*'},
     )
@@ -6072,20 +6110,23 @@ def obs_audio_wav():
 
 @app.route('/obs/audio.pcm', methods=['GET'])
 def obs_audio_pcm():
-    """Raw 48kHz 16-bit stereo PCM stream consumed by /obs/stream Browser Source."""
+    """Live 48kHz 16-bit PCM stream (supports ?framed=1 for dynamic Stereo/5.1 Surround switching)."""
     if not _obs_access_allowed():
         return jsonify({'error': 'OBS Source is disabled in 360Central Desktop App'}), 403
     if not STREAM_RX.is_running():
         STREAM_RX.start()
     st = STREAM_RX.get_status()
+    framed = str(request.args.get('framed', '0')).lower() in ('1', 'true', 'yes')
+    gen = STREAM_RX.iter_audio_framed_chunks() if framed else STREAM_RX.iter_audio_pcm_chunks(target_channels=2)
     return Response(
-        stream_with_context(STREAM_RX.iter_audio_pcm_chunks()),
+        stream_with_context(gen),
         mimetype='application/octet-stream',
         headers={
             'Cache-Control': 'no-store, no-cache',
             'Access-Control-Allow-Origin': '*',
             'X-Audio-Sample-Rate': str(st['audio_sample_rate']),
             'X-Audio-Channels': str(st['audio_channels']),
+            'X-Audio-Framed': '1' if framed else '0',
         },
     )
 
@@ -6144,19 +6185,23 @@ def api_stream_toggle():
 
 @app.route('/api/stream/audio.pcm', methods=['GET'])
 def api_stream_audio_pcm():
-    """Live 48 kHz 16-bit stereo PCM stream for Desktop WebAudio Bluetooth playback."""
+    """Live 48 kHz 16-bit Stereo / 5.1 Surround PCM stream for Desktop WebAudio playback."""
     auth_err = require_session()
     if auth_err:
         return auth_err
     if not STREAM_RX.is_running():
         STREAM_RX.start()
+    st = STREAM_RX.get_status()
+    framed = str(request.args.get('framed', '0')).lower() in ('1', 'true', 'yes')
+    gen = STREAM_RX.iter_audio_framed_chunks() if framed else STREAM_RX.iter_audio_pcm_chunks(target_channels=2)
     return Response(
-        stream_with_context(STREAM_RX.iter_audio_pcm_chunks()),
+        stream_with_context(gen),
         mimetype='application/octet-stream',
         headers={
             'Cache-Control': 'no-store, no-cache',
-            'X-Audio-Sample-Rate': str(STREAM_RX.get_status()['audio_sample_rate']),
-            'X-Audio-Channels': str(STREAM_RX.get_status()['audio_channels']),
+            'X-Audio-Sample-Rate': str(st['audio_sample_rate']),
+            'X-Audio-Channels': str(st['audio_channels']),
+            'X-Audio-Framed': '1' if framed else '0',
         },
     )
 

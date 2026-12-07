@@ -495,6 +495,14 @@
                     <button type="button" class="btn btn-sm btn-outline" id="streamObsToggleBtn">OBS Studio: OFF</button>
                     <button type="button" class="btn btn-sm btn-outline" id="streamMuteAudioBtn" style="display: none;">Mute</button>
                     <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--text-secondary);">
+                        Output
+                        <select id="streamAudioModeSelect" class="select-input" style="width:auto; min-width:138px; padding:4px 8px; font-size:0.8rem;">
+                            <option value="auto" selected>Auto (5.1 / Spatial)</option>
+                            <option value="5.1">5.1 Surround (6ch)</option>
+                            <option value="stereo">Stereo (2ch)</option>
+                        </select>
+                    </label>
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--text-secondary);">
                         Volume
                         <input type="range" id="streamVolumeSlider" min="0" max="100" value="90" style="width:96px;">
                     </label>

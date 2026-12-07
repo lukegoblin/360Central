@@ -159,7 +159,7 @@ jobs:
           PATH="$HOME/xsdk-gcc/bin:$PATH" ./xbox360-dash/scripts/build_xsdk.sh \
             --xsdk-root "$HOME/xsdk" \
             --xsdk-toolchain "$HOME/xsdk-gcc" \
-            --version "0.0.12" \
+            --version "0.0.13" \
             --out dist/360Central-Xbox360.zip \
             --cache-copy "" 2>&1 | tee /tmp/xsdk_build.log
           rc=${PIPESTATUS[0]}
@@ -172,5 +172,6 @@ jobs:
 
       - name: Verify XEX2 binary & ZIP contents
         run: |
-          ls -lh xbox360-dash/build-xsdk/360Central.xex dist/360Central-Xbox360.zip
+          ls -lh xbox360-dash/build-xsdk/360Central.xex xbox360-dash/build-xsdk/360CentralPlugin.xex dist/360Central-Xbox360.zip
+          python3 -c "import zipfile; z=zipfile.ZipFile('dist/360Central-Xbox360.zip'); names=z.namelist(); print('\n'.join(names)); assert 'Apps/360Central/360Central.xex' in names and 'Apps/360Central/360CentralPlugin.xex' in names"
           python3 -c "import zipfile; z=zipfile.ZipFile('dist/360Central-Xbox360.zip'); print('\n'.join(z.namelist())); assert 'Apps/360Central/360Central.xex' in z.namelist()"

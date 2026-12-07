@@ -31,13 +31,13 @@ public:
     ~TextureCache();
 
 #ifdef _XBOX
-    void Init(IDirect3DDevice9* device, size_t max_budget_bytes = 24 * 1024 * 1024);
+    void Init(IDirect3DDevice9* device, size_t max_budget_bytes = 36 * 1024 * 1024);
     TextureHandle GetOrLoadCover(const LibraryItem& item);
 #elif defined(__XSDK__)
-    void Init(size_t max_budget_bytes = 24 * 1024 * 1024);
+    void Init(size_t max_budget_bytes = 36 * 1024 * 1024);
     TextureHandle GetOrLoadCover(const LibraryItem& item);
 #else
-    void Init(size_t max_budget_bytes = 24 * 1024 * 1024);
+    void Init(size_t max_budget_bytes = 36 * 1024 * 1024);
     bool SimulateLoadCover(const LibraryItem& item);
 #endif
 

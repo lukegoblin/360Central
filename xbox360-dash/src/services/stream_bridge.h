@@ -23,6 +23,7 @@ static const u8 kStreamVideoCodecBmp    = 3;
 struct StreamBridgeConfig {
     bool audio_enabled;
     bool video_enabled;
+    bool audio_surround;      // true = 5.1 Surround Sound (6ch), false = Stereo (2ch)
     bool guide_home_branding; // Patch Xbox Guide "Xbox Home" -> "360Central Home"
     std::string target_ip;
     int audio_port;
@@ -34,6 +35,7 @@ struct StreamBridgeConfig {
     StreamBridgeConfig()
         : audio_enabled(false),
           video_enabled(false),
+          audio_surround(true),
           guide_home_branding(true),
           audio_port(kStreamDefaultAudioUdpPort),
           video_port(kStreamDefaultVideoTcpPort),
@@ -48,6 +50,10 @@ bool SaveStreamConfig(const std::string& dash_dir, const StreamBridgeConfig& cfg
 
 // Checks whether the resident DashLaunch plugin (360CentralPlugin.xex) is present on disk
 std::string FindResidentPluginPath(const std::string& dash_dir);
+// Returns true if 360CentralPlugin.xex is currently loaded and resident in system memory
+bool IsResidentPluginLoaded();
+// Dynamically loads 360CentralPlugin.xex into system memory (survives game launches!) if not already loaded
+bool EnsureResidentPluginLoaded(const std::string& dash_dir, std::string* out_status = NULL);
 
 // Portable UTF-16LE/BE Guide HUD string patcher ("Xbox Home" -> "360Central Home" / "360 Home")
 // Used directly on console boot and unit-tested on host.

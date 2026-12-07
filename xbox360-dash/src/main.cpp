@@ -275,7 +275,7 @@ static bool EnsureFirstBootConsoleBackup(
     std::ostringstream os;
     os << "# 360Central Seamless First-Boot Console Snapshot\n";
     os << "# Generated automatically without interrupting dashboard launch.\n";
-    os << "dashboard_version = 0.0.12\n";
+    os << "dashboard_version = 0.0.13\n";
     os << "cpu_temp_c = " << telemetry.cpu_temp_c << "\n";
     os << "gpu_temp_c = " << telemetry.gpu_temp_c << "\n";
     os << "edram_temp_c = " << telemetry.edram_temp_c << "\n";
@@ -430,6 +430,158 @@ struct AsyncBootCompanionProbe {
         return false;
     }
 };
+
+// Background SMC hardware temperature + LAN IP poller (eliminates 5-second main-thread I2C stutters!)
+struct AsyncTelemetryPoller {
+    pthread_mutex_t lock;
+    pthread_t thread_handle;
+    bool has_thread;
+    volatile bool stop_requested;
+    bool has_update;
+    c360::SmcHardwareMonitor* monitor;
+    c360::HardwareTelemetry latest;
+
+    AsyncTelemetryPoller()
+        : has_thread(false), stop_requested(false), has_update(false), monitor(NULL) {
+        pthread_mutex_init(&lock, NULL);
+    }
+
+    ~AsyncTelemetryPoller() {
+        Stop();
+        pthread_mutex_destroy(&lock);
+    }
+
+    void Start(c360::SmcHardwareMonitor* mon, const c360::HardwareTelemetry& initial) {
+        if (has_thread || !mon) return;
+        monitor = mon;
+        latest = initial;
+        stop_requested = false;
+        if (pthread_create(&thread_handle, NULL, ThreadProc, this) == 0) {
+            has_thread = true;
+            HANDLE th = xsdk_pthread_handle(thread_handle);
+            if (th) {
+                xsdk_thread_place(th, 4);
+                xsdk_thread_set_priority(th, -2, NULL);
+            }
+        }
+    }
+
+    void Stop() {
+        stop_requested = true;
+        if (has_thread) {
+            pthread_join(thread_handle, NULL);
+            has_thread = false;
+        }
+    }
+
+    static void* ThreadProc(void* param) {
+        AsyncTelemetryPoller* self = reinterpret_cast<AsyncTelemetryPoller*>(param);
+        for (int waited_ms = 0; !self->stop_requested; ) {
+            xsdk_thread_sleep(200);
+            waited_ms += 200;
+            if (waited_ms < 5000) continue;
+            waited_ms = 0;
+            if (self->monitor && !self->stop_requested) {
+                c360::HardwareTelemetry sample = self->monitor->Poll();
+                pthread_mutex_lock(&self->lock);
+                self->latest = sample;
+                self->has_update = true;
+                pthread_mutex_unlock(&self->lock);
+            }
+        }
+        return NULL;
+    }
+
+    bool TakeIfUpdated(c360::HardwareTelemetry& out) {
+        if (!has_thread) return false;
+        if (pthread_mutex_trylock(&lock) != 0) return false;
+        bool got = has_update;
+        if (got) {
+            out = latest;
+            has_update = false;
+        }
+        pthread_mutex_unlock(&lock);
+        return got;
+    }
+};
+
+// Background library.db JSON serializer & atomic writer (eliminates 300-1200ms USB flash freezes!)
+struct AsyncLibraryDbSaver {
+    pthread_mutex_t lock;
+    pthread_t thread_handle;
+    bool has_thread;
+    volatile bool stop_requested;
+    bool has_job;
+    std::string pending_path;
+    c360::LibraryDb pending_snap;
+
+    AsyncLibraryDbSaver()
+        : has_thread(false), stop_requested(false), has_job(false) {
+        pthread_mutex_init(&lock, NULL);
+    }
+
+    ~AsyncLibraryDbSaver() {
+        Stop();
+        pthread_mutex_destroy(&lock);
+    }
+
+    void Start() {
+        if (has_thread) return;
+        stop_requested = false;
+        if (pthread_create(&thread_handle, NULL, ThreadProc, this) == 0) {
+            has_thread = true;
+            HANDLE th = xsdk_pthread_handle(thread_handle);
+            if (th) {
+                xsdk_thread_place(th, 4);
+                xsdk_thread_set_priority(th, -2, NULL);
+            }
+        }
+    }
+
+    void RequestSave(const c360::LibraryDb& db, const std::string& path) {
+        if (!has_thread) Start();
+        if (!has_thread) {
+            db.Save(path);
+            return;
+        }
+        if (pthread_mutex_trylock(&lock) != 0) return;
+        pending_snap = db;
+        pending_path = path;
+        has_job = true;
+        pthread_mutex_unlock(&lock);
+    }
+
+    void Stop() {
+        stop_requested = true;
+        if (has_thread) {
+            pthread_join(thread_handle, NULL);
+            has_thread = false;
+        }
+    }
+
+    static void* ThreadProc(void* param) {
+        AsyncLibraryDbSaver* self = reinterpret_cast<AsyncLibraryDbSaver*>(param);
+        while (!self->stop_requested || self->has_job) {
+            std::string path;
+            c360::LibraryDb snap;
+            bool got = false;
+            pthread_mutex_lock(&self->lock);
+            if (self->has_job) {
+                path = self->pending_path;
+                snap = self->pending_snap;
+                self->has_job = false;
+                got = true;
+            }
+            pthread_mutex_unlock(&self->lock);
+            if (got && !path.empty()) {
+                snap.Save(path);
+            } else if (!self->stop_requested) {
+                xsdk_thread_sleep(100);
+            }
+        }
+        return NULL;
+    }
+};
 #endif
 
 } // namespace
@@ -538,9 +690,14 @@ int main(int argc, char** argv) {
     scraper_cfg.enabled = settings.auto_scrape_covers;
     asset_scraper.Start(scraper_cfg);
 
-    // 5. Instant boot from cached library.db (< 2s DoD), then scan storage cleanly before cover downloads
+    // 5. Instant boot from cached library.db (< 2s DoD):
+    //    If cached games already exist (e.g. exiting a game!), defer background USB rescan by ~4s so
+    //    visible cover textures get 100% of USB bandwidth first with ZERO exit lag!
     library.Load(db_path);
-    scanner.Start(drives, txbm_cfg, consoles, &settings.custom_scan_paths);
+    bool deferred_boot_scan = !library.Items().empty();
+    if (!deferred_boot_scan) {
+        scanner.Start(drives, txbm_cfg, consoles, &settings.custom_scan_paths);
+    }
 
     std::vector<c360::InstalledTitleUpdate> active_tus;
     std::vector<c360::InstalledDlcItem> active_dlcs;
@@ -597,6 +754,9 @@ int main(int argc, char** argv) {
     }
     bool stream_plugin_present = !c360::FindResidentPluginPath(dash_dir).empty();
     bool stream_plugin2_reg = (c360::ToLowerAscii(launch_ini.GetPlugin(2)).find("360centralplugin.xex") != std::string::npos);
+    if (stream_plugin_present && (stream_cfg.audio_enabled || stream_cfg.video_enabled || stream_cfg.guide_home_branding)) {
+        c360::EnsureResidentPluginLoaded(dash_dir);
+    }
 
 #ifdef _XBOX
     if (!InitD3D9()) {
@@ -706,13 +866,23 @@ int main(int argc, char** argv) {
     bool library_db_dirty = false;
     unsigned int last_db_save_frame = 0;
     unsigned int last_partial_merge_frame = 0;
+    unsigned int frames_since_nav = 120;
     bool companion_boot_started = false;
 #ifdef __XSDK__
     AsyncBootCompanionProbe boot_comp_probe;
+    AsyncTelemetryPoller async_telem;
+    async_telem.Start(&hw_monitor, telemetry);
+    AsyncLibraryDbSaver async_db_saver;
+    async_db_saver.Start();
 #endif
     c360::OverlayMode prev_overlay = ui.CurrentOverlay();
 
     for (;;) {
+        // Start deferred background rescan ~4s after boot once exit cover textures have settled
+        if (deferred_boot_scan && loop_frame >= 240u && frames_since_nav >= 30u) {
+            deferred_boot_scan = false;
+            scanner.Start(drives, txbm_cfg, consoles, &settings.custom_scan_paths);
+        }
         // Check network link every ~2 seconds (120 frames): the instant Ethernet/Wi-Fi connects,
         // auto-start FTP + Bluetooth controller listener and immediately download all missing covers!
         if ((loop_frame % 120) == 0) {
@@ -736,7 +906,7 @@ int main(int argc, char** argv) {
                     asset_scraper.ResetFailed();
                     asset_scraper.EnqueueMissingCovers(library.Items(), 64);
                     const c360::LibraryItem* cur_cov = ui.FocusedItem(library);
-                    if (cur_cov && (cur_cov->cover_path.empty() || !c360::FileExists(cur_cov->cover_path))) {
+                    if (cur_cov && cur_cov->cover_path.empty()) {
                         asset_scraper.PrioritizeCover(*cur_cov);
                     }
                 }
@@ -836,7 +1006,17 @@ int main(int argc, char** argv) {
         }
 #endif
 
-        // Poll SMC hardware sensors & FTP stats every ~5 seconds (300 frames) so I2C bus never stutters 60fps UI
+        // Harvest non-blocking SMC hardware sensors & FTP stats (zero main-thread I2C stalls!)
+#ifdef __XSDK__
+        if (async_telem.TakeIfUpdated(telemetry) || (loop_frame % 300) == 0) {
+            ui.SetSystemTelemetry(
+                telemetry, hw_monitor.GetFanPolicy(),
+                ftp_server.IsRunning(), ftp_server.BoundPort() > 0 ? ftp_server.BoundPort() : ftp_cfg.port,
+                ftp_cfg.username, ftp_server.ActiveClients(), ftp_server.TotalBytesTransferred(),
+                ftp_server.LastError()
+            );
+        }
+#else
         if ((loop_frame % 300) == 0) {
             telemetry = hw_monitor.Poll();
             ui.SetSystemTelemetry(
@@ -846,6 +1026,7 @@ int main(int argc, char** argv) {
                 ftp_server.LastError()
             );
         }
+#endif
 
         // Poll active AI run live (~1 Hz ONLY while an AI run is explicitly active)
         if ((loop_frame % 60) == 0 && !active_ai_run_id.empty() && active_ai_state.status == "running" && companion.IsConfigured()) {
@@ -862,11 +1043,12 @@ int main(int argc, char** argv) {
         }
         ++loop_frame;
 
-        // Stream incremental scan batches to the UI WITHOUT clearing cached games or stuttering:
+        // Stream incremental scan batches to the UI WITHOUT clearing cached games or interrupting scrolling:
         //  - First batch merges immediately when library is empty so user leaves the scanning screen in <1s
-        //  - Subsequent batches throttle to once every ~1.5s (90 frames) so Coverflow/Grid stays locked at 60fps
+        //  - Subsequent batches wait until user pauses scrolling (frames_since_nav >= 45) & throttle to >=2s
         if (scanner.HasPartialResults() &&
-            (library.Items().empty() || (loop_frame - last_partial_merge_frame) >= 90u)) {
+            (library.Items().empty() ||
+             (frames_since_nav >= 45u && (loop_frame - last_partial_merge_frame) >= 120u))) {
             std::vector<c360::LibraryItem> partial;
             if (scanner.TakePartialResults(partial)) {
                 last_partial_merge_frame = loop_frame;
@@ -877,18 +1059,22 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Merge completed background scan seamlessly without dropping frames, then start reasonable cover pulling
-        if (scanner.HasFinishedResults()) {
+        // Merge completed background scan seamlessly when user is not mid-scroll, then save DB off-thread!
+        if (scanner.HasFinishedResults() && (library.Items().empty() || frames_since_nav >= 30u)) {
             std::vector<c360::LibraryItem> scanned;
             if (scanner.TakeResults(scanned)) {
                 library.MergeScannedItems(scanned);
+#ifdef __XSDK__
+                async_db_saver.RequestSave(library, db_path);
+#else
                 library.Save(db_path);
+#endif
                 library_db_dirty = false;
                 last_db_save_frame = loop_frame;
                 ui.RebuildFilteredList(library);
                 if (settings.auto_scrape_covers && c360::IsNetworkOnline()) {
                     const c360::LibraryItem* cur_cov = ui.FocusedItem(library);
-                    if (cur_cov && (cur_cov->cover_path.empty() || !c360::FileExists(cur_cov->cover_path))) {
+                    if (cur_cov && cur_cov->cover_path.empty()) {
                         asset_scraper.PrioritizeCover(*cur_cov);
                     }
                     asset_scraper.EnqueueMissingCovers(library.Items(), 64);
@@ -914,23 +1100,28 @@ int main(int argc, char** argv) {
                 }
             }
             ui.SetScraperStatus(asset_scraper.PendingCount(), asset_scraper.CompletedCount());
-        } else if ((loop_frame % 30) == 0) {
-            // Keep Aurora-style live cover scraper badge updated & prioritize focused game
+        } else if ((loop_frame % 30) == 0 && frames_since_nav >= 12u) {
+            // Keep Aurora-style live cover scraper badge updated & prioritize focused game (ZERO disk stat!)
             ui.SetScraperStatus(asset_scraper.PendingCount(), asset_scraper.CompletedCount());
             if (settings.auto_scrape_covers) {
                 const c360::LibraryItem* cur = ui.FocusedItem(library);
                 if (cur && cur->id != last_focused_scrape_id) {
                     last_focused_scrape_id = cur->id;
-                    if (cur->cover_path.empty() || !c360::FileExists(cur->cover_path)) {
+                    if (cur->cover_path.empty()) {
                         asset_scraper.PrioritizeCover(*cur);
                     }
                 }
             }
         }
 
-        // Debounced library.db persistence: at most once every 10 seconds when idle & scan is not actively hammering USB
-        if (library_db_dirty && !scanner.IsRunning() && (loop_frame - last_db_save_frame) >= 600u) {
+        // Debounced off-thread library.db persistence: only when idle & scan is not hammering USB
+        if (library_db_dirty && !scanner.IsRunning() && frames_since_nav >= 90u &&
+            (loop_frame - last_db_save_frame) >= 600u) {
+#ifdef __XSDK__
+            async_db_saver.RequestSave(library, db_path);
+#else
             library.Save(db_path);
+#endif
             library_db_dirty = false;
             last_db_save_frame = loop_frame;
         }
@@ -960,8 +1151,15 @@ int main(int argc, char** argv) {
         c360::InputFrame frame_in = input.Poll(rpad.buttons, rpad.lt, rpad.rt, rpad.lx, rpad.ly);
 #endif
 
+        if (frame_in.nav_up || frame_in.nav_down || frame_in.nav_left || frame_in.nav_right ||
+            frame_in.btn_lb || frame_in.btn_rb || frame_in.btn_lt || frame_in.btn_rt) {
+            frames_since_nav = 0;
+        } else if (frames_since_nav < 10000u) {
+            ++frames_since_nav;
+        }
+
         c360::DashboardAction act = ui.Update(frame_in, library);
-        if (stream_cfg.audio_enabled && !stream_cfg.target_ip.empty()) {
+        if (stream_cfg.audio_enabled && !stream_cfg.target_ip.empty() && !c360::IsResidentPluginLoaded()) {
             if (frame_in.btn_a) {
                 stream_client.SendUiNavTone(1);
             } else if (frame_in.btn_b) {
@@ -1555,10 +1753,24 @@ int main(int argc, char** argv) {
             }
             c360::SaveStreamConfig(dash_dir, stream_cfg);
             stream_client.Configure(stream_cfg);
-            std::string snote = "Saved stream_config.json (Audio=" +
-                std::string(stream_cfg.audio_enabled ? "ON" : "OFF") +
+            std::string plug_note;
+            if ((stream_cfg.audio_enabled || stream_cfg.video_enabled) && stream_plugin_present) {
+                // Auto-arm resident plugin in system memory AND register plugin2 in launch.ini so
+                // 100% of in-game audio (5.1 surround!) & video stream seamlessly when launching any game!
+                if (c360::EnsureResidentPluginLoaded(dash_dir, &plug_note)) {
+                    if (!stream_plugin2_reg) {
+                        std::string prefix = (c360::ToLowerAscii(txbm_cfg.source_drive).find("hdd") == 0) ? "Hdd:" : "Usb:";
+                        launch_ini.SetPlugin(2, prefix + "\\Apps\\360Central\\360CentralPlugin.xex");
+                        std::string bak;
+                        launch_ini.Save(launch_ini_path, bak);
+                        stream_plugin2_reg = true;
+                    }
+                }
+            }
+            std::string snote = "Streaming saved (Audio=" +
+                std::string(stream_cfg.audio_enabled ? (stream_cfg.audio_surround ? "5.1 ON" : "Stereo ON") : "OFF") +
                 ", Video=" + std::string(stream_cfg.video_enabled ? "ON" : "OFF") +
-                ", Guide=" + std::string(stream_cfg.guide_home_branding ? "360Central Home" : "Stock") + ")";
+                (c360::IsResidentPluginLoaded() ? ", In-Game Plugin ACTIVE" : "") + ")";
             ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg, snote);
             toast_msg = snote;
             toast_timer = 180;
@@ -1609,7 +1821,11 @@ int main(int argc, char** argv) {
                 std::string p2_val = prefix + "\\Apps\\360Central\\360CentralPlugin.xex";
                 launch_ini.SetPlugin(2, p2_val);
                 stream_plugin2_reg = true;
-                toast_msg = "Registered plugin2 = " + p2_val + " (reboot once for in-game Audio & 360Central Home Guide).";
+                std::string load_msg;
+                bool loaded_now = c360::EnsureResidentPluginLoaded(dash_dir, &load_msg);
+                toast_msg = loaded_now
+                    ? "In-Game Audio & Video plugin ACTIVE now + enabled in launch.ini!"
+                    : ("Registered plugin2 = " + p2_val + " (reboot once to activate in-game streaming).");
             }
             std::string bak;
             launch_ini.Save(launch_ini_path, bak);
@@ -1749,6 +1965,15 @@ int main(int argc, char** argv) {
                         c360::LoadXbox360TrainerModule(active_trainer, tr_msg, false);
                     }
                 }
+                // Ensure in-game streaming plugin is armed in system memory right before launching any game!
+                if ((stream_cfg.audio_enabled || stream_cfg.video_enabled) && stream_plugin_present &&
+                    !c360::IsResidentPluginLoaded()) {
+                    c360::EnsureResidentPluginLoaded(dash_dir);
+                }
+#ifdef __XSDK__
+                async_telem.Stop();
+                async_db_saver.Stop();
+#endif
                 asset_scraper.Stop();
                 remote_pad.Stop();
                 stream_client.CloseSockets();
@@ -1761,6 +1986,10 @@ int main(int argc, char** argv) {
                     if (settings.ftp_enabled) ftp_server.Start(ftp_cfg);
                     if (c360::IsNetworkOnline()) remote_pad.Start(c360::kStreamDefaultPadUdpPort);
                     if (scraper_cfg.enabled) asset_scraper.Start(scraper_cfg);
+#ifdef __XSDK__
+                    async_telem.Start(&hw_monitor, telemetry);
+                    async_db_saver.Start();
+#endif
                     toast_msg = lr.message;
                     toast_timer = 300;
                 }
@@ -1797,7 +2026,9 @@ int main(int argc, char** argv) {
 
         c360::StreamBridgeClient* xsdk_vid_cap = NULL;
 #ifdef __XSDK__
-        if (stream_cfg.video_enabled && !stream_cfg.target_ip.empty()) {
+        // When 360CentralPlugin.xex is resident in memory, it streams video directly on a background thread
+        // (zero main-thread capture overhead and seamless continuity into games!). Fall back to dashboard capture otherwise.
+        if (stream_cfg.video_enabled && !stream_cfg.target_ip.empty() && !c360::IsResidentPluginLoaded()) {
             unsigned int frame_div = static_cast<unsigned int>(stream_cfg.video_fps > 0 ? (60 / stream_cfg.video_fps) : 4);
             if (frame_div < 3) frame_div = 3;
             if ((loop_frame % frame_div) == 0) {
