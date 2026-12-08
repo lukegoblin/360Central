@@ -5128,7 +5128,7 @@ def _companion_status_summary():
 
 COMPANION_MGR = comp_mod.CompanionManager(
     state_file=os.path.join(DATA_DIR, 'companion.json'),
-    app_version='0.0.13',
+    app_version='0.0.14',
     status_provider=_companion_status_summary,
 )
 
@@ -6001,12 +6001,85 @@ def obs_browser_source_page():
                 ctx.destination.channelInterpretation = 'discrete';
               }}
             }} catch (_) {{}}
+            const hwCh = (ctx.destination && ctx.destination.channelCount >= 6) ? 6 : 2;
+            let workletNode = null;
+            let workletUrl = null;
+            if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {{
+              try {{
+                const procCode = `
+class C360ObsPcmPlayer extends AudioWorkletProcessor {{
+  constructor(opts) {{
+    super();
+    this.ch = (opts && opts.processorOptions && opts.processorOptions.channels) || 2;
+    this.cap = 24000;
+    this.rings = [];
+    for (let c = 0; c < this.ch; c++) this.rings.push(new Float32Array(this.cap));
+    this.lastSample = new Float32Array(this.ch);
+    this.rd = 0; this.wr = 0; this.count = 0; this.srcSr = 48000; this.phase = 0; this.primed = false;
+    this.port.onmessage = (ev) => {{
+      const d = ev.data;
+      if (!d || !d.planes || !d.frames) return;
+      const frames = d.frames;
+      if (d.sr && d.sr >= 8000) this.srcSr = d.sr;
+      if (this.count + frames > 9600) {{
+        const drop = Math.max(0, this.count - 2880);
+        this.rd = (this.rd + drop) % this.cap;
+        this.count -= drop;
+        this.phase = 0;
+      }}
+      const cap = this.cap;
+      for (let c = 0; c < this.ch; c++) {{
+        const src = d.planes[c], ring = this.rings[c];
+        let w = this.wr;
+        if (src) {{ for (let i = 0; i < frames; i++) {{ ring[w] = src[i]; if (++w >= cap) w = 0; }} }}
+        else {{ for (let i = 0; i < frames; i++) {{ ring[w] = 0; if (++w >= cap) w = 0; }} }}
+      }}
+      this.wr = (this.wr + frames) % cap;
+      this.count += frames;
+      if (!this.primed && this.count >= 1920) this.primed = true;
+    }};
+  }}
+  process(_in, outputs) {{
+    const out = outputs[0];
+    if (!out || !out.length) return true;
+    const n = out[0].length, step = this.srcSr / sampleRate, minNeed = Math.ceil(step) + 1, cap = this.cap, ch = this.ch;
+    for (let i = 0; i < n; i++) {{
+      if (!this.primed || this.count < minNeed) {{
+        this.primed = false;
+        for (let c = 0; c < out.length; c++) {{
+          const sc = c < ch ? c : 0;
+          this.lastSample[sc] *= 0.96;
+          out[c][i] = this.lastSample[sc];
+        }}
+        continue;
+      }}
+      const i0 = this.rd, i1 = (i0 + 1) >= cap ? 0 : (i0 + 1), frac = this.phase, inv = 1.0 - frac;
+      for (let c = 0; c < out.length; c++) {{
+        const sc = c < ch ? c : (c % ch);
+        const v = this.rings[sc][i0] * inv + this.rings[sc][i1] * frac;
+        out[c][i] = v; this.lastSample[sc] = v;
+      }}
+      this.phase += step;
+      const adv = Math.floor(this.phase);
+      if (adv > 0) {{ this.phase -= adv; this.rd = (this.rd + adv) % cap; this.count -= adv; }}
+    }}
+    return true;
+  }}
+}}
+registerProcessor('c360-obs-pcm', C360ObsPcmPlayer);`;
+                workletUrl = URL.createObjectURL(new Blob([procCode], {{ type: 'application/javascript' }}));
+                await ctx.audioWorklet.addModule(workletUrl);
+                workletNode = new AudioWorkletNode(ctx, 'c360-obs-pcm', {{
+                  numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [hwCh], processorOptions: {{ channels: hwCh }}
+                }});
+                workletNode.connect(ctx.destination);
+              }} catch (_) {{ workletNode = null; }}
+            }}
             const resp = await fetch('/obs/audio.pcm?framed=1&t=' + Date.now());
             if (!resp.ok || !resp.body) throw new Error('stream unavailable');
             const reader = resp.body.getReader();
-            let nextTime = ctx.currentTime + 0.04;
+            let nextTime = ctx.currentTime + 0.05;
             let carry = new Uint8Array(0);
-            const hwCh = (ctx.destination && ctx.destination.channelCount >= 6) ? 6 : 2;
             while (active) {{
               const {{ value, done }} = await reader.read();
               if (done || !value) break;
@@ -6023,16 +6096,16 @@ def obs_browser_source_page():
                 if (off + 8 + plen > merged.byteLength) break;
                 const frames = Math.floor(plen / (srcCh * 2));
                 if (frames > 0) {{
-                  const outCh = (srcCh === 6 && hwCh >= 6) ? 6 : 2;
-                  const buf = ctx.createBuffer(outCh, frames, sr);
+                  const outCh = workletNode ? hwCh : ((srcCh === 6 && hwCh >= 6) ? 6 : 2);
+                  const planes = Array.from({{ length: outCh }}, () => new Float32Array(frames));
                   const base = off + 8;
                   if (srcCh === 6 && outCh === 6) {{
                     for (let c = 0; c < 6; c++) {{
-                      const chArr = buf.getChannelData(c);
+                      const chArr = planes[c];
                       for (let i = 0; i < frames; i++) chArr[i] = dv.getInt16(base + (i * 6 + c) * 2, true) / 32768.0;
                     }}
-                  }} else if (srcCh === 6 && outCh === 2) {{
-                    const oL = buf.getChannelData(0), oR = buf.getChannelData(1);
+                  }} else if (srcCh === 6) {{
+                    const oL = planes[0], oR = planes[1];
                     for (let i = 0; i < frames; i++) {{
                       const b = base + i * 12;
                       const fl = dv.getInt16(b, true) / 32768.0, fr = dv.getInt16(b + 2, true) / 32768.0;
@@ -6042,20 +6115,26 @@ def obs_browser_source_page():
                       oR[i] = Math.tanh(fr + fc * 0.707 + lfe * 0.38 + br * 0.78 - bl * 0.14);
                     }}
                   }} else {{
-                    const oL = buf.getChannelData(0), oR = buf.getChannelData(1);
+                    const oL = planes[0], oR = planes[1];
                     for (let i = 0; i < frames; i++) {{
                       const s0 = dv.getInt16(base + (i * srcCh) * 2, true) / 32768.0;
                       const s1 = srcCh >= 2 ? dv.getInt16(base + (i * srcCh + 1) * 2, true) / 32768.0 : s0;
                       oL[i] = s0; oR[i] = s1;
                     }}
                   }}
-                  const now = ctx.currentTime;
-                  if (nextTime < now + 0.015 || nextTime > now + 0.25) nextTime = now + 0.04;
-                  const src = ctx.createBufferSource();
-                  src.buffer = buf;
-                  src.connect(ctx.destination);
-                  src.start(nextTime);
-                  nextTime += buf.duration;
+                  if (workletNode) {{
+                    workletNode.port.postMessage({{ planes, sr, frames }}, planes.map(p => p.buffer));
+                  }} else {{
+                    const buf = ctx.createBuffer(outCh, frames, sr);
+                    for (let c = 0; c < outCh; c++) buf.copyToChannel(planes[c], c);
+                    const now = ctx.currentTime;
+                    if (nextTime < now + 0.015 || nextTime > now + 0.25) nextTime = now + 0.05;
+                    const src = ctx.createBufferSource();
+                    src.buffer = buf;
+                    src.connect(ctx.destination);
+                    src.start(nextTime);
+                    nextTime += buf.duration;
+                  }}
                 }}
                 off += 8 + plen;
               }}
@@ -6064,6 +6143,8 @@ def obs_browser_source_page():
           }} catch (_) {{
             await new Promise(r => setTimeout(r, 1500));
           }} finally {{
+            try {{ if (workletNode) workletNode.disconnect(); }} catch (_) {{}}
+            try {{ if (workletUrl) URL.revokeObjectURL(workletUrl); }} catch (_) {{}}
             try {{ if (ctx) ctx.close(); }} catch (_) {{}}
           }}
         }}

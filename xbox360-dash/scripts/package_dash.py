@@ -143,9 +143,9 @@ def package_dashboard(
         "target_ip": "",
         "audio_port": 36002,
         "video_port": 36003,
-        "video_fps": 15,
-        "video_width": 640,
-        "video_height": 360,
+        "video_fps": 20,
+        "video_width": 480,
+        "video_height": 272,
     }, indent=2) + "\n").encode("utf-8")
 
     plugin_bundled = False

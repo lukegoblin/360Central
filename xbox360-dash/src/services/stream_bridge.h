@@ -39,9 +39,9 @@ struct StreamBridgeConfig {
           guide_home_branding(true),
           audio_port(kStreamDefaultAudioUdpPort),
           video_port(kStreamDefaultVideoTcpPort),
-          video_fps(15),
-          video_width(640),
-          video_height(360) {}
+          video_fps(20),
+          video_width(480),
+          video_height(272) {}
 };
 
 // Shared persistence for Apps/360Central/stream_config.json (hot-reloaded by 360CentralPlugin.xex)

@@ -4331,6 +4331,120 @@ class Central360 {
             this._audioGain.gain.value = this._audioMuted ? 0 : vol;
             this._audioGain.connect(this._audioCtx.destination);
 
+            // Continuous AudioWorklet ring buffer (eliminates per-packet clicks, 44.1kHz Bluetooth pitch/stutter,
+            // and 1.3ms scheduling overlaps!). Falls back cleanly to 20ms AudioBufferSourceNode if unavailable.
+            const workletCh = discrete51 ? 6 : 2;
+            let workletNode = null;
+            if (this._audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+                try {
+                    const procCode = `
+class C360PcmPlayer extends AudioWorkletProcessor {
+  constructor(opts) {
+    super();
+    this.ch = (opts && opts.processorOptions && opts.processorOptions.channels) || 2;
+    this.cap = 24000;
+    this.rings = [];
+    for (let c = 0; c < this.ch; c++) this.rings.push(new Float32Array(this.cap));
+    this.lastSample = new Float32Array(this.ch);
+    this.rd = 0;
+    this.wr = 0;
+    this.count = 0;
+    this.srcSr = 48000;
+    this.phase = 0;
+    this.primed = false;
+    this.port.onmessage = (ev) => {
+      const d = ev.data;
+      if (!d || !d.planes || !d.frames) return;
+      const frames = d.frames;
+      if (d.sr && d.sr >= 8000) this.srcSr = d.sr;
+      // Keep max latency strictly bounded (~60ms target on burst overflow)
+      if (this.count + frames > 9600) {
+        const keep = 2880;
+        const drop = Math.max(0, this.count - keep);
+        this.rd = (this.rd + drop) % this.cap;
+        this.count -= drop;
+        this.phase = 0;
+      }
+      const cap = this.cap;
+      for (let c = 0; c < this.ch; c++) {
+        const src = d.planes[c];
+        const ring = this.rings[c];
+        let w = this.wr;
+        if (src) {
+          for (let i = 0; i < frames; i++) {
+            ring[w] = src[i];
+            if (++w >= cap) w = 0;
+          }
+        } else {
+          for (let i = 0; i < frames; i++) {
+            ring[w] = 0;
+            if (++w >= cap) w = 0;
+          }
+        }
+      }
+      this.wr = (this.wr + frames) % cap;
+      this.count += frames;
+      if (!this.primed && this.count >= 1920) this.primed = true;
+    };
+  }
+  process(_inputs, outputs) {
+    const out = outputs[0];
+    if (!out || !out.length) return true;
+    const n = out[0].length;
+    const step = this.srcSr / sampleRate;
+    const minNeed = Math.ceil(step) + 1;
+    const cap = this.cap;
+    const ch = this.ch;
+    for (let i = 0; i < n; i++) {
+      if (!this.primed || this.count < minNeed) {
+        this.primed = false;
+        for (let c = 0; c < out.length; c++) {
+          const sc = c < ch ? c : 0;
+          this.lastSample[sc] *= 0.96;
+          out[c][i] = this.lastSample[sc];
+        }
+        continue;
+      }
+      const i0 = this.rd;
+      const i1 = (i0 + 1) >= cap ? 0 : (i0 + 1);
+      const frac = this.phase;
+      const inv = 1.0 - frac;
+      for (let c = 0; c < out.length; c++) {
+        const sc = c < ch ? c : (c % ch);
+        const v = this.rings[sc][i0] * inv + this.rings[sc][i1] * frac;
+        out[c][i] = v;
+        this.lastSample[sc] = v;
+      }
+      this.phase += step;
+      const adv = Math.floor(this.phase);
+      if (adv > 0) {
+        this.phase -= adv;
+        this.rd = (this.rd + adv) % cap;
+        this.count -= adv;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('c360-pcm-player', C360PcmPlayer);
+`;
+                    const blob = new Blob([procCode], { type: 'application/javascript' });
+                    this._audioWorkletUrl = URL.createObjectURL(blob);
+                    await this._audioCtx.audioWorklet.addModule(this._audioWorkletUrl);
+                    if (!this._audioStarting || !this._audioCtx) return;
+                    workletNode = new AudioWorkletNode(this._audioCtx, 'c360-pcm-player', {
+                        numberOfInputs: 0,
+                        numberOfOutputs: 1,
+                        outputChannelCount: [workletCh],
+                        processorOptions: { channels: workletCh },
+                    });
+                    workletNode.connect(this._audioGain);
+                    this._audioWorklet = workletNode;
+                } catch (_) {
+                    workletNode = null;
+                }
+            }
+
             this._audioAbort = new AbortController();
             this._audioPlayActive = true;
             this._audioStarting = false;
@@ -4350,7 +4464,7 @@ class Central360 {
             const resp = await fetch('/api/stream/audio.pcm?framed=1', { signal: this._audioAbort.signal });
             if (!resp.ok || !resp.body) throw new Error('Audio stream unavailable');
             const reader = resp.body.getReader();
-            let nextPlayTime = this._audioCtx.currentTime + 0.04;
+            let nextPlayTime = this._audioCtx.currentTime + 0.05;
             let carry = new Uint8Array(0);
 
             while (this._audioPlayActive && this._audioCtx) {
@@ -4375,23 +4489,23 @@ class Central360 {
 
                     const frames = Math.floor(plen / (srcCh * 2));
                     if (frames > 0) {
-                        const use6ch = (srcCh === 6 && discrete51 && liveMode !== 'stereo');
-                        const outCh = use6ch ? 6 : 2;
-                        const audioBuf = this._audioCtx.createBuffer(outCh, frames, sr);
                         const base = off + 8;
+                        const use6ch = (srcCh === 6 && discrete51 && liveMode !== 'stereo');
+                        const outCh = workletNode ? workletCh : (use6ch ? 6 : 2);
+                        const planes = Array.from({ length: outCh }, () => new Float32Array(frames));
 
-                        if (srcCh === 6 && use6ch) {
+                        if (srcCh === 6 && use6ch && outCh === 6) {
                             // Discrete 5.1 Surround Sound (FL, FR, FC, LFE, BL, BR)
                             for (let c = 0; c < 6; c++) {
-                                const chData = audioBuf.getChannelData(c);
+                                const chData = planes[c];
                                 for (let i = 0; i < frames; i++) {
                                     chData[i] = dv.getInt16(base + (i * 6 + c) * 2, true) / 32768.0;
                                 }
                             }
                         } else if (srcCh === 6) {
-                            // Spatial Virtual Surround downmix (ITU-R BS.775 + cross-ear rear spatial width + LFE warmth)
-                            const outL = audioBuf.getChannelData(0);
-                            const outR = audioBuf.getChannelData(1);
+                            // Spatial Virtual Surround downmix (ITU-R BS.775 + rear spatial width + LFE warmth)
+                            const outL = planes[0];
+                            const outR = planes[1];
                             const spatial = (liveMode !== 'stereo');
                             for (let i = 0; i < frames; i++) {
                                 const b = base + i * 12;
@@ -4411,8 +4525,8 @@ class Central360 {
                                 }
                             }
                         } else {
-                            const outL = audioBuf.getChannelData(0);
-                            const outR = audioBuf.getChannelData(1);
+                            const outL = planes[0];
+                            const outR = planes[1];
                             for (let i = 0; i < frames; i++) {
                                 const s0 = dv.getInt16(base + (i * srcCh) * 2, true) / 32768.0;
                                 const s1 = srcCh >= 2 ? dv.getInt16(base + (i * srcCh + 1) * 2, true) / 32768.0 : s0;
@@ -4421,15 +4535,26 @@ class Central360 {
                             }
                         }
 
-                        const now = this._audioCtx.currentTime;
-                        if (nextPlayTime < now + 0.015 || nextPlayTime > now + 0.35) {
-                            nextPlayTime = now + 0.04;
+                        if (workletNode) {
+                            workletNode.port.postMessage(
+                                { planes, sr, frames },
+                                planes.map(p => p.buffer)
+                            );
+                        } else {
+                            const audioBuf = this._audioCtx.createBuffer(outCh, frames, sr);
+                            for (let c = 0; c < outCh; c++) {
+                                audioBuf.copyToChannel(planes[c], c);
+                            }
+                            const now = this._audioCtx.currentTime;
+                            if (nextPlayTime < now + 0.015 || nextPlayTime > now + 0.35) {
+                                nextPlayTime = now + 0.05;
+                            }
+                            const src = this._audioCtx.createBufferSource();
+                            src.buffer = audioBuf;
+                            src.connect(this._audioGain);
+                            src.start(nextPlayTime);
+                            nextPlayTime += audioBuf.duration;
                         }
-                        const src = this._audioCtx.createBufferSource();
-                        src.buffer = audioBuf;
-                        src.connect(this._audioGain);
-                        src.start(nextPlayTime);
-                        nextPlayTime += audioBuf.duration;
                     }
                     off += 8 + plen;
                 }
@@ -4451,6 +4576,12 @@ class Central360 {
         this._audioPlayActive = false;
         try { this._audioAbort?.abort(); } catch (_) {}
         this._audioAbort = null;
+        try { this._audioWorklet?.disconnect(); } catch (_) {}
+        this._audioWorklet = null;
+        if (this._audioWorkletUrl) {
+            try { URL.revokeObjectURL(this._audioWorkletUrl); } catch (_) {}
+            this._audioWorkletUrl = null;
+        }
         try { this._audioCtx?.close(); } catch (_) {}
         this._audioCtx = null;
         this._audioGain = null;

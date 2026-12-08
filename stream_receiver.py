@@ -508,6 +508,10 @@ class StreamReceiverManager:
         ev = stop_ev or self._stop
         conn.settimeout(0.5)
         try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
             while not ev.is_set():
                 hdr = _recv_exact(conn, 16, ev)
                 if len(hdr) < 16:
@@ -556,13 +560,14 @@ class StreamReceiverManager:
                 pass
 
     def iter_audio_pcm_chunks(self, target_channels=2):
-        """Generator yielding fixed-channel s16le PCM chunks (normalizes 1/2/6ch cleanly)."""
+        """Generator yielding coalesced ~20ms fixed-channel s16le PCM chunks (normalizes 1/2/6ch cleanly)."""
         dst_ch = int(target_channels) if int(target_channels or 0) in (1, 2, 6) else 2
-        q = queue.Queue(maxsize=48)
+        q = queue.Queue(maxsize=256)
         with self._lock:
             self._audio_subscribers.add(q)
             stop_ev = self._stop
-        silence_keepalive = b"\x00" * (256 * dst_ch * 2)
+        silence_keepalive = b"\x00" * (960 * dst_ch * 2)
+        target_bytes = 960 * dst_ch * 2  # ~20ms at 48 kHz
         try:
             yield silence_keepalive
             while not stop_ev.is_set():
@@ -576,48 +581,93 @@ class StreamReceiverManager:
                 if item is None:
                     break
                 _sr, src_ch, pcm = item
-                yield convert_pcm_channels(pcm, src_ch, dst_ch)
+                batch = bytearray(convert_pcm_channels(pcm, src_ch, dst_ch))
+                deadline = time.monotonic() + 0.020
+                while len(batch) < target_bytes and not stop_ev.is_set():
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    try:
+                        nxt = q.get(timeout=min(rem, 0.006))
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        yield bytes(batch)
+                        return
+                    _sr2, src_ch2, pcm2 = nxt
+                    batch.extend(convert_pcm_channels(pcm2, src_ch2, dst_ch))
+                yield bytes(batch)
         finally:
             with self._lock:
                 self._audio_subscribers.discard(q)
 
     def iter_audio_framed_chunks(self):
         """Channel-tagged PCM stream (<HHI: sample_rate_div10, channels, payload_bytes + s16le PCM).
-        Allows WebAudio to seamlessly switch between Stereo (2ch) and 5.1 Surround (6ch) live with zero static!
+        Coalesces 5.33ms UDP sub-packets into smooth ~20ms (960-sample) frames so WebAudio & OBS
+        receive a steady 50 Hz stream with zero micro-packet drops or scheduling clicks.
         """
-        q = queue.Queue(maxsize=64)
+        q = queue.Queue(maxsize=256)
         with self._lock:
             self._audio_subscribers.add(q)
             stop_ev = self._stop
-        silence_pcm = b"\x00" * (256 * 2 * 2)
+        silence_pcm = b"\x00" * (960 * 2 * 2)
         silence_frame = struct.pack("<HHI", 4800, 2, len(silence_pcm)) + silence_pcm
+        pending_item = None
         try:
             yield silence_frame
             while not stop_ev.is_set():
-                try:
-                    item = q.get(timeout=0.35)
-                except queue.Empty:
-                    if not self.is_running():
-                        break
-                    yield silence_frame
-                    continue
+                if pending_item is not None:
+                    item = pending_item
+                    pending_item = None
+                else:
+                    try:
+                        item = q.get(timeout=0.35)
+                    except queue.Empty:
+                        if not self.is_running():
+                            break
+                        yield silence_frame
+                        continue
                 if item is None:
                     break
+
                 sr_hz, ch, pcm = item
-                yield struct.pack("<HHI", max(800, int(sr_hz) // 10), int(ch), len(pcm)) + pcm
+                frame_stride = max(2, int(ch) * 2)
+                target_bytes = 960 * frame_stride  # ~20ms @ 48 kHz (fits cleanly under 64 KB limit)
+                batch = bytearray(pcm)
+                deadline = time.monotonic() + 0.020
+
+                while len(batch) < target_bytes and not stop_ev.is_set():
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    try:
+                        nxt = q.get(timeout=min(rem, 0.006))
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        yield struct.pack("<HHI", max(800, int(sr_hz) // 10), int(ch), len(batch)) + bytes(batch)
+                        return
+                    sr2, ch2, pcm2 = nxt
+                    if sr2 != sr_hz or ch2 != ch or (len(batch) + len(pcm2)) > 48000:
+                        pending_item = nxt
+                        break
+                    batch.extend(pcm2)
+
+                yield struct.pack("<HHI", max(800, int(sr_hz) // 10), int(ch), len(batch)) + bytes(batch)
         finally:
             with self._lock:
                 self._audio_subscribers.discard(q)
 
     def iter_audio_wav_stream(self, target_channels=None):
         """Continuous real-time 48kHz 16-bit Stereo or 5.1 Surround WAV HTTP stream for OBS/VLC/FFmpeg."""
-        q = queue.Queue(maxsize=64)
+        q = queue.Queue(maxsize=256)
         with self._lock:
             sr = int(self._audio_sample_rate or 48000)
             ch = int(target_channels) if target_channels in (1, 2, 6) else int(self._audio_channels or 2)
             self._audio_subscribers.add(q)
             stop_ev = self._stop
         silence_idle = b"\x00" * (max(1, sr // 10) * ch * 2)
+        target_bytes = 960 * ch * 2
         try:
             yield build_streaming_wav_header(sample_rate=sr, channels=ch, bits_per_sample=16)
             while not stop_ev.is_set():
@@ -631,7 +681,22 @@ class StreamReceiverManager:
                 if item is None:
                     break
                 _sr, src_ch, pcm = item
-                yield convert_pcm_channels(pcm, src_ch, ch)
+                batch = bytearray(convert_pcm_channels(pcm, src_ch, ch))
+                deadline = time.monotonic() + 0.020
+                while len(batch) < target_bytes and not stop_ev.is_set():
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    try:
+                        nxt = q.get(timeout=min(rem, 0.006))
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        yield bytes(batch)
+                        return
+                    _sr2, src_ch2, pcm2 = nxt
+                    batch.extend(convert_pcm_channels(pcm2, src_ch2, ch))
+                yield bytes(batch)
         finally:
             with self._lock:
                 self._audio_subscribers.discard(q)

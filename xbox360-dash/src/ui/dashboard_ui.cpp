@@ -1399,12 +1399,14 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
                 stream_cfg_.video_enabled = !stream_cfg_.video_enabled;
                 act.type = ACTION_STREAM_SAVE_CONFIG;
             } else if (stream_menu_index_ == 3) {
-                if (stream_cfg_.video_width == 480 && stream_cfg_.video_fps <= 15) {
-                    stream_cfg_.video_width = 480; stream_cfg_.video_height = 270; stream_cfg_.video_fps = 20;
-                } else if (stream_cfg_.video_width == 480) {
-                    stream_cfg_.video_width = 640; stream_cfg_.video_height = 360; stream_cfg_.video_fps = 15;
+                if (stream_cfg_.video_width <= 480 && stream_cfg_.video_fps <= 20) {
+                    stream_cfg_.video_width = 480; stream_cfg_.video_height = 272; stream_cfg_.video_fps = 30;
+                } else if (stream_cfg_.video_width <= 480) {
+                    stream_cfg_.video_width = 640; stream_cfg_.video_height = 368; stream_cfg_.video_fps = 20;
+                } else if (stream_cfg_.video_fps < 30) {
+                    stream_cfg_.video_width = 640; stream_cfg_.video_height = 368; stream_cfg_.video_fps = 30;
                 } else {
-                    stream_cfg_.video_width = 480; stream_cfg_.video_height = 270; stream_cfg_.video_fps = 15;
+                    stream_cfg_.video_width = 480; stream_cfg_.video_height = 272; stream_cfg_.video_fps = 20;
                 }
                 act.type = ACTION_STREAM_SAVE_CONFIG;
             } else if (stream_menu_index_ == 4 && in.btn_a) {
@@ -4633,9 +4635,10 @@ void DashboardUI::RenderStreamingOverlay() {
     DrawTextFitted(mx + 36.0f, my + 75.0f, sinfo, mw - 72.0f, 1.32f,
                    (!stream_cfg_.target_ip.empty() && network_online_) ? kColXboxGreen : kColWarning);
 
-    const char* qual_label = "Fast (480x270, 15 fps)";
-    if (stream_cfg_.video_width >= 640) qual_label = "Sharp (640x360, 15 fps)";
-    else if (stream_cfg_.video_fps >= 20) qual_label = "Smooth (480x270, 20 fps)";
+    const char* qual_label = "Fast (480x272, 20 fps JPEG)";
+    if (stream_cfg_.video_width >= 640 && stream_cfg_.video_fps >= 28) qual_label = "Ultra (640x368, 30 fps JPEG)";
+    else if (stream_cfg_.video_width >= 640) qual_label = "Sharp (640x368, 20 fps JPEG)";
+    else if (stream_cfg_.video_fps >= 28) qual_label = "Smooth (480x272, 30 fps JPEG)";
 
     const bool plugin_live = IsResidentPluginLoaded();
     std::string rows[8];

@@ -37,7 +37,9 @@
 #include <xtl.h>
 #include <d3d9.h>
 #elif defined(__XSDK__)
+#include <cmath>
 #include <pthread.h>
+#include "xsdk/audio.h"
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
@@ -275,7 +277,7 @@ static bool EnsureFirstBootConsoleBackup(
     std::ostringstream os;
     os << "# 360Central Seamless First-Boot Console Snapshot\n";
     os << "# Generated automatically without interrupting dashboard launch.\n";
-    os << "dashboard_version = 0.0.13\n";
+    os << "dashboard_version = 0.0.14\n";
     os << "cpu_temp_c = " << telemetry.cpu_temp_c << "\n";
     os << "gpu_temp_c = " << telemetry.gpu_temp_c << "\n";
     os << "edram_temp_c = " << telemetry.edram_temp_c << "\n";
@@ -582,6 +584,233 @@ struct AsyncLibraryDbSaver {
         return NULL;
     }
 };
+
+// Native Xbox 360 Hardware 5.1 Dashboard UI Audio Engine (xsdk_audio_open).
+// Plays crisp Xbox-style UI sounds & 5.1 surround test sweeps through the real kernel XAudio render driver
+// so audio works seamlessly on TV/HDMI AND streams live through 360CentralPlugin.xex in the menu!
+// Always closed cleanly via Stop() -> xsdk_audio_close() right before launching any game.
+struct DashboardAudioEngine {
+    enum SoundKind {
+        SND_NAV = 0,
+        SND_CONFIRM = 1,
+        SND_BACK = 2,
+        SND_SURROUND_TEST = 3,
+        SND_STARTUP = 4
+    };
+
+    struct Voice {
+        bool active;
+        int kind;
+        uint32_t pos;
+        uint32_t total;
+    };
+
+    pthread_mutex_t lock;
+    pthread_t thread_handle;
+    bool has_thread;
+    volatile bool stop_requested;
+    volatile bool running;
+    Voice voices[4];
+
+    DashboardAudioEngine()
+        : has_thread(false), stop_requested(false), running(false) {
+        pthread_mutex_init(&lock, NULL);
+        for (int i = 0; i < 4; ++i) {
+            voices[i].active = false;
+            voices[i].kind = 0;
+            voices[i].pos = 0;
+            voices[i].total = 0;
+        }
+    }
+
+    ~DashboardAudioEngine() {
+        Stop();
+        pthread_mutex_destroy(&lock);
+    }
+
+    bool IsRunning() const { return running; }
+
+    bool Start() {
+        if (has_thread) return true;
+        NTSTATUS st = xsdk_audio_open(XSDK_AUDIO_FRAMES_AHEAD_DEFAULT);
+        if (!NT_SUCCESS(st)) {
+            return false;
+        }
+        stop_requested = false;
+        running = true;
+        if (pthread_create(&thread_handle, NULL, ThreadProc, this) != 0) {
+            running = false;
+            xsdk_audio_close();
+            return false;
+        }
+        has_thread = true;
+        HANDLE th = xsdk_pthread_handle(thread_handle);
+        if (th) {
+            xsdk_thread_place(th, 5);
+        }
+        return true;
+    }
+
+    void Stop() {
+        stop_requested = true;
+        running = false;
+        if (has_thread) {
+            // xsdk_audio_close() immediately wakes any thread blocked in xsdk_audio_next_frame
+            xsdk_audio_close();
+            pthread_join(thread_handle, NULL);
+            has_thread = false;
+        }
+    }
+
+    void Trigger(int kind) {
+        if (!running) return;
+        if (pthread_mutex_trylock(&lock) != 0) return;
+        int slot = 0;
+        uint32_t best_pos = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (!voices[i].active) {
+                slot = i;
+                break;
+            }
+            if (voices[i].pos >= best_pos) {
+                best_pos = voices[i].pos;
+                slot = i;
+            }
+        }
+        voices[slot].active = true;
+        voices[slot].kind = kind;
+        voices[slot].pos = 0;
+        if (kind == SND_CONFIRM) {
+            voices[slot].total = 7200u;        // 150ms
+        } else if (kind == SND_BACK) {
+            voices[slot].total = 5760u;        // 120ms
+        } else if (kind == SND_SURROUND_TEST) {
+            voices[slot].total = 57600u;       // 1.20s 5.1 channel sweep
+        } else if (kind == SND_STARTUP) {
+            voices[slot].total = 21600u;       // 450ms warm startup pad
+        } else {
+            voices[slot].total = 2400u;        // 50ms crisp nav tick
+        }
+        pthread_mutex_unlock(&lock);
+    }
+
+    static void RenderVoiceIntoFrame(Voice& v, float* frame) {
+        const float kTwoPi = 6.2831853f;
+        const float kInvSr = 1.0f / 48000.0f;
+        float* fl  = frame + XSDK_AUDIO_FRONT_LEFT    * XSDK_AUDIO_FRAME_SAMPLES;
+        float* fr  = frame + XSDK_AUDIO_FRONT_RIGHT   * XSDK_AUDIO_FRAME_SAMPLES;
+        float* fc  = frame + XSDK_AUDIO_CENTER        * XSDK_AUDIO_FRAME_SAMPLES;
+        float* lfe = frame + XSDK_AUDIO_LOW_FREQUENCY * XSDK_AUDIO_FRAME_SAMPLES;
+        float* bl  = frame + XSDK_AUDIO_BACK_LEFT     * XSDK_AUDIO_FRAME_SAMPLES;
+        float* br  = frame + XSDK_AUDIO_BACK_RIGHT    * XSDK_AUDIO_FRAME_SAMPLES;
+
+        for (uint32_t i = 0u; i < XSDK_AUDIO_FRAME_SAMPLES; ++i) {
+            if (v.pos >= v.total) {
+                v.active = false;
+                break;
+            }
+            float t = static_cast<float>(v.pos) * kInvSr;
+            float u = static_cast<float>(v.pos) / static_cast<float>(v.total);
+            ++v.pos;
+
+            if (v.kind == SND_NAV) {
+                float attack = (u < 0.08f) ? (u / 0.08f) : 1.0f;
+                float env = attack * (1.0f - u) * (1.0f - u);
+                float sig = (0.75f * std::sin(kTwoPi * (760.0f + 220.0f * u) * t) +
+                             0.25f * std::sin(kTwoPi * 1520.0f * t)) * env * 0.14f;
+                fl[i] += sig;
+                fr[i] += sig;
+                fc[i] += sig * 0.25f;
+            } else if (v.kind == SND_CONFIRM) {
+                float attack = (u < 0.05f) ? (u / 0.05f) : 1.0f;
+                float env = attack * (1.0f - u);
+                float f1 = (u < 0.45f) ? 523.25f : 659.25f;
+                float f2 = (u < 0.45f) ? 659.25f : 783.99f;
+                float sig = (0.60f * std::sin(kTwoPi * f1 * t) +
+                             0.40f * std::sin(kTwoPi * f2 * t)) * env * 0.18f;
+                fl[i] += sig;
+                fr[i] += sig;
+                fc[i] += sig * 0.35f;
+                bl[i] += sig * 0.25f;
+                br[i] += sig * 0.25f;
+            } else if (v.kind == SND_BACK) {
+                float attack = (u < 0.06f) ? (u / 0.06f) : 1.0f;
+                float env = attack * (1.0f - u);
+                float freq = 587.33f - 195.0f * u;
+                float sig = std::sin(kTwoPi * freq * t) * env * 0.15f;
+                fl[i] += sig;
+                fr[i] += sig;
+            } else if (v.kind == SND_STARTUP) {
+                float attack = (u < 0.15f) ? (u / 0.15f) : 1.0f;
+                float decay = (u > 0.45f) ? ((1.0f - u) / 0.55f) : 1.0f;
+                float env = attack * decay * decay;
+                float sig = (0.35f * std::sin(kTwoPi * 261.63f * t) +
+                             0.30f * std::sin(kTwoPi * 392.00f * t) +
+                             0.20f * std::sin(kTwoPi * 523.25f * t) +
+                             0.15f * std::sin(kTwoPi * 659.25f * t)) * env * 0.18f;
+                fl[i] += sig;
+                fr[i] += sig;
+                fc[i] += sig * 0.40f;
+                lfe[i] += std::sin(kTwoPi * 65.41f * t) * env * 0.08f;
+                bl[i] += sig * 0.35f;
+                br[i] += sig * 0.35f;
+            } else if (v.kind == SND_SURROUND_TEST) {
+                uint32_t seg = (v.pos - 1u) / 9600u;
+                float su = static_cast<float>((v.pos - 1u) % 9600u) / 9600.0f;
+                float att = (su < 0.08f) ? (su / 0.08f) : 1.0f;
+                float rel = (su > 0.80f) ? ((1.0f - su) / 0.20f) : 1.0f;
+                float env = att * rel * 0.24f;
+                if (seg == 0u) {
+                    fl[i] += std::sin(kTwoPi * 440.0f * t) * env;
+                } else if (seg == 1u) {
+                    fc[i] += std::sin(kTwoPi * 554.37f * t) * env;
+                } else if (seg == 2u) {
+                    fr[i] += std::sin(kTwoPi * 659.25f * t) * env;
+                } else if (seg == 3u) {
+                    br[i] += std::sin(kTwoPi * 587.33f * t) * env;
+                } else if (seg == 4u) {
+                    bl[i] += std::sin(kTwoPi * 493.88f * t) * env;
+                    lfe[i] += std::sin(kTwoPi * 80.0f * t) * env * 0.7f;
+                } else {
+                    float chd = (0.4f * std::sin(kTwoPi * 440.0f * t) +
+                                 0.35f * std::sin(kTwoPi * 554.37f * t) +
+                                 0.25f * std::sin(kTwoPi * 659.25f * t)) * env * 0.8f;
+                    fl[i] += chd; fr[i] += chd; fc[i] += chd * 0.6f;
+                    bl[i] += chd * 0.5f; br[i] += chd * 0.5f;
+                }
+            }
+        }
+    }
+
+    static void* ThreadProc(void* param) {
+        DashboardAudioEngine* self = reinterpret_cast<DashboardAudioEngine*>(param);
+        while (!self->stop_requested) {
+            float* frame = NULL;
+            NTSTATUS st = xsdk_audio_next_frame(50, &frame);
+            if (!NT_SUCCESS(st)) {
+                if (st == STATUS_IO_TIMEOUT) continue;
+                break;
+            }
+            if (!frame) continue;
+            std::memset(frame, 0, sizeof(float) * XSDK_AUDIO_FRAME_FLOATS);
+
+            pthread_mutex_lock(&self->lock);
+            for (int vi = 0; vi < 4; ++vi) {
+                if (self->voices[vi].active) {
+                    RenderVoiceIntoFrame(self->voices[vi], frame);
+                }
+            }
+            pthread_mutex_unlock(&self->lock);
+
+            for (int k = 0; k < XSDK_AUDIO_FRAME_FLOATS; ++k) {
+                if (frame[k] > 0.85f) frame[k] = 0.85f;
+                else if (frame[k] < -0.85f) frame[k] = -0.85f;
+            }
+            xsdk_audio_queue_frame();
+        }
+        return NULL;
+    }
+};
 #endif
 
 } // namespace
@@ -874,6 +1103,10 @@ int main(int argc, char** argv) {
     async_telem.Start(&hw_monitor, telemetry);
     AsyncLibraryDbSaver async_db_saver;
     async_db_saver.Start();
+    DashboardAudioEngine dash_audio;
+    if (dash_audio.Start()) {
+        dash_audio.Trigger(DashboardAudioEngine::SND_STARTUP);
+    }
 #endif
     c360::OverlayMode prev_overlay = ui.CurrentOverlay();
 
@@ -1159,14 +1392,23 @@ int main(int argc, char** argv) {
         }
 
         c360::DashboardAction act = ui.Update(frame_in, library);
-        if (stream_cfg.audio_enabled && !stream_cfg.target_ip.empty() && !c360::IsResidentPluginLoaded()) {
+        {
+            int ui_snd = -1;
             if (frame_in.btn_a) {
-                stream_client.SendUiNavTone(1);
+                ui_snd = 1;
             } else if (frame_in.btn_b) {
-                stream_client.SendUiNavTone(2);
+                ui_snd = 2;
             } else if (frame_in.nav_up || frame_in.nav_down || frame_in.nav_left || frame_in.nav_right ||
                        frame_in.btn_lb || frame_in.btn_rb) {
-                stream_client.SendUiNavTone(0);
+                ui_snd = 0;
+            }
+            if (ui_snd >= 0) {
+#ifdef __XSDK__
+                dash_audio.Trigger(ui_snd);
+#endif
+                if (stream_cfg.audio_enabled && !stream_cfg.target_ip.empty() && !c360::IsResidentPluginLoaded()) {
+                    stream_client.SendUiNavTone(ui_snd);
+                }
             }
         }
         if (!act.message.empty()) {
@@ -1238,6 +1480,11 @@ int main(int argc, char** argv) {
             toast_timer = 180;
         } else if (act.type == c360::ACTION_LAUNCH_RAW_XEX) {
             if (!act.item_id.empty() && c360::FileExists(act.item_id)) {
+#ifdef __XSDK__
+                dash_audio.Stop();
+                async_telem.Stop();
+                async_db_saver.Stop();
+#endif
                 ftp_server.Stop();
 #ifdef _XBOX
                 XLaunchNewImage(act.item_id.c_str(), 0);
@@ -1861,6 +2108,29 @@ int main(int argc, char** argv) {
                     }
                 }
                 stream_client.Configure(stream_cfg);
+#ifdef __XSDK__
+                if (c360::IsResidentPluginLoaded() && stream_cfg.audio_enabled && dash_audio.IsRunning()) {
+                    dash_audio.Trigger(DashboardAudioEngine::SND_SURROUND_TEST);
+                    char tbuf[160];
+                    C360_SNPRINTF(tbuf, sizeof(tbuf), "Playing 5.1 Surround test sweep -> %s:%d via plugin!",
+                                  stream_cfg.target_ip.c_str(),
+                                  stream_cfg.audio_port > 0 ? stream_cfg.audio_port : c360::kStreamDefaultAudioUdpPort);
+                    toast_msg = tbuf;
+                } else {
+                    dash_audio.Trigger(DashboardAudioEngine::SND_SURROUND_TEST);
+                    if (stream_client.SendTestToneBurst(420)) {
+                        char tbuf[160];
+                        C360_SNPRINTF(tbuf, sizeof(tbuf), "Sent 48kHz stereo test chime to %s:%d!",
+                                      stream_cfg.target_ip.c_str(),
+                                      stream_cfg.audio_port > 0 ? stream_cfg.audio_port : c360::kStreamDefaultAudioUdpPort);
+                        toast_msg = tbuf;
+                    } else {
+                        toast_msg = "Audio test failed: " + (stream_client.LastError().empty()
+                            ? ("could not send to " + stream_cfg.target_ip)
+                            : stream_client.LastError());
+                    }
+                }
+#else
                 if (stream_client.SendTestToneBurst(420)) {
                     char tbuf[160];
                     C360_SNPRINTF(tbuf, sizeof(tbuf), "Sent 48kHz stereo test chime to %s:%d!",
@@ -1872,6 +2142,7 @@ int main(int argc, char** argv) {
                         ? ("could not send to " + stream_cfg.target_ip)
                         : stream_client.LastError());
                 }
+#endif
             }
             ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg, toast_msg);
             toast_timer = 210;
@@ -1971,6 +2242,7 @@ int main(int argc, char** argv) {
                     c360::EnsureResidentPluginLoaded(dash_dir);
                 }
 #ifdef __XSDK__
+                dash_audio.Stop();
                 async_telem.Stop();
                 async_db_saver.Stop();
 #endif
@@ -1989,6 +2261,7 @@ int main(int argc, char** argv) {
 #ifdef __XSDK__
                     async_telem.Start(&hw_monitor, telemetry);
                     async_db_saver.Start();
+                    dash_audio.Start();
 #endif
                     toast_msg = lr.message;
                     toast_timer = 300;
@@ -2050,6 +2323,11 @@ int main(int argc, char** argv) {
 #endif
     }
 
+#ifdef __XSDK__
+    dash_audio.Stop();
+    async_telem.Stop();
+    async_db_saver.Stop();
+#endif
     stream_client.CloseSockets();
 
     asset_scraper.Stop();
