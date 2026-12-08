@@ -5128,7 +5128,7 @@ def _companion_status_summary():
 
 COMPANION_MGR = comp_mod.CompanionManager(
     state_file=os.path.join(DATA_DIR, 'companion.json'),
-    app_version='0.0.14',
+    app_version='0.0.15',
     status_provider=_companion_status_summary,
 )
 
@@ -6128,7 +6128,7 @@ registerProcessor('c360-obs-pcm', C360ObsPcmPlayer);`;
                     const buf = ctx.createBuffer(outCh, frames, sr);
                     for (let c = 0; c < outCh; c++) buf.copyToChannel(planes[c], c);
                     const now = ctx.currentTime;
-                    if (nextTime < now + 0.015 || nextTime > now + 0.25) nextTime = now + 0.05;
+                    if (nextTime < now + 0.002 || nextTime > now + 0.35) nextTime = now + 0.06;
                     const src = ctx.createBufferSource();
                     src.buffer = buf;
                     src.connect(ctx.destination);

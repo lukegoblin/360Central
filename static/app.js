@@ -4546,8 +4546,8 @@ registerProcessor('c360-pcm-player', C360PcmPlayer);
                                 audioBuf.copyToChannel(planes[c], c);
                             }
                             const now = this._audioCtx.currentTime;
-                            if (nextPlayTime < now + 0.015 || nextPlayTime > now + 0.35) {
-                                nextPlayTime = now + 0.05;
+                            if (nextPlayTime < now + 0.002 || nextPlayTime > now + 0.35) {
+                                nextPlayTime = now + 0.06;
                             }
                             const src = this._audioCtx.createBufferSource();
                             src.buffer = audioBuf;

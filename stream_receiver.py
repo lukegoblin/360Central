@@ -588,7 +588,7 @@ class StreamReceiverManager:
                     if rem <= 0.0:
                         break
                     try:
-                        nxt = q.get(timeout=min(rem, 0.006))
+                        nxt = q.get(timeout=rem)
                     except queue.Empty:
                         break
                     if nxt is None:
@@ -641,7 +641,7 @@ class StreamReceiverManager:
                     if rem <= 0.0:
                         break
                     try:
-                        nxt = q.get(timeout=min(rem, 0.006))
+                        nxt = q.get(timeout=rem)
                     except queue.Empty:
                         break
                     if nxt is None:
@@ -688,7 +688,7 @@ class StreamReceiverManager:
                     if rem <= 0.0:
                         break
                     try:
-                        nxt = q.get(timeout=min(rem, 0.006))
+                        nxt = q.get(timeout=rem)
                     except queue.Empty:
                         break
                     if nxt is None:

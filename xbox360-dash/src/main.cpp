@@ -277,7 +277,7 @@ static bool EnsureFirstBootConsoleBackup(
     std::ostringstream os;
     os << "# 360Central Seamless First-Boot Console Snapshot\n";
     os << "# Generated automatically without interrupting dashboard launch.\n";
-    os << "dashboard_version = 0.0.14\n";
+    os << "dashboard_version = 0.0.15\n";
     os << "cpu_temp_c = " << telemetry.cpu_temp_c << "\n";
     os << "gpu_temp_c = " << telemetry.gpu_temp_c << "\n";
     os << "edram_temp_c = " << telemetry.edram_temp_c << "\n";
@@ -794,17 +794,21 @@ struct DashboardAudioEngine {
             if (!frame) continue;
             std::memset(frame, 0, sizeof(float) * XSDK_AUDIO_FRAME_FLOATS);
 
+            bool any_active = false;
             pthread_mutex_lock(&self->lock);
             for (int vi = 0; vi < 4; ++vi) {
                 if (self->voices[vi].active) {
                     RenderVoiceIntoFrame(self->voices[vi], frame);
+                    any_active = true;
                 }
             }
             pthread_mutex_unlock(&self->lock);
 
-            for (int k = 0; k < XSDK_AUDIO_FRAME_FLOATS; ++k) {
-                if (frame[k] > 0.85f) frame[k] = 0.85f;
-                else if (frame[k] < -0.85f) frame[k] = -0.85f;
+            if (any_active) {
+                for (int k = 0; k < XSDK_AUDIO_FRAME_FLOATS; ++k) {
+                    if (frame[k] > 0.85f) frame[k] = 0.85f;
+                    else if (frame[k] < -0.85f) frame[k] = -0.85f;
+                }
             }
             xsdk_audio_queue_frame();
         }

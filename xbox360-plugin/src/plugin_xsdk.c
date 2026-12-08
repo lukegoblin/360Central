@@ -122,11 +122,14 @@ static uint32_t c360_timebase_ticks(void) {
     return tb;
 }
 
-static uint32_t c360_bswap32(uint32_t v) {
-    return ((v & 0x000000FFu) << 24) |
-           ((v & 0x0000FF00u) << 8)  |
-           ((v & 0x00FF0000u) >> 8)  |
-           ((v & 0xFF000000u) >> 24);
+static inline uint32_t c360_load_u32_le(const uint8_t *base, uint32_t byte_off) {
+    uint32_t val;
+    __asm__ volatile("lwbrx %0, %1, %2" : "=r"(val) : "b"(base), "r"(byte_off));
+    return val;
+}
+
+static inline uint32_t c360_load_u32_be(const uint8_t *base, uint32_t byte_off) {
+    return *(const uint32_t *)(base + byte_off);
 }
 
 static void c360_write_u16_le(uint8_t *p, uint16_t v) {
@@ -175,10 +178,11 @@ static volatile uint32_t g_running = 1;
 static volatile PluginStreamConfig g_cfg;
 static volatile uint32_t g_hud_patched = 0;
 
-/* Multi-client XAudio tick tracker (written exclusively on kernel audio thread) */
+/* Multi-client XAudio tick tracker (guarded by non-blocking try-lock) */
+static volatile uint32_t g_hook_lock = 0;
 static uint32_t g_cli_drivers[C360_MAX_AUDIO_CLIENTS];
 static uint32_t g_cli_last_tick[C360_MAX_AUDIO_CLIENTS];
-static uint32_t g_cur_tick_mask = 0;
+static volatile uint32_t g_cur_tick_mask = 0;
 static uint32_t g_cur_tick_seq  = 1;
 static uint32_t g_cur_tick_tb   = 0;
 
@@ -242,51 +246,59 @@ static void c360_emit_abs_jump(uint32_t *out, uint32_t dest, uint32_t link) {
  */
 static uint32_t HookedXAudioSubmitRenderDriverFrame(uint32_t driver, const uint32_t *samples_bits) {
     if (g_cfg.audio_enabled && g_cfg.target_ip_be != 0u &&
-        samples_bits != NULL && MmIsAddressValid(samples_bits)) {
+        samples_bits != NULL &&
+        MmIsAddressValid(samples_bits) &&
+        MmIsAddressValid(samples_bits + C360_AUDIO_FRAME_WORDS - 1u)) {
 
-        /* Find or allocate client slot (0..3) */
-        uint32_t slot = C360_MAX_AUDIO_CLIENTS;
-        uint32_t oldest_slot = 0u;
-        uint32_t oldest_age = 0u;
-        for (uint32_t i = 0u; i < C360_MAX_AUDIO_CLIENTS; ++i) {
-            if (g_cli_last_tick[i] != 0u && g_cli_drivers[i] == driver) {
-                slot = i;
-                break;
+        /* Non-blocking lock so multi-core XAudio callers never race or stall real-time audio */
+        if (__atomic_exchange_n(&g_hook_lock, 1u, __ATOMIC_ACQUIRE) == 0u) {
+            /* Find or allocate client slot (0..3) */
+            uint32_t slot = C360_MAX_AUDIO_CLIENTS;
+            uint32_t oldest_slot = 0u;
+            uint32_t oldest_age = 0u;
+            for (uint32_t i = 0u; i < C360_MAX_AUDIO_CLIENTS; ++i) {
+                if (g_cli_last_tick[i] != 0u && g_cli_drivers[i] == driver) {
+                    slot = i;
+                    break;
+                }
+                if (g_cli_last_tick[i] == 0u && slot == C360_MAX_AUDIO_CLIENTS) {
+                    slot = i;
+                }
+                uint32_t age = g_cur_tick_seq - g_cli_last_tick[i];
+                if (age > oldest_age) {
+                    oldest_age = age;
+                    oldest_slot = i;
+                }
             }
-            if (g_cli_last_tick[i] == 0u && slot == C360_MAX_AUDIO_CLIENTS) {
-                slot = i;
+            if (slot == C360_MAX_AUDIO_CLIENTS) {
+                slot = oldest_slot;
             }
-            uint32_t age = g_cur_tick_seq - g_cli_last_tick[i];
-            if (age > oldest_age) {
-                oldest_age = age;
-                oldest_slot = i;
-            }
-        }
-        if (slot == C360_MAX_AUDIO_CLIENTS) {
-            slot = oldest_slot;
-        }
-        g_cli_drivers[slot] = driver;
+            g_cli_drivers[slot] = driver;
 
-        uint32_t now_tb = c360_timebase_ticks();
-        uint32_t bit = 1u << slot;
-        uint32_t is_new_tick = 0u;
-        if ((g_cur_tick_mask & bit) != 0u || g_cur_tick_mask == 0u || (now_tb - g_cur_tick_tb) > 199500u) {
-            is_new_tick = 1u;
-            ++g_cur_tick_seq;
-            g_cur_tick_mask = bit;
-            g_cur_tick_tb = now_tb;
-        } else {
-            g_cur_tick_mask |= bit;
-        }
-        g_cli_last_tick[slot] = g_cur_tick_seq;
+            uint32_t now_tb = c360_timebase_ticks();
+            uint32_t bit = 1u << slot;
+            uint32_t is_new_tick = 0u;
+            uint32_t cur_mask = g_cur_tick_mask;
+            if ((cur_mask & bit) != 0u || cur_mask == 0u || (now_tb - g_cur_tick_tb) > 199500u) {
+                is_new_tick = 1u;
+                ++g_cur_tick_seq;
+                if (g_cur_tick_seq == 0u) g_cur_tick_seq = 1u;
+                g_cur_tick_mask = bit;
+                g_cur_tick_tb = now_tb;
+            } else {
+                g_cur_tick_mask = cur_mask | bit;
+            }
+            g_cli_last_tick[slot] = g_cur_tick_seq;
 
-        uint32_t wr = g_audio_wr;
-        uint32_t rd = __atomic_load_n(&g_audio_rd, __ATOMIC_ACQUIRE);
-        if ((wr - rd) < C360_AUDIO_Q_SLOTS) {
-            C360AudioQueueEntry *ent = &g_audio_q[wr & C360_AUDIO_Q_MASK];
-            ent->is_new_tick = is_new_tick;
-            c360_copy_words(ent->words, samples_bits, C360_AUDIO_FRAME_WORDS);
-            __atomic_store_n(&g_audio_wr, wr + 1u, __ATOMIC_RELEASE);
+            uint32_t wr = g_audio_wr;
+            uint32_t rd = __atomic_load_n(&g_audio_rd, __ATOMIC_ACQUIRE);
+            if ((wr - rd) < C360_AUDIO_Q_SLOTS) {
+                C360AudioQueueEntry *ent = &g_audio_q[wr & C360_AUDIO_Q_MASK];
+                ent->is_new_tick = is_new_tick;
+                c360_copy_words(ent->words, samples_bits, C360_AUDIO_FRAME_WORDS);
+                __atomic_store_n(&g_audio_wr, wr + 1u, __ATOMIC_RELEASE);
+            }
+            __atomic_store_n(&g_hook_lock, 0u, __ATOMIC_RELEASE);
         }
     }
     PFN_XAudioSubmit orig = (PFN_XAudioSubmit)(uintptr_t)g_xaudio_trampoline;
@@ -487,14 +499,14 @@ static void ReloadStreamConfigFromDisk(void) {
     next.audio_port          = c360_json_uint(g_cfg_buf, n, "audio_port", C360_DEFAULT_AUDIO_PORT);
     next.video_port          = c360_json_uint(g_cfg_buf, n, "video_port", C360_DEFAULT_VIDEO_PORT);
     next.video_fps           = c360_json_uint(g_cfg_buf, n, "video_fps", 20u);
-    next.video_width         = c360_json_uint(g_cfg_buf, n, "video_width", 640u);
-    next.video_height        = c360_json_uint(g_cfg_buf, n, "video_height", 360u);
+    next.video_width         = c360_json_uint(g_cfg_buf, n, "video_width", 480u);
+    next.video_height        = c360_json_uint(g_cfg_buf, n, "video_height", 272u);
 
     if (next.audio_port == 0u || next.audio_port > 65535u) next.audio_port = C360_DEFAULT_AUDIO_PORT;
     if (next.video_port == 0u || next.video_port > 65535u) next.video_port = C360_DEFAULT_VIDEO_PORT;
     if (next.video_fps < 5u || next.video_fps > 30u) next.video_fps = 20u;
-    if (next.video_width < 320u || next.video_width > C360_MAX_VID_W) next.video_width = 640u;
-    if (next.video_height < 180u || next.video_height > C360_MAX_VID_H) next.video_height = 360u;
+    if (next.video_width < 320u || next.video_width > C360_MAX_VID_W) next.video_width = 480u;
+    if (next.video_height < 176u || next.video_height > C360_MAX_VID_H) next.video_height = 272u;
 
     g_cfg.audio_port          = next.audio_port;
     g_cfg.video_port          = next.video_port;
@@ -678,14 +690,24 @@ static uint32_t AudioSenderThread(void *param) {
     int32_t sock = -1;
     uint32_t caller = C360_XNCALLER_SYSAPP;
     uint32_t fail_streak = 0u;
+    uint32_t idle_loops = 0u;
 
     while (g_running) {
         uint32_t rd = g_audio_rd;
         uint32_t wr = __atomic_load_n(&g_audio_wr, __ATOMIC_ACQUIRE);
         if (rd == wr) {
+            if (g_mix_has_data && sock != -1 && g_cfg.audio_enabled && g_cfg.target_ip_be != 0u) {
+                ++idle_loops;
+                if (idle_loops >= 5u) {
+                    (void)FlushMixedAudioFrame(sock, caller, g_cfg.target_ip_be, g_cfg.audio_port, g_cfg.audio_surround);
+                    g_mix_has_data = 0u;
+                    idle_loops = 0u;
+                }
+            }
             c360_sleep_ms(2u);
             continue;
         }
+        idle_loops = 0u;
 
         uint32_t ip_be = g_cfg.target_ip_be;
         uint32_t port  = g_cfg.audio_port;
@@ -693,6 +715,7 @@ static uint32_t AudioSenderThread(void *param) {
         if (!g_cfg.audio_enabled || ip_be == 0u) {
             __atomic_store_n(&g_audio_rd, wr, __ATOMIC_RELEASE);
             g_mix_has_data = 0u;
+            g_cur_tick_mask = 0u;
             if (sock != -1) {
                 (void)NetDll_closesocket(caller, sock);
                 sock = -1;
@@ -818,29 +841,37 @@ static uint32_t CaptureActiveFrontbufferJpeg(uint16_t out_w, uint16_t out_h) {
     uint32_t pitch_aligned = (pitch + 31u) & ~31u;
     uint32_t pitch_tiles = pitch_aligned >> 5;
 
-    /* Prefer 64KB physical window (0xA0000000) when valid, fallback to 16MB window (0xC0000000) */
+    /* Check all 3 Xbox 360 physical windows: 64KB (0xA), 16MB (0xC), 4KB (0xE) across start/mid/end */
+    static const uint32_t kPhysWin[3] = { 0xA0000000u, 0xC0000000u, 0xE0000000u };
     uint32_t phys_masked = phys_fb & 0x1FFFFFFFu;
-    uint32_t max_off = c360_tiled_2d_32bpp(fb_w - 1u, fb_h - 1u, pitch_tiles);
-    uint32_t base_va = 0xA0000000u | phys_masked;
-    if (!MmIsAddressValid((const void *)(uintptr_t)base_va) ||
-        !MmIsAddressValid((const void *)(uintptr_t)(base_va + max_off))) {
-        base_va = 0xC0000000u | phys_masked;
-        if (!MmIsAddressValid((const void *)(uintptr_t)base_va) ||
-            !MmIsAddressValid((const void *)(uintptr_t)(base_va + max_off))) {
-            return 0u;
-        }
-    }
-
-    const uint32_t *fb_words = (const uint32_t *)(uintptr_t)base_va;
     uint32_t fmt = (ctrl >> 8) & 7u; /* 0 = ARGB8888, 1 = ARGB2101010 (10-bit retail games) */
     uint32_t is_10bit = (fmt == 1u || di.front_buffer_pixel_format == 1u) ? 1u : 0u;
+    uint32_t swap_rb  = ((ctrl & 0x01000000u) != 0u) ? 1u : 0u;
+    uint32_t is_tiled = ((ctrl & 0x00010000u) != 0u) || ((ctrl & 0x00300000u) != 0u) || (fmt <= 2u);
+    uint32_t max_off = is_tiled
+        ? c360_tiled_2d_32bpp(fb_w - 1u, fb_h - 1u, pitch_tiles)
+        : (((fb_h - 1u) * pitch + (fb_w - 1u)) << 2);
+    uint32_t mid_off = max_off >> 1;
+
+    uint32_t base_va = 0u;
+    for (uint32_t wi = 0u; wi < 3u; ++wi) {
+        uint32_t cand = kPhysWin[wi] | phys_masked;
+        if (MmIsAddressValid((const void *)(uintptr_t)cand) &&
+            MmIsAddressValid((const void *)(uintptr_t)(cand + mid_off)) &&
+            MmIsAddressValid((const void *)(uintptr_t)(cand + max_off))) {
+            base_va = cand;
+            break;
+        }
+    }
+    if (base_va == 0u) return 0u;
+
+    const uint8_t *fb_bytes = (const uint8_t *)(uintptr_t)base_va;
     /*
      * Xenos frontbuffers are stored little-endian in RAM (BLACK = 0x000000FF, RED = 0x0000FFFF,
      * GREEN = 0x00FF00FF, BLUE = 0xFF0000FF) unless D1GRPH_SWAP_CNTL enables 8IN32 (swap_mode == 2).
-     * Always byte-swap when swap_mode != 2 so colors are 100% accurate (zero blue tint!).
+     * Single-cycle PowerPC lwbrx loads + byte-swaps directly when swap_mode != 2 (zero blue tint!).
      */
     uint32_t need_bswap = ((swap_r & 3u) != 2u) ? 1u : 0u;
-    uint32_t is_tiled = ((ctrl & 0x00010000u) != 0u) || ((ctrl & 0x00300000u) != 0u) || (fmt <= 2u);
 
     c360_update_coord_luts(fb_w, fb_h, out_w, out_h);
 
@@ -852,13 +883,22 @@ static uint32_t CaptureActiveFrontbufferJpeg(uint16_t out_w, uint16_t out_h) {
     int32_t cr_blk[64];
 
     for (uint32_t my = 0u; my < (uint32_t)out_h; my += 16u) {
+        /* Mid-frame safety check: abort cleanly if title exited / unmapped frontbuffer */
+        uint32_t row_sy0 = g_sy_lut[my];
+        uint32_t row_sy1 = g_sy_lut[(my + 15u < (uint32_t)out_h) ? (my + 15u) : ((uint32_t)out_h - 1u)];
+        uint32_t chk0 = is_tiled ? c360_tiled_2d_32bpp(0u, row_sy0, pitch_tiles) : ((row_sy0 * pitch) << 2);
+        uint32_t chk1 = is_tiled ? c360_tiled_2d_32bpp(fb_w - 1u, row_sy1, pitch_tiles) : ((row_sy1 * pitch + (fb_w - 1u)) << 2);
+        if (!MmIsAddressValid(fb_bytes + chk0) || !MmIsAddressValid(fb_bytes + chk1)) {
+            return 0u;
+        }
+
         for (uint32_t mx = 0u; mx < (uint32_t)out_w; mx += 16u) {
             /* Prefetch next macroblock's top-left pixel into L2 */
             if (mx + 16u < (uint32_t)out_w) {
                 uint32_t pf_off = is_tiled
-                    ? c360_tiled_2d_32bpp(g_sx_lut[mx + 16u], g_sy_lut[my], pitch_tiles)
-                    : ((g_sy_lut[my] * pitch + g_sx_lut[mx + 16u]) << 2);
-                __asm__ volatile("dcbt 0, %0" : : "r"(&fb_words[pf_off >> 2]));
+                    ? c360_tiled_2d_32bpp(g_sx_lut[mx + 16u], row_sy0, pitch_tiles)
+                    : ((row_sy0 * pitch + g_sx_lut[mx + 16u]) << 2);
+                __asm__ volatile("dcbt 0, %0" : : "r"(fb_bytes + pf_off));
             }
 
             /* Sample 16x16 MCU into 4 Y blocks + 1 subsampled Cb + 1 subsampled Cr block */
@@ -871,16 +911,33 @@ static uint32_t CaptureActiveFrontbufferJpeg(uint16_t out_w, uint16_t out_h) {
                 uint32_t half_y = (by & 1u) == 0u;
                 uint32_t cy_off = (by >> 1) << 3;
 
+                /* Precompute Y-dependent tiling components outside the 16-pixel inner loop */
+                uint32_t y_outer = (sy >> 5) * pitch_tiles;
+                uint32_t y_inner = ((sy >> 1) & 7u) << 3;
+                uint32_t y_bank  = ((sy >> 4) & 1u) << 11;
+                uint32_t y_pipe  = ((sy >> 3) & 1u) << 1;
+                uint32_t y_bit0  = (sy & 1u) << 4;
+                uint32_t lin_row = sy * pitch;
+
                 for (uint32_t bx = 0u; bx < 16u; ++bx) {
                     uint32_t dx = mx + bx;
                     if (dx >= (uint32_t)out_w) dx = (uint32_t)out_w - 1u;
                     uint32_t sx = g_sx_lut[dx];
 
-                    uint32_t byte_off = is_tiled
-                        ? c360_tiled_2d_32bpp(sx, sy, pitch_tiles)
-                        : ((sy * pitch + sx) << 2);
-                    uint32_t px = fb_words[byte_off >> 2];
-                    if (need_bswap) px = c360_bswap32(px);
+                    uint32_t byte_off;
+                    if (is_tiled) {
+                        uint32_t oib  = (((y_outer + (sx >> 5)) << 6) | (y_inner | (sx & 7u))) << 2;
+                        uint32_t pipe = ((sx >> 3) & 3u) ^ y_pipe;
+                        byte_off = y_bit0 | (pipe << 6) | y_bank |
+                                   (oib & 0xFu) | (((oib >> 4) & 1u) << 5) |
+                                   (((oib >> 5) & 7u) << 8) | ((oib >> 8) << 12);
+                    } else {
+                        byte_off = (lin_row + sx) << 2;
+                    }
+
+                    uint32_t px = need_bswap
+                        ? c360_load_u32_le(fb_bytes, byte_off)
+                        : c360_load_u32_be(fb_bytes, byte_off);
 
                     int32_t r, g, b;
                     if (is_10bit) {
@@ -891,6 +948,9 @@ static uint32_t CaptureActiveFrontbufferJpeg(uint16_t out_w, uint16_t out_h) {
                         r = (int32_t)((px >> 16) & 0xFFu);
                         g = (int32_t)((px >> 8)  & 0xFFu);
                         b = (int32_t)(px & 0xFFu);
+                    }
+                    if (swap_rb) {
+                        int32_t tmp = r; r = b; b = tmp;
                     }
 
                     /* Fixed-point RGB -> YCbCr centered around 0 (-128..+127) */
