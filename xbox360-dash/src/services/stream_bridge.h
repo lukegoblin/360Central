@@ -19,6 +19,7 @@ static const char* const kStreamConfigFilename = "stream_config.json";
 static const u8 kStreamVideoCodecJpeg   = 1;
 static const u8 kStreamVideoCodecRgb565 = 2;
 static const u8 kStreamVideoCodecBmp    = 3;
+static const u8 kStreamVideoCodecTiles  = 4;
 
 struct StreamBridgeConfig {
     bool audio_enabled;
@@ -28,9 +29,9 @@ struct StreamBridgeConfig {
     std::string target_ip;
     int audio_port;
     int video_port;
-    int video_fps;            // 15, 20, or 30
-    int video_width;          // 480 or 640
-    int video_height;         // 270 or 360
+    int video_fps;            // 12, 15, 20, 24, or 30
+    int video_width;          // 640, 800, 960, or 1280
+    int video_height;         // 360, 448, 544, or 720
 
     StreamBridgeConfig()
         : audio_enabled(false),
@@ -39,9 +40,9 @@ struct StreamBridgeConfig {
           guide_home_branding(true),
           audio_port(kStreamDefaultAudioUdpPort),
           video_port(kStreamDefaultVideoTcpPort),
-          video_fps(20),
-          video_width(480),
-          video_height(272) {}
+          video_fps(24),
+          video_width(640),
+          video_height(360) {}
 };
 
 // Shared persistence for Apps/360Central/stream_config.json (hot-reloaded by 360CentralPlugin.xex)

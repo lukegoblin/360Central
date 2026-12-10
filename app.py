@@ -5128,7 +5128,7 @@ def _companion_status_summary():
 
 COMPANION_MGR = comp_mod.CompanionManager(
     state_file=os.path.join(DATA_DIR, 'companion.json'),
-    app_version='0.0.15',
+    app_version='0.0.16-beta',
     status_provider=_companion_status_summary,
 )
 
@@ -6011,23 +6011,34 @@ class C360ObsPcmPlayer extends AudioWorkletProcessor {{
   constructor(opts) {{
     super();
     this.ch = (opts && opts.processorOptions && opts.processorOptions.channels) || 2;
-    this.cap = 24000;
+    this.cap = 32768;
     this.rings = [];
     for (let c = 0; c < this.ch; c++) this.rings.push(new Float32Array(this.cap));
     this.lastSample = new Float32Array(this.ch);
-    this.rd = 0; this.wr = 0; this.count = 0; this.srcSr = 48000; this.phase = 0; this.primed = false;
+    this.rd = 0; this.wr = 0; this.count = 0; this.srcSr = 48000; this.phase = 0; this.primed = false; this.fadeGain = 0;
     this.port.onmessage = (ev) => {{
       const d = ev.data;
       if (!d || !d.planes || !d.frames) return;
       const frames = d.frames;
       if (d.sr && d.sr >= 8000) this.srcSr = d.sr;
-      if (this.count + frames > 9600) {{
-        const drop = Math.max(0, this.count - 2880);
-        this.rd = (this.rd + drop) % this.cap;
+      const cap = this.cap;
+      if (this.count + frames > 14400) {{
+        const keep = 2400;
+        const drop = Math.max(0, this.count - keep);
+        const newRd = (this.rd + drop) % cap;
+        const xf = Math.min(64, keep);
+        for (let c = 0; c < this.ch; c++) {{
+          const ring = this.rings[c];
+          for (let i = 0; i < xf; i++) {{
+            const a = i / xf;
+            const oIdx = (this.rd + i) % cap, nIdx = (newRd + i) % cap;
+            ring[nIdx] = ring[oIdx] * (1.0 - a) + ring[nIdx] * a;
+          }}
+        }}
+        this.rd = newRd;
         this.count -= drop;
         this.phase = 0;
       }}
-      const cap = this.cap;
       for (let c = 0; c < this.ch; c++) {{
         const src = d.planes[c], ring = this.rings[c];
         let w = this.wr;
@@ -6036,16 +6047,17 @@ class C360ObsPcmPlayer extends AudioWorkletProcessor {{
       }}
       this.wr = (this.wr + frames) % cap;
       this.count += frames;
-      if (!this.primed && this.count >= 1920) this.primed = true;
+      if (!this.primed && this.count >= 1920) {{ this.primed = true; this.fadeGain = 0; }}
     }};
   }}
   process(_in, outputs) {{
     const out = outputs[0];
     if (!out || !out.length) return true;
-    const n = out[0].length, step = this.srcSr / sampleRate, minNeed = Math.ceil(step) + 1, cap = this.cap, ch = this.ch;
+    const n = out[0].length, driftAdj = Math.max(-0.004, Math.min(0.004, ((this.count - 2160) / 48000) * 0.15));
+    const step = (this.srcSr / sampleRate) * (1.0 + driftAdj), minNeed = Math.ceil(step) + 1, cap = this.cap, ch = this.ch;
     for (let i = 0; i < n; i++) {{
       if (!this.primed || this.count < minNeed) {{
-        this.primed = false;
+        this.primed = false; this.fadeGain = 0;
         for (let c = 0; c < out.length; c++) {{
           const sc = c < ch ? c : 0;
           this.lastSample[sc] *= 0.96;
@@ -6053,10 +6065,11 @@ class C360ObsPcmPlayer extends AudioWorkletProcessor {{
         }}
         continue;
       }}
-      const i0 = this.rd, i1 = (i0 + 1) >= cap ? 0 : (i0 + 1), frac = this.phase, inv = 1.0 - frac;
+      if (this.fadeGain < 1.0) this.fadeGain = Math.min(1.0, this.fadeGain + (1.0 / 128.0));
+      const g = this.fadeGain, i0 = this.rd, i1 = (i0 + 1) >= cap ? 0 : (i0 + 1), frac = this.phase, inv = 1.0 - frac;
       for (let c = 0; c < out.length; c++) {{
         const sc = c < ch ? c : (c % ch);
-        const v = this.rings[sc][i0] * inv + this.rings[sc][i1] * frac;
+        const v = (this.rings[sc][i0] * inv + this.rings[sc][i1] * frac) * g;
         out[c][i] = v; this.lastSample[sc] = v;
       }}
       this.phase += step;
@@ -6106,13 +6119,14 @@ registerProcessor('c360-obs-pcm', C360ObsPcmPlayer);`;
                     }}
                   }} else if (srcCh === 6) {{
                     const oL = planes[0], oR = planes[1];
+                    const softClip = (x) => {{ const ax = x < 0 ? -x : x; if (ax <= 0.85) return x; const y = 0.85 + 0.15 * Math.tanh((ax - 0.85) / 0.15); return x < 0 ? -y : y; }};
                     for (let i = 0; i < frames; i++) {{
                       const b = base + i * 12;
                       const fl = dv.getInt16(b, true) / 32768.0, fr = dv.getInt16(b + 2, true) / 32768.0;
                       const fc = dv.getInt16(b + 4, true) / 32768.0, lfe = dv.getInt16(b + 6, true) / 32768.0;
                       const bl = dv.getInt16(b + 8, true) / 32768.0, br = dv.getInt16(b + 10, true) / 32768.0;
-                      oL[i] = Math.tanh(fl + fc * 0.707 + lfe * 0.38 + bl * 0.78 - br * 0.14);
-                      oR[i] = Math.tanh(fr + fc * 0.707 + lfe * 0.38 + br * 0.78 - bl * 0.14);
+                      oL[i] = softClip(fl + fc * 0.707 + lfe * 0.35 + bl * 0.78 - br * 0.14);
+                      oR[i] = softClip(fr + fc * 0.707 + lfe * 0.35 + br * 0.78 - bl * 0.14);
                     }}
                   }} else {{
                     const oL = planes[0], oR = planes[1];

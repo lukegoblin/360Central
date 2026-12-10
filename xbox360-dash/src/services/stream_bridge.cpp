@@ -129,9 +129,9 @@ bool LoadStreamConfig(const std::string& dash_dir, StreamBridgeConfig& out_cfg) 
 
     if (out_cfg.audio_port <= 0) out_cfg.audio_port = kStreamDefaultAudioUdpPort;
     if (out_cfg.video_port <= 0) out_cfg.video_port = kStreamDefaultVideoTcpPort;
-    if (out_cfg.video_fps < 5 || out_cfg.video_fps > 30) out_cfg.video_fps = 15;
-    if (out_cfg.video_width < 160 || out_cfg.video_width > 1280) out_cfg.video_width = 640;
-    if (out_cfg.video_height < 90 || out_cfg.video_height > 720) out_cfg.video_height = 360;
+    if (out_cfg.video_fps < 5 || out_cfg.video_fps > 30) out_cfg.video_fps = 24;
+    if (out_cfg.video_width < 320 || out_cfg.video_width > 1280) out_cfg.video_width = 640;
+    if (out_cfg.video_height < 180 || out_cfg.video_height > 720) out_cfg.video_height = 360;
     return true;
 }
 

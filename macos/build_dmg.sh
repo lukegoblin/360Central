@@ -18,9 +18,9 @@ if [ ! -x "$VENV_DIR/bin/python" ]; then
     "$PYTHON_BIN" -m venv "$VENV_DIR"
 fi
 
-if ! "$VENV_DIR/bin/python" -c "import flask, internetarchive, requests, PyInstaller" >/dev/null 2>&1; then
+if ! "$VENV_DIR/bin/python" -c "import flask, internetarchive, requests, PIL, PyInstaller" >/dev/null 2>&1; then
     echo "==> Installing Python dependencies & PyInstaller"
-    "$VENV_DIR/bin/pip" install --upgrade pip flask internetarchive requests pyinstaller
+    "$VENV_DIR/bin/pip" install --upgrade pip flask internetarchive requests Pillow pyinstaller
 fi
 
 echo "==> Generating AppIcon.icns"
@@ -51,6 +51,8 @@ export PYINSTALLER_CONFIG_DIR="${PYINSTALLER_CONFIG_DIR:-$BUILD_DIR/pyi_cache}"
     --hidden-import ai_assistant \
     --hidden-import companion_server \
     --hidden-import stream_receiver \
+    --hidden-import PIL.Image \
+    --hidden-import PIL.JpegImagePlugin \
     --collect-all internetarchive \
     --collect-data certifi \
     "$ROOT_DIR/app.py"

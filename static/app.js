@@ -4051,10 +4051,13 @@ class Central360 {
             }
 
             const audioLayout = st.audio_layout || (st.audio_channels === 6 ? '5.1 Surround' : 'Stereo');
+            const vidDetail = st.video_active
+                ? `${st.video_width}x${st.video_height} @ ${st.video_fps}fps${st.video_codec_name ? ` (${this.escapeHtml(st.video_codec_name)})` : ''}`
+                : 'Waiting for Xbox';
             const chips = [
                 `<span class="badge badge-accent">Your PC IP: ${this.escapeHtml(st.host_ip || '127.0.0.1')}</span>`,
                 `<span class="badge ${st.audio_active ? 'badge-accent' : 'badge-guest'}">Audio: ${st.audio_active ? `${this.escapeHtml(audioLayout)} (${st.audio_kbps} kbps)` : 'Waiting for Xbox'}</span>`,
-                `<span class="badge ${st.video_active ? 'badge-accent' : 'badge-guest'}">Video: ${st.video_active ? `${st.video_width}x${st.video_height} @ ${st.video_fps}fps` : 'Waiting for Xbox'}</span>`,
+                `<span class="badge ${st.video_active ? 'badge-accent' : 'badge-guest'}">Video: ${vidDetail}</span>`,
             ];
             box.innerHTML = `
                 <div class="list-row-top" style="gap: 8px; flex-wrap: wrap; margin-bottom: 6px;">${chips.join('')}</div>
@@ -4342,7 +4345,7 @@ class C360PcmPlayer extends AudioWorkletProcessor {
   constructor(opts) {
     super();
     this.ch = (opts && opts.processorOptions && opts.processorOptions.channels) || 2;
-    this.cap = 24000;
+    this.cap = 32768;
     this.rings = [];
     for (let c = 0; c < this.ch; c++) this.rings.push(new Float32Array(this.cap));
     this.lastSample = new Float32Array(this.ch);
@@ -4352,20 +4355,32 @@ class C360PcmPlayer extends AudioWorkletProcessor {
     this.srcSr = 48000;
     this.phase = 0;
     this.primed = false;
+    this.fadeGain = 0;
     this.port.onmessage = (ev) => {
       const d = ev.data;
       if (!d || !d.planes || !d.frames) return;
       const frames = d.frames;
       if (d.sr && d.sr >= 8000) this.srcSr = d.sr;
-      // Keep max latency strictly bounded (~60ms target on burst overflow)
-      if (this.count + frames > 9600) {
-        const keep = 2880;
+      const cap = this.cap;
+      // Keep max latency strictly bounded with click-free 64-sample crossfade on burst trim
+      if (this.count + frames > 14400) {
+        const keep = 2400;
         const drop = Math.max(0, this.count - keep);
-        this.rd = (this.rd + drop) % this.cap;
+        const newRd = (this.rd + drop) % cap;
+        const xf = Math.min(64, keep);
+        for (let c = 0; c < this.ch; c++) {
+          const ring = this.rings[c];
+          for (let i = 0; i < xf; i++) {
+            const a = i / xf;
+            const oIdx = (this.rd + i) % cap;
+            const nIdx = (newRd + i) % cap;
+            ring[nIdx] = ring[oIdx] * (1.0 - a) + ring[nIdx] * a;
+          }
+        }
+        this.rd = newRd;
         this.count -= drop;
         this.phase = 0;
       }
-      const cap = this.cap;
       for (let c = 0; c < this.ch; c++) {
         const src = d.planes[c];
         const ring = this.rings[c];
@@ -4384,20 +4399,27 @@ class C360PcmPlayer extends AudioWorkletProcessor {
       }
       this.wr = (this.wr + frames) % cap;
       this.count += frames;
-      if (!this.primed && this.count >= 1920) this.primed = true;
+      if (!this.primed && this.count >= 1920) {
+        this.primed = true;
+        this.fadeGain = 0;
+      }
     };
   }
   process(_inputs, outputs) {
     const out = outputs[0];
     if (!out || !out.length) return true;
     const n = out[0].length;
-    const step = this.srcSr / sampleRate;
+    // Smooth micro-rate clock-drift controller (~45ms target fill, +/-0.4% max inaudible nudge)
+    const driftErr = (this.count - 2160) / 48000;
+    const driftAdj = Math.max(-0.004, Math.min(0.004, driftErr * 0.15));
+    const step = (this.srcSr / sampleRate) * (1.0 + driftAdj);
     const minNeed = Math.ceil(step) + 1;
     const cap = this.cap;
     const ch = this.ch;
     for (let i = 0; i < n; i++) {
       if (!this.primed || this.count < minNeed) {
         this.primed = false;
+        this.fadeGain = 0;
         for (let c = 0; c < out.length; c++) {
           const sc = c < ch ? c : 0;
           this.lastSample[sc] *= 0.96;
@@ -4405,13 +4427,17 @@ class C360PcmPlayer extends AudioWorkletProcessor {
         }
         continue;
       }
+      if (this.fadeGain < 1.0) {
+        this.fadeGain = Math.min(1.0, this.fadeGain + (1.0 / 128.0));
+      }
+      const g = this.fadeGain;
       const i0 = this.rd;
       const i1 = (i0 + 1) >= cap ? 0 : (i0 + 1);
       const frac = this.phase;
       const inv = 1.0 - frac;
       for (let c = 0; c < out.length; c++) {
         const sc = c < ch ? c : (c % ch);
-        const v = this.rings[sc][i0] * inv + this.rings[sc][i1] * frac;
+        const v = (this.rings[sc][i0] * inv + this.rings[sc][i1] * frac) * g;
         out[c][i] = v;
         this.lastSample[sc] = v;
       }
@@ -4503,10 +4529,16 @@ registerProcessor('c360-pcm-player', C360PcmPlayer);
                                 }
                             }
                         } else if (srcCh === 6) {
-                            // Spatial Virtual Surround downmix (ITU-R BS.775 + rear spatial width + LFE warmth)
+                            // Spatial Virtual Surround downmix with transparent soft-knee limiter (linear <= 0.85)
                             const outL = planes[0];
                             const outR = planes[1];
                             const spatial = (liveMode !== 'stereo');
+                            const softClip = (x) => {
+                                const ax = x < 0 ? -x : x;
+                                if (ax <= 0.85) return x;
+                                const y = 0.85 + 0.15 * Math.tanh((ax - 0.85) / 0.15);
+                                return x < 0 ? -y : y;
+                            };
                             for (let i = 0; i < frames; i++) {
                                 const b = base + i * 12;
                                 const fl  = dv.getInt16(b,      true) / 32768.0;
@@ -4515,13 +4547,13 @@ registerProcessor('c360-pcm-player', C360PcmPlayer);
                                 const lfe = dv.getInt16(b + 6,  true) / 32768.0;
                                 const bl  = dv.getInt16(b + 8,  true) / 32768.0;
                                 const br  = dv.getInt16(b + 10, true) / 32768.0;
-                                const center = fc * 0.707 + lfe * 0.38;
+                                const center = fc * 0.707 + lfe * 0.35;
                                 if (spatial) {
-                                    outL[i] = Math.tanh(fl + center + bl * 0.78 - br * 0.14);
-                                    outR[i] = Math.tanh(fr + center + br * 0.78 - bl * 0.14);
+                                    outL[i] = softClip(fl + center + bl * 0.78 - br * 0.14);
+                                    outR[i] = softClip(fr + center + br * 0.78 - bl * 0.14);
                                 } else {
-                                    outL[i] = Math.tanh(fl + center + bl * 0.707);
-                                    outR[i] = Math.tanh(fr + center + br * 0.707);
+                                    outL[i] = softClip(fl + center + bl * 0.707);
+                                    outR[i] = softClip(fr + center + br * 0.707);
                                 }
                             }
                         } else {

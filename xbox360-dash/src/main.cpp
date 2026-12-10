@@ -277,7 +277,7 @@ static bool EnsureFirstBootConsoleBackup(
     std::ostringstream os;
     os << "# 360Central Seamless First-Boot Console Snapshot\n";
     os << "# Generated automatically without interrupting dashboard launch.\n";
-    os << "dashboard_version = 0.0.15\n";
+    os << "dashboard_version = 0.0.16-beta\n";
     os << "cpu_temp_c = " << telemetry.cpu_temp_c << "\n";
     os << "gpu_temp_c = " << telemetry.gpu_temp_c << "\n";
     os << "edram_temp_c = " << telemetry.edram_temp_c << "\n";

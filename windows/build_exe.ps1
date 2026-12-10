@@ -130,7 +130,7 @@ $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 & $VenvPython -c "import sys
 try:
-    import flask, internetarchive, requests, certifi, webview, pythonnet, PyInstaller
+    import flask, internetarchive, requests, certifi, webview, pythonnet, PyInstaller, PIL
 except Exception:
     sys.exit(1)"
 $hasDeps = ($LASTEXITCODE -eq 0)
@@ -196,6 +196,8 @@ $pyiArgs = @(
     "--hidden-import", "ai_assistant",
     "--hidden-import", "companion_server",
     "--hidden-import", "stream_receiver",
+    "--hidden-import", "PIL.Image",
+    "--hidden-import", "PIL.JpegImagePlugin",
     "--hidden-import", "clr",
     "--hidden-import", "webview.platforms.winforms",
     "--hidden-import", "webview.platforms.edgechromium",

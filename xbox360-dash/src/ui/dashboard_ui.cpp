@@ -1399,14 +1399,16 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
                 stream_cfg_.video_enabled = !stream_cfg_.video_enabled;
                 act.type = ACTION_STREAM_SAVE_CONFIG;
             } else if (stream_menu_index_ == 3) {
-                if (stream_cfg_.video_width <= 480 && stream_cfg_.video_fps <= 20) {
-                    stream_cfg_.video_width = 480; stream_cfg_.video_height = 272; stream_cfg_.video_fps = 30;
-                } else if (stream_cfg_.video_width <= 480) {
-                    stream_cfg_.video_width = 640; stream_cfg_.video_height = 368; stream_cfg_.video_fps = 20;
-                } else if (stream_cfg_.video_fps < 30) {
-                    stream_cfg_.video_width = 640; stream_cfg_.video_height = 368; stream_cfg_.video_fps = 30;
+                if (stream_cfg_.video_width <= 640 && stream_cfg_.video_fps <= 24) {
+                    stream_cfg_.video_width = 640; stream_cfg_.video_height = 360; stream_cfg_.video_fps = 30;
+                } else if (stream_cfg_.video_width <= 640) {
+                    stream_cfg_.video_width = 800; stream_cfg_.video_height = 448; stream_cfg_.video_fps = 20;
+                } else if (stream_cfg_.video_width <= 800) {
+                    stream_cfg_.video_width = 960; stream_cfg_.video_height = 544; stream_cfg_.video_fps = 15;
+                } else if (stream_cfg_.video_width <= 960) {
+                    stream_cfg_.video_width = 1280; stream_cfg_.video_height = 720; stream_cfg_.video_fps = 12;
                 } else {
-                    stream_cfg_.video_width = 480; stream_cfg_.video_height = 272; stream_cfg_.video_fps = 20;
+                    stream_cfg_.video_width = 640; stream_cfg_.video_height = 360; stream_cfg_.video_fps = 24;
                 }
                 act.type = ACTION_STREAM_SAVE_CONFIG;
             } else if (stream_menu_index_ == 4 && in.btn_a) {
@@ -4635,10 +4637,11 @@ void DashboardUI::RenderStreamingOverlay() {
     DrawTextFitted(mx + 36.0f, my + 75.0f, sinfo, mw - 72.0f, 1.32f,
                    (!stream_cfg_.target_ip.empty() && network_online_) ? kColXboxGreen : kColWarning);
 
-    const char* qual_label = "Fast (480x272, 20 fps JPEG)";
-    if (stream_cfg_.video_width >= 640 && stream_cfg_.video_fps >= 28) qual_label = "Ultra (640x368, 30 fps JPEG)";
-    else if (stream_cfg_.video_width >= 640) qual_label = "Sharp (640x368, 20 fps JPEG)";
-    else if (stream_cfg_.video_fps >= 28) qual_label = "Smooth (480x272, 30 fps JPEG)";
+    const char* qual_label = "Balanced (640x360, 24 fps PC-Offload)";
+    if (stream_cfg_.video_width >= 1280) qual_label = "Native 720p (1280x720, 12 fps LAN)";
+    else if (stream_cfg_.video_width >= 960) qual_label = "Sharp HD (960x544, 15 fps PC-Offload)";
+    else if (stream_cfg_.video_width >= 800) qual_label = "Crisp HD (800x448, 20 fps PC-Offload)";
+    else if (stream_cfg_.video_fps >= 28) qual_label = "Smooth (640x360, 30 fps PC-Offload)";
 
     const bool plugin_live = IsResidentPluginLoaded();
     std::string rows[8];
