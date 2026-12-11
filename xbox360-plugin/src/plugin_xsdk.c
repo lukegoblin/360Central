@@ -50,6 +50,8 @@ enum {
     C360_DEFAULT_AUDIO_PORT = 36002,
     C360_DEFAULT_VIDEO_PORT = 36003,
     C360_VIDEO_CODEC_TILES  = 4,
+    C360_VIDEO_FLAG_KEYFRAME = 0x01,
+    C360_VIDEO_FLAG_LOADING  = 0x02,
 
     /* Tile modes for CODEC_TILE_565 (codec=4) */
     C360_TILE_SOLID   = 0,
@@ -1125,18 +1127,12 @@ static inline void c360_unpack_rgb32(
     *b = bb;
 }
 
-/* 2x2 ordered Bayer dither offsets for smooth, banding-free 8-bit -> RGB565 packing */
-static const uint8_t kC360DitherRB[4] = { 0u, 4u, 6u, 2u };
-static const uint8_t kC360DitherG[4]  = { 0u, 2u, 3u, 1u };
-
-static inline uint16_t c360_pack_rgb565_dither(uint32_t r, uint32_t g, uint32_t b, uint32_t d_idx) {
-    uint32_t dr = r + kC360DitherRB[d_idx];
-    uint32_t dg = g + kC360DitherG[d_idx];
-    uint32_t db = b + kC360DitherRB[d_idx];
-    if (dr > 255u) dr = 255u;
-    if (dg > 255u) dg = 255u;
-    if (db > 255u) db = 255u;
-    return (uint16_t)(((dr >> 3) << 11) | ((dg >> 2) << 5) | (db >> 3));
+/* Clean nearest-rounded 8-bit RGB -> RGB565 (zero checkerboard noise -> max SOLID/RLE compression!) */
+static inline uint16_t c360_pack_rgb565(uint32_t r, uint32_t g, uint32_t b) {
+    uint32_t rr = (r < 252u) ? (r + 4u) : 255u;
+    uint32_t gg = (g < 254u) ? (g + 2u) : 255u;
+    uint32_t bb = (b < 252u) ? (b + 4u) : 255u;
+    return (uint16_t)(((rr >> 3) << 11) | ((gg >> 2) << 5) | (bb >> 3));
 }
 
 /*
@@ -1204,11 +1200,11 @@ static uint32_t CaptureActiveFrontbufferTiles(
     if ((grph_en & 1u) == 0u) return 0u;
 
     uint32_t phys_fb = gpu_regs[REG_D1GRPH_PRIMARY_ADDR];
-    uint32_t pitch   = gpu_regs[REG_D1GRPH_PITCH];
-    uint32_t x_start = gpu_regs[REG_D1GRPH_X_START];
-    uint32_t y_start = gpu_regs[REG_D1GRPH_Y_START];
-    uint32_t x_end   = gpu_regs[REG_D1GRPH_X_END];
-    uint32_t y_end   = gpu_regs[REG_D1GRPH_Y_END];
+    uint32_t pitch   = gpu_regs[REG_D1GRPH_PITCH] & 0x3FFFu;
+    uint32_t x_start = gpu_regs[REG_D1GRPH_X_START] & 0x3FFFu;
+    uint32_t y_start = gpu_regs[REG_D1GRPH_Y_START] & 0x3FFFu;
+    uint32_t x_end   = gpu_regs[REG_D1GRPH_X_END] & 0x3FFFu;
+    uint32_t y_end   = gpu_regs[REG_D1GRPH_Y_END] & 0x3FFFu;
     uint32_t ctrl    = gpu_regs[REG_D1GRPH_CONTROL];
     uint32_t swap_r  = gpu_regs[REG_D1GRPH_SWAP_CNTL];
 
@@ -1252,9 +1248,9 @@ static uint32_t CaptureActiveFrontbufferTiles(
         fmt = 1u;
     }
     uint32_t swap_rb = (((ctrl & 0x01000000u) != 0u) || (((swap_r >> 4) & 3u) == 2u)) ? 1u : 0u;
-    uint32_t array_mode = (ctrl >> 20) & 0xFu;
-    /* Accurate hardware tiling flag (respects both tiled retail games & linear homebrew/emulators) */
-    uint32_t is_tiled = (((ctrl & 0x00010000u) != 0u) || (array_mode >= 2u)) ? 1u : 0u;
+    /* Xenos R500 D1GRPH_CONTROL uses bit 16 or bits 21:20 (including array_mode==1!) for 2D macro-tiling,
+       and all retail Xbox 360 32bpp VdSwap scanout surfaces are 2D macro-tiled. */
+    uint32_t is_tiled = (((ctrl & 0x00010000u) != 0u) || ((ctrl & 0x00300000u) != 0u) || (depth == 2u)) ? 1u : 0u;
 
     uint32_t pitch_aligned = (pitch + 31u) & ~31u;
     uint32_t pitch_tiles = pitch_aligned >> 5;
@@ -1266,10 +1262,11 @@ static uint32_t CaptureActiveFrontbufferTiles(
     uint32_t mid_off = max_off >> 1;
 
     /*
-     * Prefer uncached (0xE0000000) / WC-aliased (0xC0000000) physical windows first to avoid
-     * stale CPU L2 cache reads of GPU-resolved frontbuffers! Fall back to 0xA0000000 + dcbf.
+     * Prefer cached 64KB window (0xA0000000) paired with safe dcbf eviction per 128-byte line:
+     * 20x faster burst reads than uncached windows, zero stale L2 cache streaks, and zero game
+     * L2 cache pollution! Fall back to 0xC0000000 / 0xE0000000 (1-tap read) if only those are mapped.
      */
-    static const uint32_t kPhysWin[3] = { 0xE0000000u, 0xC0000000u, 0xA0000000u };
+    static const uint32_t kPhysWin[3] = { 0xA0000000u, 0xC0000000u, 0xE0000000u };
     uint32_t phys_masked = phys_fb & 0x1FFFFFFFu;
     uint32_t base_va = 0u;
     for (uint32_t wi = 0u; wi < 3u; ++wi) {
@@ -1289,11 +1286,12 @@ static uint32_t CaptureActiveFrontbufferTiles(
 
     c360_update_video_luts(src_x0, src_y0, fb_w, fb_h, pitch, is_tiled, depth, out_w, out_h);
 
-    /* Free same-cache-line 2x2 box filter when capturing 720p (1280x720) at exact 2:1 (640x360)! */
-    uint32_t exact_box2x2 = (is_tiled && depth == 2u &&
+    /* Free same-cache-line 2x2 box filter on cached window (0xA0000000) for 720p -> 640x360;
+       on uncached/WC windows (0xC/0xE) stick to 1 single load per pixel for max FPS! */
+    uint32_t exact_box2x2 = (need_dcbf && is_tiled && depth == 2u &&
                              (src_x0 & 1u) == 0u && (src_y0 & 1u) == 0u &&
                              fb_w == (uint32_t)out_w * 2u && fb_h == (uint32_t)out_h * 2u) ? 1u : 0u;
-    uint32_t horiz_avg2   = (!exact_box2x2 && is_tiled && depth == 2u &&
+    uint32_t horiz_avg2   = (need_dcbf && !exact_box2x2 && is_tiled && depth == 2u &&
                              fb_w >= (uint32_t)out_w + ((uint32_t)out_w >> 1)) ? 1u : 0u;
 
     uint32_t tiles_x = ((uint32_t)out_w + 15u) >> 4;
@@ -1307,8 +1305,9 @@ static uint32_t CaptureActiveFrontbufferTiles(
     for (uint32_t ty = 0u; ty < tiles_y; ++ty) {
         uint32_t my = ty << 4;
 
-        /* Mid-frame safety check: abort cleanly if display switched or title unmapped frontbuffer */
-        if (gpu_regs[REG_D1GRPH_PRIMARY_ADDR] != phys_fb || (gpu_regs[REG_D1GRPH_ENABLE] & 1u) == 0u) {
+        /* Mid-frame safety check: abort cleanly if display disabled or title unmapped frontbuffer.
+           Note: Do NOT abort on normal 60fps VdSwap frontbuffer flips — previous buffer stays mapped! */
+        if ((gpu_regs[REG_D1GRPH_ENABLE] & 1u) == 0u) {
             return 0u;
         }
         uint32_t dy_last = (my + 15u < (uint32_t)out_h) ? (my + 15u) : ((uint32_t)out_h - 1u);
@@ -1343,7 +1342,6 @@ static uint32_t CaptureActiveFrontbufferTiles(
                 uint32_t y_base = g_sy_off[dy];
                 uint32_t y_xor  = g_sy_xor[dy];
                 uint32_t row_i  = by << 4;
-                uint32_t d_row  = (by & 1u) << 1;
 
                 for (uint32_t bx = 0u; bx < 16u; ++bx) {
                     uint32_t dx = mx + bx;
@@ -1362,11 +1360,10 @@ static uint32_t CaptureActiveFrontbufferTiles(
                         c360_unpack_rgb32(p01, fmt, swap_rb, &r1, &g1, &b1);
                         c360_unpack_rgb32(p10, fmt, swap_rb, &r2, &g2, &b2);
                         c360_unpack_rgb32(p11, fmt, swap_rb, &r3, &g3, &b3);
-                        px565 = c360_pack_rgb565_dither(
+                        px565 = c360_pack_rgb565(
                             (r0 + r1 + r2 + r3 + 2u) >> 2,
                             (g0 + g1 + g2 + g3 + 2u) >> 2,
-                            (b0 + b1 + b2 + b3 + 2u) >> 2,
-                            d_row | (bx & 1u)
+                            (b0 + b1 + b2 + b3 + 2u) >> 2
                         );
                     } else if (depth == 2u) {
                         uint32_t p0 = need_bswap ? c360_load_u32_le(fb_bytes, byte_off) : c360_load_u32_be(fb_bytes, byte_off);
@@ -1380,7 +1377,7 @@ static uint32_t CaptureActiveFrontbufferTiles(
                             g = (g + g1 + 1u) >> 1;
                             b = (b + b1 + 1u) >> 1;
                         }
-                        px565 = c360_pack_rgb565_dither(r, g, b, d_row | (bx & 1u));
+                        px565 = c360_pack_rgb565(r, g, b);
                     } else {
                         /* 16bpp RGB565 frontbuffer */
                         uint16_t p16 = need_bswap ? c360_load_u16_le(fb_bytes, byte_off) : c360_load_u16_be(fb_bytes, byte_off);
@@ -1512,6 +1509,18 @@ static uint32_t SendAllTcp(uint32_t caller, int32_t sock, const uint8_t *buf, ui
     return 1u;
 }
 
+static uint32_t SendLoadingSignalTcp(uint32_t caller, int32_t sock, uint16_t out_w, uint16_t out_h) {
+    uint8_t pkt[17];
+    pkt[0] = 'C'; pkt[1] = '3'; pkt[2] = '6'; pkt[3] = '0'; pkt[4] = 'V'; pkt[5] = '1';
+    pkt[6] = C360_VIDEO_CODEC_TILES;
+    pkt[7] = C360_VIDEO_FLAG_LOADING;
+    c360_write_u16_le(&pkt[8], out_w);
+    c360_write_u16_le(&pkt[10], out_h);
+    c360_write_u32_le(&pkt[12], 1u);
+    pkt[16] = 0xFEu;
+    return SendAllTcp(caller, sock, pkt, 17u);
+}
+
 /* ---- Dedicated Background Thin-Tile Video Streamer Thread (Core 2, HW Thread 5) ---- */
 static uint32_t VideoSenderThread(void *param) {
     (void)param;
@@ -1525,6 +1534,7 @@ static uint32_t VideoSenderThread(void *param) {
     uint32_t frame_seq = 0u;
     uint32_t low_bw_streak = 0u;
     uint32_t low_bw_mode = 0u;
+    uint32_t empty_cap_streak = 0u;
     uint32_t seen_title_epoch = __atomic_load_n(&g_title_epoch, __ATOMIC_ACQUIRE);
 
     while (g_running) {
@@ -1538,17 +1548,30 @@ static uint32_t VideoSenderThread(void *param) {
                 sock = -1;
             }
             force_keyframe = 1u;
+            empty_cap_streak = 0u;
             c360_sleep_ms(200u);
             continue;
         }
 
-        /* Pause cleanly for 400ms during title launch/exit so GPU surface teardown never races */
+        uint16_t out_w = (uint16_t)(g_cfg.video_width & ~15u);
+        uint16_t out_h = (uint16_t)(g_cfg.video_height & ~1u);
+        if (out_w < 320u || out_w > C360_MAX_VID_W) out_w = 640u;
+        if (out_h < 180u || out_h > C360_MAX_VID_H) out_h = 360u;
+
+        /* Notify PC/OBS immediately during title launch/exit while keeping TCP socket alive! */
         uint32_t cur_epoch = __atomic_load_n(&g_title_epoch, __ATOMIC_ACQUIRE);
         if (cur_epoch != seen_title_epoch) {
             seen_title_epoch = cur_epoch;
             force_keyframe = 1u;
+            empty_cap_streak = 0u;
             c360_zero(g_tile_hash, sizeof(g_tile_hash));
-            c360_sleep_ms(400u);
+            if (sock != -1) {
+                if (!SendLoadingSignalTcp(caller, sock, out_w, out_h)) {
+                    (void)NetDll_closesocket(caller, sock);
+                    sock = -1;
+                }
+            }
+            c360_sleep_ms(350u);
             continue;
         }
 
@@ -1586,15 +1609,11 @@ static uint32_t VideoSenderThread(void *param) {
             force_keyframe = 1u;
             low_bw_mode = 0u;
             low_bw_streak = 0u;
+            empty_cap_streak = 0u;
             c360_zero(g_tile_hash, sizeof(g_tile_hash));
         }
 
         uint32_t t0 = c360_timebase_ticks();
-
-        uint16_t out_w = (uint16_t)(g_cfg.video_width & ~15u);
-        uint16_t out_h = (uint16_t)(g_cfg.video_height & ~1u);
-        if (out_w < 320u || out_w > C360_MAX_VID_W) out_w = 640u;
-        if (out_h < 180u || out_h > C360_MAX_VID_H) out_h = 360u;
 
         if (out_w != last_out_w || out_h != last_out_h) {
             last_out_w = out_w;
@@ -1606,10 +1625,11 @@ static uint32_t VideoSenderThread(void *param) {
         uint32_t is_kf = force_keyframe;
         uint32_t payload_bytes = CaptureActiveFrontbufferTiles(out_w, out_h, is_kf, frame_seq, low_bw_mode);
         if (payload_bytes > 0u) {
+            empty_cap_streak = 0u;
             uint8_t hdr[16];
             hdr[0] = 'C'; hdr[1] = '3'; hdr[2] = '6'; hdr[3] = '0'; hdr[4] = 'V'; hdr[5] = '1';
             hdr[6] = C360_VIDEO_CODEC_TILES;
-            hdr[7] = (uint8_t)(is_kf ? 1u : 0u);
+            hdr[7] = (uint8_t)(is_kf ? C360_VIDEO_FLAG_KEYFRAME : 0u);
             c360_write_u16_le(&hdr[8], out_w);
             c360_write_u16_le(&hdr[10], out_h);
             c360_write_u32_le(&hdr[12], payload_bytes);
@@ -1638,6 +1658,21 @@ static uint32_t VideoSenderThread(void *param) {
             } else if (tx_ms * 2u < target_ms) {
                 if (low_bw_streak > 0u) --low_bw_streak;
                 if (low_bw_streak == 0u) low_bw_mode = 0u;
+            }
+        } else {
+            /* Frontbuffer disabled/unmapped during game load -> reset tile hashes & keep TCP alive! */
+            ++empty_cap_streak;
+            force_keyframe = 1u;
+            c360_zero(g_tile_hash, sizeof(g_tile_hash));
+            if (empty_cap_streak >= 6u) {
+                if (!SendLoadingSignalTcp(caller, sock, out_w, out_h)) {
+                    (void)NetDll_closesocket(caller, sock);
+                    sock = -1;
+                    c360_sleep_ms(500u);
+                    continue;
+                }
+                c360_sleep_ms(220u);
+                continue;
             }
         }
 

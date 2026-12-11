@@ -31,7 +31,7 @@ Persistent TCP stream from Xbox 360 → PC/Mac; each frame is prefixed with a **
 |---|---|---|---|---|
 | `0` | 6 | `char[6]` | `magic` | `"C360V1"` |
 | `6` | 1 | `u8` | `codec` | `1` = JPEG, `2` = Raw RGB565 (LE), `3` = BMP, `4` = Dirty 16×16 Tile-Delta RGB565 (PC-Offloaded) |
-| `7` | 1 | `u8` | `flags` | For `codec=4`: Bit 0 = `1` Keyframe (reset canvas), `0` = Delta onto persistent canvas |
+| `7` | 1 | `u8` | `flags` | For `codec=4`: Bit 0 = `1` Keyframe (reset canvas); Bit 1 = `1` Title/Game Loading transition keepalive |
 | `8` | 2 | `u16` | `width` | e.g., `640`, `800`, `960`, or `1280` |
 | `10` | 2 | `u16` | `height` | e.g., `360`, `448`, `544`, or `720` |
 | `12` | 4 | `u32` | `payload_bytes` | Byte length of payload immediately following (`1 .. 4 MB`) |

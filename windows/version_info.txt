@@ -2,8 +2,8 @@
 # Windows PE Version Info resource for 360Central.exe (used by PyInstaller --version-file)
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(0, 0, 16, 0),
-    prodvers=(0, 0, 16, 0),
+    filevers=(0, 0, 17, 0),
+    prodvers=(0, 0, 17, 0),
     mask=0x3F,
     flags=0x0,
     OS=0x40004,
@@ -19,11 +19,11 @@ VSVersionInfo(
           [
             StringStruct(u'CompanyName', u'360Central'),
             StringStruct(u'FileDescription', u'360Central - Xbox 360, Original Xbox & Salvia Hub'),
-            StringStruct(u'FileVersion', u'0.0.16.0'),
+            StringStruct(u'FileVersion', u'0.0.17.0'),
             StringStruct(u'InternalName', u'360Central'),
             StringStruct(u'OriginalFilename', u'360Central.exe'),
             StringStruct(u'ProductName', u'360Central'),
-            StringStruct(u'ProductVersion', u'0.0.16-beta'),
+            StringStruct(u'ProductVersion', u'0.0.17-beta'),
           ]
         )
       ]

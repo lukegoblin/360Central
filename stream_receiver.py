@@ -27,14 +27,19 @@ import zlib
 
 try:
     from PIL import Image as _PILImage
+    from PIL import ImageDraw as _PILImageDraw
+    from PIL import ImageFont as _PILImageFont
     _HAS_PIL = True
     _PIL_BICUBIC = getattr(getattr(_PILImage, "Resampling", _PILImage), "BICUBIC")
 except Exception:
     _PILImage = None
+    _PILImageDraw = None
+    _PILImageFont = None
     _HAS_PIL = False
     _PIL_BICUBIC = None
 
 AUDIO_MAGIC = b"C360A1"
+LOADING_MAGIC = b"C360L1"
 VIDEO_MAGIC = b"C360V1"
 PAD_MAGIC = b"C360P1"
 DEFAULT_AUDIO_UDP_PORT = 36002
@@ -45,6 +50,9 @@ CODEC_JPEG = 1
 CODEC_RGB565 = 2
 CODEC_BMP = 3
 CODEC_TILE_565 = 4
+
+VIDEO_FLAG_KEYFRAME = 0x01
+VIDEO_FLAG_LOADING = 0x02
 
 TILE_SOLID = 0
 TILE_RAW565 = 1
@@ -404,6 +412,204 @@ def _build_standby_bmp(width=640, height=360):
 
 
 _STANDBY_BMP_BYTES = None
+_LOADING_FRAME_CACHE = {}
+_LOADING_CACHE_LOCK = threading.Lock()
+_PIL_FONT_CACHE = {}
+
+
+def _load_ui_font(size):
+    """Load a crisp cross-platform sans-serif font for the OBS Game Loading screen."""
+    cached = _PIL_FONT_CACHE.get(size)
+    if cached is not None:
+        return cached
+    candidates = [
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/Library/Fonts/Arial Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ]
+    font = None
+    for path in candidates:
+        try:
+            font = _PILImageFont.truetype(path, size)
+            break
+        except Exception:
+            continue
+    if font is None:
+        try:
+            font = _PILImageFont.load_default(size=size)
+        except Exception:
+            font = _PILImageFont.load_default()
+    _PIL_FONT_CACHE[size] = font
+    return font
+
+
+def _build_loading_bmp_fallback(phase=0, width=640, height=360):
+    """Pure-Python dark branded loading screen with animated Xbox-green progress bar (zero deps)."""
+    row_stride = ((width * 3) + 3) & ~3
+    bg = bytes((0x17, 0x11, 0x0D))
+    card = bytes((0x24, 0x1B, 0x14))
+    track = bytes((0x34, 0x2A, 0x22))
+    green = bytes((0x50, 0xB9, 0x3F))
+    xbox_green = bytes((0x10, 0x7C, 0x10))
+
+    card_x0, card_x1 = width // 6, (width * 5) // 6
+    card_y0, card_y1 = height // 4, (height * 3) // 4
+    bar_x0, bar_x1 = width // 4, (width * 3) // 4
+    bar_w = bar_x1 - bar_x0
+    seg_w = max(40, bar_w // 4)
+    pos = int(((phase % 12) / 11.0) * max(1, bar_w - seg_w))
+    seg_x0 = bar_x0 + pos
+    seg_x1 = min(bar_x1, seg_x0 + seg_w)
+    bar_y0, bar_y1 = height // 2 + 12, height // 2 + 24
+
+    bg_row = (bg * width).ljust(row_stride, b"\x00")
+    accent_row = (xbox_green * width).ljust(row_stride, b"\x00")
+    card_row = (bg * card_x0 + card * (card_x1 - card_x0) + bg * (width - card_x1)).ljust(row_stride, b"\x00")
+    bar_row = (
+        bg * card_x0
+        + card * (bar_x0 - card_x0)
+        + track * (seg_x0 - bar_x0)
+        + green * (seg_x1 - seg_x0)
+        + track * (bar_x1 - seg_x1)
+        + card * (card_x1 - bar_x1)
+        + bg * (width - card_x1)
+    ).ljust(row_stride, b"\x00")
+
+    rows = []
+    # BMP is bottom-to-top
+    for y in range(height - 1, -1, -1):
+        if y < 5 or y >= height - 5:
+            rows.append(accent_row)
+        elif bar_y0 <= y < bar_y1:
+            rows.append(bar_row)
+        elif card_y0 <= y < card_y1:
+            rows.append(card_row)
+        else:
+            rows.append(bg_row)
+    pixel_data = b"".join(rows)
+    img_size = len(pixel_data)
+    file_size = 54 + img_size
+    file_hdr = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, 54)
+    dib_hdr = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0, img_size, 2835, 2835, 0, 0)
+    return file_hdr + dib_hdr + pixel_data
+
+
+def get_loading_frame_bytes(title="", phase=0, width=1280, height=720):
+    """Render (and cache) a crisp 360Central-branded animated Game Loading screen for OBS & Desktop."""
+    clean_title = str(title or "").strip()[:72]
+    step = int(phase) % 12
+    w = 1280 if int(width or 0) >= 800 else 640
+    h = 720 if w == 1280 else 360
+    cache_key = (clean_title, step, w, h, _HAS_PIL)
+
+    with _LOADING_CACHE_LOCK:
+        cached = _LOADING_FRAME_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    if not _HAS_PIL:
+        data = _build_loading_bmp_fallback(step, w, h)
+        result = (data, "image/bmp")
+    else:
+        scale = w / 1280.0
+        img = _PILImage.new("RGB", (w, h), (11, 15, 22))
+        draw = _PILImageDraw.Draw(img)
+
+        # Subtle vertical slate gradient + Xbox-green accent strips top & bottom
+        for y in range(0, h, 4):
+            t = y / float(max(1, h - 1))
+            r = int(11 + 8 * t)
+            g = int(15 + 11 * t)
+            b = int(22 + 14 * t)
+            draw.rectangle((0, y, w, min(h, y + 4)), fill=(r, g, b))
+
+        bar_h = max(4, int(6 * scale))
+        draw.rectangle((0, 0, w, bar_h), fill=(16, 124, 16))
+        draw.rectangle((0, h - bar_h, w, h), fill=(16, 124, 16))
+
+        # Centered elevated card
+        cx0, cy0 = int(w * 0.14), int(h * 0.21)
+        cx1, cy1 = int(w * 0.86), int(h * 0.79)
+        rad = max(10, int(22 * scale))
+        try:
+            draw.rounded_rectangle((cx0, cy0, cx1, cy1), radius=rad, fill=(20, 27, 38), outline=(45, 62, 82), width=max(1, int(2 * scale)))
+        except Exception:
+            draw.rectangle((cx0, cy0, cx1, cy1), fill=(20, 27, 38), outline=(45, 62, 82))
+
+        # Brand pill
+        pill_w = int(310 * scale)
+        pill_h = int(38 * scale)
+        px0 = (w - pill_w) // 2
+        py0 = cy0 + int(42 * scale)
+        try:
+            draw.rounded_rectangle((px0, py0, px0 + pill_w, py0 + pill_h), radius=pill_h // 2, fill=(16, 124, 16))
+        except Exception:
+            draw.rectangle((px0, py0, px0 + pill_w, py0 + pill_h), fill=(16, 124, 16))
+
+        f_pill = _load_ui_font(max(11, int(19 * scale)))
+        f_head = _load_ui_font(max(18, int(44 * scale)))
+        f_title = _load_ui_font(max(14, int(30 * scale)))
+        f_sub = _load_ui_font(max(11, int(19 * scale)))
+
+        def _draw_centered(y_pos, text, font, fill):
+            try:
+                bbox = draw.textbbox((0, 0), text, font=font)
+                tw = bbox[2] - bbox[0]
+            except Exception:
+                tw = len(text) * 8
+            draw.text(((w - tw) // 2, y_pos), text, font=font, fill=fill)
+
+        _draw_centered(py0 + int(7 * scale), "360CENTRAL  •  LIVE STREAM", f_pill, (240, 255, 244))
+
+        dots = "." * ((step % 3) + 1)
+        _draw_centered(cy0 + int(112 * scale), f"LOADING GAME{dots}", f_head, (240, 246, 252))
+
+        subtitle_main = clean_title if clean_title else "Switching Title on Xbox 360"
+        _draw_centered(cy0 + int(180 * scale), subtitle_main, f_title, (86, 211, 100))
+
+        # Animated indeterminate progress track
+        tx0, tx1 = int(w * 0.25), int(w * 0.75)
+        ty0 = cy0 + int(252 * scale)
+        ty1 = ty0 + max(8, int(14 * scale))
+        tr_rad = max(4, (ty1 - ty0) // 2)
+        try:
+            draw.rounded_rectangle((tx0, ty0, tx1, ty1), radius=tr_rad, fill=(36, 48, 64))
+        except Exception:
+            draw.rectangle((tx0, ty0, tx1, ty1), fill=(36, 48, 64))
+
+        track_w = tx1 - tx0
+        seg_w = int(track_w * 0.28)
+        # Smooth ping-pong / forward sweep across track
+        frac = step / 11.0
+        sx0 = tx0 + int(frac * (track_w - seg_w))
+        sx1 = min(tx1, sx0 + seg_w)
+        try:
+            draw.rounded_rectangle((sx0, ty0, sx1, ty1), radius=tr_rad, fill=(63, 185, 80))
+        except Exception:
+            draw.rectangle((sx0, ty0, sx1, ty1), fill=(63, 185, 80))
+
+        _draw_centered(
+            cy0 + int(298 * scale),
+            "Video connection stays live — gameplay will appear automatically",
+            f_sub,
+            (158, 174, 194),
+        )
+
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=88, subsampling=0)
+        result = (buf.getvalue(), "image/jpeg")
+
+    with _LOADING_CACHE_LOCK:
+        if len(_LOADING_FRAME_CACHE) > 96:
+            _LOADING_FRAME_CACHE.clear()
+        _LOADING_FRAME_CACHE[cache_key] = result
+    return result
 
 
 def get_standby_bmp_bytes():
@@ -629,6 +835,10 @@ class StreamReceiverManager:
         self._video_height = 0
         self._video_codec = CODEC_TILE_565
         self._video_fps_window = collections.deque(maxlen=32)
+        self._video_loading = False
+        self._video_loading_title = ""
+        self._video_loading_since = 0.0
+        self._video_loading_hold_until = 0.0
 
         # Connected HTTP audio stream subscribers (bounded per-client queues for low latency)
         self._audio_subscribers = set()
@@ -746,6 +956,19 @@ class StreamReceiverManager:
                 t.join(timeout=2.0)
         return self.get_status()
 
+    def set_video_loading(self, title="", hold_seconds=0.0):
+        """Activate the seamless OBS/Desktop Game Loading screen without closing the MJPEG stream."""
+        now = time.time()
+        clean = str(title or "").strip()[:96]
+        with self._lock:
+            self._video_loading = True
+            if clean:
+                self._video_loading_title = clean
+            self._video_loading_since = now
+            if hold_seconds > 0.0:
+                self._video_loading_hold_until = max(self._video_loading_hold_until, now + hold_seconds)
+            self._video_cond.notify_all()
+
     def _audio_loop(self, stop_ev=None):
         ev = stop_ev or self._stop
         # Independent PC-side frozen-loop / emulator exit beep detector:
@@ -772,6 +995,15 @@ class StreamReceiverManager:
                 continue
             except OSError:
                 break
+
+            if len(data) >= 10 and data[:6] == LOADING_MAGIC:
+                _lflags, tlen = struct.unpack_from("<HH", data, 6)
+                title_str = ""
+                if tlen > 0 and 10 + tlen <= len(data):
+                    title_str = data[10:10 + tlen].decode("utf-8", errors="ignore").strip()
+                # Hold loading screen for 1.2s so final tearing-down dashboard frames don't flash back
+                self.set_video_loading(title=title_str, hold_seconds=1.2)
+                continue
 
             if len(data) <= 16 or data[:6] != AUDIO_MAGIC:
                 continue
@@ -905,6 +1137,7 @@ class StreamReceiverManager:
         except OSError:
             pass
         decoder = _VideoCanvasDecoder()
+        got_any_frame = False
         try:
             while not ev.is_set():
                 hdr = _recv_exact(conn, 16, ev)
@@ -919,11 +1152,26 @@ class StreamReceiverManager:
                 if len(payload) < payload_len:
                     break
 
+                now = time.time()
+                # Plugin explicit title-transition / frontbuffer-unmapped loading heartbeat
+                if (flags & VIDEO_FLAG_LOADING) or (codec == CODEC_TILE_565 and payload_len == 1 and payload[0] == 0xFE):
+                    with self._lock:
+                        self._video_loading = True
+                        self._video_loading_since = now
+                        self._video_last_rx = now
+                        self._video_source_ip = addr[0]
+                        if width > 0 and height > 0:
+                            self._video_width = int(width)
+                            self._video_height = int(height)
+                        self._video_cond.notify_all()
+                    continue
+
                 frame_bytes, frame_mime = decoder.decode(codec, flags, width, height, payload)
                 if not frame_bytes:
                     continue
 
-                now = time.time()
+                got_any_frame = True
+                is_idle_hb = (codec == CODEC_TILE_565 and payload_len == 1 and payload[0] == 0xFF)
                 with self._lock:
                     if self._video_last_rx > 0.0 and (now - self._video_last_rx) > 2.5:
                         self._video_fps_window.clear()
@@ -938,10 +1186,21 @@ class StreamReceiverManager:
                     self._latest_frame_bytes = frame_bytes
                     self._latest_frame_mime = frame_mime
                     self._latest_frame_seq += 1
+                    # Keep loading screen up during brief dashboard teardown hold window; clear on real game frame!
+                    if self._video_loading and not is_idle_hb and now >= self._video_loading_hold_until:
+                        self._video_loading = False
+                        self._video_loading_title = ""
+                        self._video_loading_hold_until = 0.0
                     self._video_cond.notify_all()
         finally:
             with self._lock:
                 self._video_clients.discard(conn)
+                # If live video connection dropped mid-session (e.g. Xbox title switch resetting XNet),
+                # switch smoothly to the Game Loading screen so OBS NEVER drops the video stream!
+                if got_any_frame and self._running and not ev.is_set() and not self._video_clients:
+                    self._video_loading = True
+                    self._video_loading_since = time.time()
+                    self._video_cond.notify_all()
             try:
                 conn.close()
             except OSError:
@@ -1103,34 +1362,99 @@ class StreamReceiverManager:
                 self._audio_subscribers.discard(q)
 
     def iter_video_mjpeg_frames(self, include_standby=True):
-        """Generator yielding multipart MJPEG/MBMP boundary frames for live desktop & OBS display."""
+        """Generator yielding continuous multipart MJPEG frames for OBS & Desktop.
+        Automatically bridges game launches and title transitions with an animated
+        'Loading Game...' screen so OBS NEVER drops or loses the video connection!
+        """
         last_seq = -1
         sent_initial = False
+        loading_phase = 0
+        next_loading_ts = 0.0
+        last_keepalive = 0.0
         while not self._stop.is_set():
+            frame = b""
+            mime = "image/jpeg"
+            render_loading = None
             with self._lock:
                 if not self._running:
                     break
-                if self._latest_frame_seq == last_seq or not self._latest_frame_bytes:
-                    if not sent_initial and include_standby and not self._latest_frame_bytes:
-                        frame = get_standby_bmp_bytes()
-                        mime = "image/bmp"
-                        last_seq = self._latest_frame_seq
-                        sent_initial = True
-                    else:
-                        self._video_cond.wait(timeout=0.5)
+                now = time.time()
+                mono = time.monotonic()
+                # Auto-expire loading state after 45s of total silence (e.g. console powered off)
+                if self._video_loading and (now - self._video_loading_since) > 45.0:
+                    self._video_loading = False
+                    self._video_loading_title = ""
+
+                if self._video_loading:
+                    wait_rem = next_loading_ts - mono
+                    if wait_rem > 0.005:
+                        self._video_cond.wait(timeout=min(0.18, wait_rem))
                         if not self._running:
                             break
-                        if self._latest_frame_seq == last_seq or not self._latest_frame_bytes:
-                            continue
+                        mono = time.monotonic()
+                    if self._video_loading:
+                        if mono >= next_loading_ts - 0.005:
+                            render_loading = (
+                                self._video_loading_title,
+                                loading_phase,
+                                self._video_width or 1280,
+                                self._video_height or 720,
+                            )
+                            loading_phase = (loading_phase + 1) % 12
+                            next_loading_ts = mono + 0.18
+                            sent_initial = True
+                    elif self._latest_frame_seq != last_seq and self._latest_frame_bytes:
                         last_seq = self._latest_frame_seq
                         frame = self._latest_frame_bytes
                         mime = self._latest_frame_mime
+                        next_loading_ts = 0.0
                         sent_initial = True
-                else:
+                elif self._latest_frame_seq != last_seq and self._latest_frame_bytes:
                     last_seq = self._latest_frame_seq
                     frame = self._latest_frame_bytes
                     mime = self._latest_frame_mime
+                    next_loading_ts = 0.0
                     sent_initial = True
+                elif not sent_initial and include_standby:
+                    frame = get_standby_bmp_bytes()
+                    mime = "image/bmp"
+                    last_seq = self._latest_frame_seq
+                    sent_initial = True
+                    last_keepalive = now
+                else:
+                    self._video_cond.wait(timeout=0.45)
+                    if not self._running:
+                        break
+                    now2 = time.time()
+                    mono2 = time.monotonic()
+                    if self._video_loading:
+                        render_loading = (
+                            self._video_loading_title,
+                            loading_phase,
+                            self._video_width or 1280,
+                            self._video_height or 720,
+                        )
+                        loading_phase = (loading_phase + 1) % 12
+                        next_loading_ts = mono2 + 0.18
+                        sent_initial = True
+                    elif self._latest_frame_seq != last_seq and self._latest_frame_bytes:
+                        last_seq = self._latest_frame_seq
+                        frame = self._latest_frame_bytes
+                        mime = self._latest_frame_mime
+                        next_loading_ts = 0.0
+                        sent_initial = True
+                    elif include_standby and (now2 - last_keepalive) >= 2.0:
+                        # Periodic keepalive frame so OBS Media Source / Browser Source never times out
+                        frame = self._latest_frame_bytes or get_standby_bmp_bytes()
+                        mime = self._latest_frame_mime if self._latest_frame_bytes else "image/bmp"
+                        last_keepalive = now2
+
+            # Render/fetch loading screen OUTSIDE self._lock so audio/video receivers are never stalled
+            if render_loading is not None:
+                frame, mime = get_loading_frame_bytes(*render_loading)
+
+            if not frame:
+                continue
             header = (
                 f"--c360frame\r\n"
                 f"Content-Type: {mime}\r\n"
@@ -1142,7 +1466,8 @@ class StreamReceiverManager:
         now = time.time()
         with self._lock:
             audio_active = self._running and (now - self._audio_last_rx) < 2.0 and self._audio_packets > 0
-            video_active = self._running and (now - self._video_last_rx) < 3.0 and self._video_frames > 0
+            video_loading = self._running and self._video_loading and (now - self._video_loading_since) <= 45.0
+            video_active = self._running and (video_loading or ((now - self._video_last_rx) < 3.0 and self._video_frames > 0))
 
             audio_kbps = 0.0
             if len(self._audio_rate_window) >= 2:
@@ -1152,7 +1477,7 @@ class StreamReceiverManager:
                     audio_kbps = round((total_b * 8.0) / (dt * 1000.0), 1)
 
             video_fps = 0.0
-            if len(self._video_fps_window) >= 2:
+            if not video_loading and len(self._video_fps_window) >= 2:
                 dt = self._video_fps_window[-1] - self._video_fps_window[0]
                 if dt > 0.05:
                     video_fps = round((len(self._video_fps_window) - 1) / dt, 1)
@@ -1176,13 +1501,15 @@ class StreamReceiverManager:
                 "audio_level": round(self._audio_level if audio_active else 0.0, 3),
                 "audio_listeners": len(self._audio_subscribers),
                 "video_active": video_active,
+                "video_loading": video_loading,
+                "video_loading_title": self._video_loading_title if video_loading else "",
                 "video_source_ip": self._video_source_ip if video_active else "",
                 "video_width": self._video_width if video_active else 0,
                 "video_height": self._video_height if video_active else 0,
                 "video_frames": self._video_frames,
                 "video_fps": video_fps if video_active else 0.0,
                 "video_codec": self._video_codec if video_active else 0,
-                "video_codec_name": CODEC_NAMES.get(self._video_codec, "Stream") if video_active else "",
+                "video_codec_name": ("Loading Game..." if video_loading else CODEC_NAMES.get(self._video_codec, "Stream")) if video_active else "",
                 "video_pc_encoder": "Pillow JPEG (4:4:4)" if _HAS_PIL else "Pure Python BMP",
             }
 

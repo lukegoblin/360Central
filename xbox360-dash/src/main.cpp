@@ -277,7 +277,7 @@ static bool EnsureFirstBootConsoleBackup(
     std::ostringstream os;
     os << "# 360Central Seamless First-Boot Console Snapshot\n";
     os << "# Generated automatically without interrupting dashboard launch.\n";
-    os << "dashboard_version = 0.0.16-beta\n";
+    os << "dashboard_version = 0.0.17-beta\n";
     os << "cpu_temp_c = " << telemetry.cpu_temp_c << "\n";
     os << "gpu_temp_c = " << telemetry.gpu_temp_c << "\n";
     os << "edram_temp_c = " << telemetry.edram_temp_c << "\n";
@@ -2244,6 +2244,10 @@ int main(int argc, char** argv) {
                 if ((stream_cfg.audio_enabled || stream_cfg.video_enabled) && stream_plugin_present &&
                     !c360::IsResidentPluginLoaded()) {
                     c360::EnsureResidentPluginLoaded(dash_dir);
+                }
+                // Tell paired PC / OBS Studio immediately to display the branded "Loading Game" screen
+                if (stream_cfg.video_enabled && !stream_cfg.target_ip.empty()) {
+                    stream_client.SendGameLoadingNotice(item_copy.title);
                 }
 #ifdef __XSDK__
                 dash_audio.Stop();

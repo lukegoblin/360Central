@@ -197,6 +197,8 @@ $pyiArgs = @(
     "--hidden-import", "companion_server",
     "--hidden-import", "stream_receiver",
     "--hidden-import", "PIL.Image",
+    "--hidden-import", "PIL.ImageDraw",
+    "--hidden-import", "PIL.ImageFont",
     "--hidden-import", "PIL.JpegImagePlugin",
     "--hidden-import", "clr",
     "--hidden-import", "webview.platforms.winforms",

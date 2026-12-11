@@ -4051,9 +4051,11 @@ class Central360 {
             }
 
             const audioLayout = st.audio_layout || (st.audio_channels === 6 ? '5.1 Surround' : 'Stereo');
-            const vidDetail = st.video_active
-                ? `${st.video_width}x${st.video_height} @ ${st.video_fps}fps${st.video_codec_name ? ` (${this.escapeHtml(st.video_codec_name)})` : ''}`
-                : 'Waiting for Xbox';
+            const vidDetail = st.video_loading
+                ? (st.video_loading_title ? `Loading: ${this.escapeHtml(st.video_loading_title)}...` : 'Loading Game...')
+                : (st.video_active
+                    ? `${st.video_width}x${st.video_height} @ ${st.video_fps}fps${st.video_codec_name ? ` (${this.escapeHtml(st.video_codec_name)})` : ''}`
+                    : 'Waiting for Xbox');
             const chips = [
                 `<span class="badge badge-accent">Your PC IP: ${this.escapeHtml(st.host_ip || '127.0.0.1')}</span>`,
                 `<span class="badge ${st.audio_active ? 'badge-accent' : 'badge-guest'}">Audio: ${st.audio_active ? `${this.escapeHtml(audioLayout)} (${st.audio_kbps} kbps)` : 'Waiting for Xbox'}</span>`,

@@ -129,6 +129,9 @@ public:
     // Transmits a crisp short UI feedback tone (0=nav tick, 1=confirm, 2=back) when dashboard audio is ON
     bool SendUiNavTone(int kind);
 
+    // Notifies paired PC/OBS immediately when a game is selected so OBS shows a branded "Loading Game" screen
+    bool SendGameLoadingNotice(const std::string& title_name);
+
     // Sends a single C360V1 TCP video frame (JPEG, RGB565, or BMP) synchronously
     bool SendVideoFrame(
         u8 codec,

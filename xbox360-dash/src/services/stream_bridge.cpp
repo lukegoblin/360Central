@@ -1077,6 +1077,53 @@ bool StreamBridgeClient::SendUiNavTone(int kind) {
     return SendAudioPcmFrame(&buf[0], frames, sr, 2, false);
 }
 
+bool StreamBridgeClient::SendGameLoadingNotice(const std::string& title_name) {
+    if ((!cfg_.video_enabled && !cfg_.audio_enabled) || cfg_.target_ip.empty()) return false;
+    if (!EnsureAudioSocket()) return false;
+
+    std::string clean = title_name;
+    if (clean.size() > 96) clean.resize(96);
+
+    u8 pkt[10 + 96];
+    std::memcpy(pkt, "C360L1", 6);
+    WriteU16LE(&pkt[6], static_cast<u16>(0x0001u)); // flag bit 0 = loading game
+    WriteU16LE(&pkt[8], static_cast<u16>(clean.size()));
+    if (!clean.empty()) {
+        std::memcpy(&pkt[10], clean.data(), clean.size());
+    }
+    const int pkt_len = static_cast<int>(10 + clean.size());
+
+    struct sockaddr_in dst;
+    std::memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(static_cast<unsigned short>(cfg_.audio_port > 0 ? cfg_.audio_port : kStreamDefaultAudioUdpPort));
+#ifdef __XSDK__
+    if (inet_pton(AF_INET, cfg_.target_ip.c_str(), &dst.sin_addr) != 1) return false;
+    int sent = -1;
+    if (audio_sock_ != C360_ST_INVALID) {
+        sent = static_cast<int>(sendto(
+            audio_sock_, reinterpret_cast<const char*>(pkt), pkt_len, 0,
+            reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst)
+        ));
+    } else if (xam_audio_handle_ != -1) {
+        sent = static_cast<int>(NetDll_sendto(
+            XNCALLER_TITLE, static_cast<int32_t>(xam_audio_handle_), pkt, pkt_len, 0,
+            &dst, static_cast<int32_t>(sizeof(dst))
+        ));
+    }
+    return sent == pkt_len;
+#else
+    unsigned long ip = inet_addr(cfg_.target_ip.c_str());
+    if (ip == INADDR_NONE) return false;
+    dst.sin_addr.s_addr = ip;
+    int sent = static_cast<int>(sendto(
+        audio_sock_, reinterpret_cast<const char*>(pkt), pkt_len, 0,
+        reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst)
+    ));
+    return sent == pkt_len;
+#endif
+}
+
 bool StreamBridgeClient::SendVideoFrame(
     u8 codec,
     u16 width,
