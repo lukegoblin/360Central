@@ -7,6 +7,8 @@
 
 **360Central** is an all-in-one desktop suite (**Windows**, **macOS**, **Linux**) and **native Xbox 360 replacement dashboard (`360Central.xex`)** for discovering, converting, organizing, and playing **Xbox 360 (GOD / XBLA / DLC / Title Updates)**, **Original Xbox**, and **[Salvia 360](https://github.com/danibiker/Salvia)** retro libraries — complete with **direct-boot retro launching**, **perfected Xbox Live anti-ban protection**, **LAN PC Companion pairing**, and **Xbox 360 → PC/Mac Network Audio (Bluetooth Audio Bridge) & Live Video streaming**.
 
+AI DISCLOSURE: This project has been planned and designed by a human being, but has been programmed almost totally by Google's Gemini. No art or video content was produced using AI.
+
 ---
 
 ## First-Use Quick Start
