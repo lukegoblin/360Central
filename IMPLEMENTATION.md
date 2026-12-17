@@ -8,34 +8,38 @@ This document explains how **360Central** is structured across the **Desktop App
 
 ```text
 360Central/
-├── app.py                        # Flask REST API (93 routes), auth, queue, AI runner, Companion & Stream routes
+├── app.py                        # Flask REST API, auth, queue, AI runner, Companion, Stream & OBS routes
 ├── xbox360_manager.py            # Binary parsers, XISO/GOD builder, deep auto-sort, FAT32 formatter,
 │                                 #   v5 .txbm, Drive Builder, Salvia BIOS Updater, Add-on matcher & AssetPrefetcher
 ├── ai_assistant.py               # Optional LM Studio / Ollama / OpenAI-compatible 15-tool agent (OFF by default)
-├── companion_server.py           # Cross-platform LAN PC Companion (UDP 36000 discovery + PIN/token + HTTP 36001)
-├── stream_receiver.py            # Pure-stdlib Xbox 360 Audio (UDP 36002 C360A1) & Video (TCP 36003 C360V1) receiver
-├── requirements.txt              # flask, internetarchive, requests
+├── companion_server.py           # Cross-platform LAN PC Companion (UDP 36000 + PIN/token + LAN HTTP 36001 + OBS scope)
+├── stream_receiver.py            # PC-offloaded Xbox 360 Audio (UDP 36002 C360A1 reorder/PLC) & Video (TCP 36003
+│                                 #   C360V1 tile decoder + Xbox360VideoEncoder 720p Lanczos/UnsharpMask JPEG thread)
+├── requirements.txt              # flask, internetarchive, requests, Pillow>=10.0
 ├── shared/
 │   ├── consoles.json             # Single source of truth for all 40+ console IDs, folders & extensions
 │   ├── txbm_schema.json          # Unified v5 .txbm schema shared by Desktop and Xbox 360 Dashboard
 │   ├── companion_api.md          # PC Companion LAN discovery, pairing & remote-queue wire spec
-│   └── stream_protocol.md        # C360A1 UDP PCM audio & C360V1 TCP video streaming spec
+│   └── stream_protocol.md        # C360A1 UDP PCM audio, C360L1 loading, C360P1 pad & C360V1 TCP chunked tile spec
 ├── templates/
-│   ├── index.html                # Multi-tab workspace (Discover, Queue, Library, Import, Drive Builder
-│   │                             #   [Playable Drive / Companion & Audio/Video / Advanced], AI Chat) + Spotlight Tour
+│   ├── index.html                # Multi-tab workspace (Discover, Queue, Library, Import, Drive Builder,
+│   │                             #   Stream & Link, AI Chat) + Spotlight Walkthrough Tour
 │   └── login.html                # Internet Archive / Guest auth view with horizontal 360Central logo
 ├── static/
-│   ├── app.js                    # Central360 SPA controller (Spotlight Tour, SSE AI, WebAudio BT player, polling)
+│   ├── app.js                    # Central360 SPA controller (Spotlight Tour, Fetch-Canvas MJPEG, WebAudio, polling)
+│   ├── c360_audio_worklet.js     # Shared AudioWorkletProcessor (Catmull-Rom resampler, DC blocker, adaptive jitter + PLL)
 │   ├── style.css                 # Responsive dark CSS design system
 │   ├── app_icon.png              # 500x500 Xbox 360 orb app icon (favicon + source for .icns / .ico)
 │   └── app_logo.png              # Horizontal orb + "360 Central" wordmark logo (header, login, desktop splash)
-├── xbox360-dash/                 # Native C++98 / VS2010 Xbox 360 Dashboard (360Central.xex)
+├── xbox360-dash/                 # Native C++98 / xsdk / VS2010 Xbox 360 Dashboard (360Central.xex)
+│   ├── CMakeLists.txt            # Open-source xenosworks/xsdk CMake build (Dashboard + Resident Plugin)
 │   ├── 360CentralDash.sln        # VS2010 solution (360CentralDash + 360CentralPlugin)
 │   ├── 360CentralDash.vcxproj    # Xbox 360 XDK project (25 translation units, zero XDK files committed)
 │   ├── xex.xml                   # XEX2 TitleID (360C0001) & privileges manifest
-│   ├── BUILD.md                  # Local XDK / VS2010 build guide
+│   ├── BUILD.md                  # Local XDK / xsdk / VS2010 build guide
 │   ├── scripts/
 │   │   ├── build_xex.ps1         # Automated MSBuild compiler for Dashboard + Plugin -> ZIP
+│   │   ├── build_xsdk.sh         # Automated open-source xenosworks/xsdk compiler -> ZIP
 │   │   └── package_dash.py       # Pure-stdlib XEX2 validator & Apps/360Central/ release packager
 │   ├── themes/                   # Built-in JSON themes (360central-dark, aurora-blue, retro-crt, etc.)
 │   └── src/
@@ -51,7 +55,10 @@ This document explains how **360Central** is structured across the **Desktop App
 │   ├── 360CentralPlugin.vcxproj  # Release & Debug Xbox 360 DLL/XEX project
 │   ├── plugin_xex.xml            # System plugin XEX privileges
 │   ├── README.md                 # Plugin installation & architecture docs
-│   └── src/plugin_main.cpp       # hud.xex "360Central Home" UTF-16 patcher + XAudio hardware bus tap
+│   └── src/
+│       ├── plugin_main.cpp       # XDK variant: hud.xex patcher + XAudio hardware bus tap
+│       └── plugin_xsdk.c         # Clean-room xsdk variant (zero FPU/VMX/libc, <1 MB BSS at 0x91580000):
+│                                 #   5.1/stereo audio + 30fps timebase pipelined tile capture + Guide branding
 ├── salvia-bridge/                # Open-source Salvia 360 Direct-Boot bridge patch & handoff helper
 │   ├── direct_boot.patch         # Patch for Salvia 360 direct ROM launch via salvia_handoff.json
 │   ├── README.md                 # Integration instructions
@@ -70,7 +77,7 @@ This document explains how **360Central** is structured across the **Desktop App
 
 | File / Folder | Purpose |
 |---------------|---------|
-| `config.json` | Persists `download_folders` (system paths + all 40 Salvia console paths), `target` settings (Local/USB or FTP, v5 `.txbm`, `cover_source`, `auto_extract_validate`, `auto_sort_all_consoles`), and AI settings. |
+| `config.json` | Persists `download_folders` (system paths + all 40 Salvia console paths), `target` settings (Local/USB or FTP, v5 `.txbm`, `cover_source`, `auto_extract_validate`, `auto_sort_all_consoles`), `stream_settings` (`obs_enabled`, `pc_upscale_720p`), and AI settings. |
 | `companion_state.json` | Persists opt-in LAN Companion toggle, 6-digit pairing PIN, ports (`36000`/`36001`), and paired console bearer tokens. |
 | `download_history.json` | Newest-first ring buffer (max 500 entries) of downloads, destinations, and conversion notes. |
 | `.secret_key` | Persisted 256-bit Flask session key. |
@@ -116,15 +123,18 @@ All Xbox 360 C++ code strictly adheres to **C++98 / VS2010 XDK** (verified in CI
   * `launch_ini.cpp` — Full INI parser/writer with `EvaluateLiveSafety()` anti-ban auditor, 1-click `[Y]` Harden, and `plugin1..plugin5` management.
   * `smc_hardware.cpp` — Xbox 360 SMC temperature telemetry and safe manual/target fan control (`>=45%` safe floor).
   * `companion_client.cpp` & `direct_download.cpp` — UDP broadcast PC discovery (`36000`), PIN pairing, heavy-file gating (`>=150 MB`, Xbox 360/OG ISOs, `.7z`/`.rar` → PC Companion; lightweight retro ROMs → standalone on-console HTTP download).
-  * `stream_bridge.cpp` — Sends `C360A1` UDP 48 kHz stereo `s16le` PCM packets (with real-time paced stereo test chime), resolves EDRAM render targets via `device->Resolve(D3DRESOLVE_RENDERTARGET0, ...)` into `D3DFMT_LIN_A8R8G8B8` for `C360V1` TCP RGB565 video frames, and provides `PatchUtf16GuideHomeBuffer` (UTF-16BE & UTF-16LE).
-* **Resident Plugin (`xbox360-plugin/src/plugin_main.cpp`):** Loaded via DashLaunch `plugin2`. Runs a system thread (`ExCreateThread` flag `2`) that hot-reloads `stream_config.json` every 2s, patches `hud.xex` Guide `"Xbox Home"` strings to **`360Central Home`** in memory, and attaches `XAudioRegisterRenderDriverClient` (protected by non-blocking `TryEnterCriticalSection`) to stream live in-game 48 kHz stereo audio over UDP `36002`.
+  * `stream_bridge.cpp` — Sends `C360A1` UDP 48 kHz 5.1/stereo `s16le` PCM packets (with real-time paced stereo test chime), resolves EDRAM render targets via `device->Resolve(D3DRESOLVE_RENDERTARGET0, ...)` into `D3DFMT_LIN_A8R8G8B8`, enables `TCP_NODELAY` with coalesced header sends for `C360V1` video frames (default `640×360 @ 30 fps`), and provides `PatchUtf16GuideHomeBuffer` (UTF-16BE & UTF-16LE).
+* **Resident Plugin (`xbox360-plugin/src/plugin_xsdk.c` & `plugin_main.cpp`):** Loaded via DashLaunch `plugin2`. The clean-room `plugin_xsdk.c` build (strictly zero FPU/VMX/libc, `< 1 MB` BSS at `0x91580000`) intercepts XAudio (`XAudioSubmitRenderDriverFrame` via bounded spin-try lock + 32-slot 170 ms ring buffer + linear headroom preservation & `c360_soft_clip_s16`), captures Xenos 2D macro-tiled frontbuffers on Core 2 HW Thread 5 using an exact 49.875 MHz 30 fps timebase pacer, deferred macro-tile `dcbf` cache eviction + `dcbt` prefetch, and pipelined 128 KB `C360_VIDEO_FLAG_MORE_TILES` TCP chunks, sends `0xFE` / `C360L1` Game Loading transitions across title launches, and patches `hud.xex` Guide labels to **`360Central Home`**.
 
 ---
 
-## 4. LAN PC Companion & Audio/Video Stream Receiver
+## 4. LAN PC Companion, PC-Offloaded Stream Receiver & OBS Studio Integration
 
-* **`companion_server.py` (`CompanionManager`):** Opt-in UDP `36000` discovery responder (`360CENTRAL_DISCOVER_V1`), cryptographic 6-digit PIN rotation, persistent per-console bearer tokens, and dedicated threaded Werkzeug LAN HTTP listener (`0.0.0.0:36001`) so the Desktop WebView stays bound to `127.0.0.1`.
-* **`stream_receiver.py` (`StreamReceiverManager`):** Pure-stdlib (zero PortAudio/PyAudio native dependencies) UDP `36002` audio receiver with stereo RMS VU meter, session-aware drop tracking, and bounded 24-packet per-subscriber queues feeding `/api/stream/audio.pcm` into Desktop WebAudio (which outputs directly to Windows/macOS Bluetooth headphones/AirPods/speakers); plus TCP `36003` video receiver converting RGB565→24-bit BMP and streaming multipart `/api/stream/video.mjpg`.
+* **`companion_server.py` (`CompanionManager`):** Opt-in UDP `36000` discovery responder (`360CENTRAL_DISCOVER_V1`), cryptographic 6-digit PIN rotation, persistent per-console bearer tokens, and dedicated threaded Werkzeug LAN HTTP listener (`0.0.0.0:36001`) scoped strictly to `/api/companion/*` and `/obs/*` (`_make_lan_scoped_wsgi`) so the Desktop WebView stays bound to `127.0.0.1` while serving stable permanent OBS URLs across restarts.
+* **`stream_receiver.py` (`StreamReceiverManager` & `Xbox360VideoEncoder`):**
+  * **Audio (UDP `36002`, `C360A1`):** Receives 48 kHz Stereo/5.1 PCM with a 10 ms sequence-ordered UDP jitter/reorder buffer (`audio_reordered`), 1–2 packet fade-out Packet Loss Concealment (`audio_plc_concealed`), frozen-loop emulator exit beep suppression, RMS VU meter, real-time 20 ms wall-clock paced WAV streaming (`iter_audio_wav_stream`), and coalesced `<HHI` framed chunks (`iter_audio_framed_chunks`) feeding the shared [`static/c360_audio_worklet.js`](static/c360_audio_worklet.js) `c360-pcm-player` processor (4-point Catmull-Rom cubic Hermite resampler, 12 Hz per-channel DC blocker, adaptive 50–90 ms jitter buffer, and `±0.35%` clock-drift PLL).
+  * **Video (TCP `36003`, `C360V1`):** Assembles single- or multi-chunk `CODEC_TILE_565` deltas (`VIDEO_FLAG_MORE_TILES`) into a flat RGB565 bytearray canvas (`_VideoCanvasDecoder`) with zero per-tile PIL object churn, then hands snapshots via a single-slot mailbox to the dedicated `Xbox360VideoEncoder` thread for C-native `BGR;16` decoding, bicubic half-tile restoration, optional Lanczos/Bicubic `1280×720` upscaling + `UnsharpMask`, and Pillow JPEG encoding (with pure-Python BMP fallback if Pillow is absent). Uniform `1280×720` JPEG standby probes and `C360L1`/`0xFE` Game Loading screens prevent OBS Media Source resolution/codec resets.
+  * **Desktop & OBS Renderers (`static/app.js` & `/obs/stream`):** Stream multipart `/api/stream/video.mjpg` and `/obs/video.mjpg` via `Fetch → createImageBitmap → <canvas>` with 4 s stall watchdogs (`bmp.close()` memory hygiene) and zero-flicker rendering.
 
 ---
 
@@ -144,7 +154,8 @@ All Xbox 360 C++ code strictly adheres to **C++98 / VS2010 XDK** (verified in CI
 | Drive Builder & BIOS | `/api/drive/{inspect,build,clean-system-updates}`, `/api/salvia/bios-{status,updater,updater/status,import-local}`, `/api/og/compat-{status,install}` | GET/POST | FAT32 format, BadBuilder, 360Central/Aurora/Salvia deploy, Salvia BIOS Updater & `HddX` compat |
 | Dashboard XDK & Salvia Bridge | `/api/dashboard/{toolchain,build,build/<id>,deploy,migration-inspect}`, `/api/salvia/{bridge-status,export-patch}` | GET/POST | Local XDK 1-click build/deploy, Aurora migration & Salvia Direct-Boot bridge |
 | PC Companion (LAN) | `/api/companion/server/{config,toggle}`, `/api/companion/{pair,status,discover/search,queue,queue/add,queue/pause,queue/resume,ai/run,ai/status/<id>,addons-for-game,sync-wishlist,stream/config}` | GET/POST | UDP discovery, PIN pairing, console remote search/queue/AI/add-ons & stream auto-start |
-| Audio/Video Stream | `/api/stream/status`, `/api/stream/toggle`, `/api/stream/audio.pcm`, `/api/stream/video.mjpg` | GET/POST | Live 48 kHz PCM Bluetooth bridge & multipart video stream |
+| Audio/Video Stream | `/api/stream/{status,toggle,settings,obs/toggle,audio.pcm,video.mjpg}` | GET/POST | Receiver control, PC 720p upscale toggle, OBS toggle, framed PCM & multipart MJPEG |
+| OBS Studio Sources | `/obs/{stream,audio_worklet.js,video.mjpg,audio.wav,audio.pcm}` | GET | Browser Source (`Fetch→Canvas` + AudioWorklet) & Media Sources (localhost & LAN `36001`) |
 | AI Assistant | `/api/ai/{settings,models,run,stream/<id>,status/<id>,cancel/<id>}` | GET/POST | Optional SSE-streaming tool-calling agent |
 | History & Pickers | `/api/download-history`, `/api/download-history/<id>`, `/api/browse-{folder,files}` | GET/POST/DELETE | Persistent history & native Win32/AppleScript/Tk pickers |
 
@@ -152,6 +163,6 @@ All Xbox 360 C++ code strictly adheres to **C++98 / VS2010 XDK** (verified in CI
 
 ## 6. Verification, CI & Extending 360Central
 
-* **CI Gate (`.github/workflows/ci.yml`):** Compiles all 25 C++98 dashboard units + `xbox360-plugin/src/plugin_main.cpp` with `-std=c++98 -Wall -Wextra -Werror -pthread`, compiles all Python modules with `py_compile`, and runs `python3 scripts/verify_repo_hygiene.py`.
+* **CI Gate (`.github/workflows/ci.yml`):** Verifies repo hygiene/manifests via `scripts/verify_repo_hygiene.py`, compiles all Python modules with `py_compile`, compiles all 25 C++98 dashboard units (`-std=c++98 -Wall -Wextra -Werror -pthread`), and builds both `360Central.xex` and `360CentralPlugin.xex` via clean-room `xenosworks/xsdk` + `build_xsdk.sh`.
 * **Adding a New Salvia Emulator Core:** Add the core to `shared/consoles.json` (plus Libretro mapping in `LIBRETRO_SYSTEM_MAP` in `xbox360_manager.py`). Both the Desktop app (`app.py`) and native Xbox 360 Dashboard (`xbox360-dash`) consume `shared/consoles.json` directly.
 * **Adding a New Xbox 360 Dashboard Source File:** Add it to `xbox360-dash/360CentralDash.vcxproj` and `.github/workflows/ci.yml`; `scripts/verify_repo_hygiene.py` enforces `.vcxproj` sync automatically.

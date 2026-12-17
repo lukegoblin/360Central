@@ -445,12 +445,24 @@ class Central360 {
         });
         document.getElementById('companionAutoFindXboxBtn')?.addEventListener('click', () => this.autoFindXboxOnLan('companion'));
         document.getElementById('streamListenAudioBtn')?.addEventListener('click', () => this.toggleWebAudioPlayback());
+        document.getElementById('streamAudioModeSelect')?.addEventListener('change', async () => {
+            if (this._audioPlayActive) {
+                this.stopWebAudioPlayback();
+                await this.toggleWebAudioPlayback();
+            }
+        });
+        document.getElementById('streamVideoQualitySelect')?.addEventListener('change', (e) => {
+            this.updateStreamPcQuality(e.target.value === '720p');
+        });
         document.getElementById('streamMuteAudioBtn')?.addEventListener('click', () => this.toggleWebAudioMute());
         document.getElementById('streamVolumeSlider')?.addEventListener('input', (e) => this.setWebAudioVolume(Number(e.target.value) / 100));
         document.getElementById('streamToggleVideoBtn')?.addEventListener('click', () => this.toggleStreamVideoFeed());
         document.getElementById('streamObsToggleBtn')?.addEventListener('click', () => this.toggleObsStreamSource());
         document.getElementById('streamFullscreenVideoBtn')?.addEventListener('click', () => {
-            document.getElementById('streamVideoImg')?.requestFullscreen?.();
+            const cvs = document.getElementById('streamVideoCanvas');
+            const img = document.getElementById('streamVideoImg');
+            const target = (cvs && cvs.style.display !== 'none') ? cvs : img;
+            target?.requestFullscreen?.();
         });
         document.querySelectorAll('[data-copy-input]').forEach(btn => {
             btn.addEventListener('click', () => {
@@ -4045,20 +4057,25 @@ class Central360 {
                 if (vidEl && urls.video_mjpg) vidEl.value = urls.video_mjpg;
                 if (audEl && urls.audio_wav) audEl.value = urls.audio_wav;
             }
+            const qSel = document.getElementById('streamVideoQualitySelect');
+            if (qSel && typeof st.video_pc_upscale_720p === 'boolean') {
+                qSel.value = st.video_pc_upscale_720p ? '720p' : 'native';
+            }
             if (vu) {
                 const pct = Math.min(100, Math.round((st.audio_level || 0) * 100));
                 vu.style.width = `${pct}%`;
             }
 
             const audioLayout = st.audio_layout || (st.audio_channels === 6 ? '5.1 Surround' : 'Stereo');
+            const audioStats = st.audio_reordered ? `, ${st.audio_reordered} reordered` : '';
             const vidDetail = st.video_loading
                 ? (st.video_loading_title ? `Loading: ${this.escapeHtml(st.video_loading_title)}...` : 'Loading Game...')
                 : (st.video_active
-                    ? `${st.video_width}x${st.video_height} @ ${st.video_fps}fps${st.video_codec_name ? ` (${this.escapeHtml(st.video_codec_name)})` : ''}`
+                    ? `${st.video_width}x${st.video_height} @ ${st.video_fps}fps${st.video_pc_encoder ? ` (${this.escapeHtml(st.video_pc_encoder)})` : ''}`
                     : 'Waiting for Xbox');
             const chips = [
                 `<span class="badge badge-accent">Your PC IP: ${this.escapeHtml(st.host_ip || '127.0.0.1')}</span>`,
-                `<span class="badge ${st.audio_active ? 'badge-accent' : 'badge-guest'}">Audio: ${st.audio_active ? `${this.escapeHtml(audioLayout)} (${st.audio_kbps} kbps)` : 'Waiting for Xbox'}</span>`,
+                `<span class="badge ${st.audio_active ? 'badge-accent' : 'badge-guest'}">Audio: ${st.audio_active ? `${this.escapeHtml(audioLayout)} (${st.audio_kbps} kbps${audioStats})` : 'Waiting for Xbox'}</span>`,
                 `<span class="badge ${st.video_active ? 'badge-accent' : 'badge-guest'}">Video: ${vidDetail}</span>`,
             ];
             box.innerHTML = `
@@ -4259,6 +4276,25 @@ class Central360 {
         }, 33);
     }
 
+    async updateStreamPcQuality(upscale720p) {
+        const out = document.getElementById('streamRxOutput');
+        try {
+            const res = await fetch('/api/stream/settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ pc_upscale_720p: Boolean(upscale720p) }),
+            });
+            const data = await this._parseJson(res);
+            if (!res.ok) throw new Error(data.error || 'Failed to update video setting');
+            await this.loadStreamReceiverStatus();
+            if (out) {
+                out.innerHTML = `<div class="success-box">PC Video Output set to <strong>${upscale720p ? 'Crisp 720p HD (PC Upscale &amp; Sharpen)' : 'Native Console Resolution'}</strong>.</div>`;
+            }
+        } catch (err) {
+            if (out) out.innerHTML = `<div class="error-inline">${this.escapeHtml(err.message)}</div>`;
+        }
+    }
+
     async toggleObsStreamSource() {
         const out = document.getElementById('streamRxOutput');
         const nextEnabled = !this._obsStreamEnabled;
@@ -4336,129 +4372,13 @@ class Central360 {
             this._audioGain.gain.value = this._audioMuted ? 0 : vol;
             this._audioGain.connect(this._audioCtx.destination);
 
-            // Continuous AudioWorklet ring buffer (eliminates per-packet clicks, 44.1kHz Bluetooth pitch/stutter,
-            // and 1.3ms scheduling overlaps!). Falls back cleanly to 20ms AudioBufferSourceNode if unavailable.
+            // Continuous studio AudioWorklet ring buffer (/static/c360_audio_worklet.js) with 4-point Catmull-Rom
+            // fractional resampling, 12Hz DC blocker, adaptive jitter buffer & clock-drift PLL.
             const workletCh = discrete51 ? 6 : 2;
             let workletNode = null;
             if (this._audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
                 try {
-                    const procCode = `
-class C360PcmPlayer extends AudioWorkletProcessor {
-  constructor(opts) {
-    super();
-    this.ch = (opts && opts.processorOptions && opts.processorOptions.channels) || 2;
-    this.cap = 32768;
-    this.rings = [];
-    for (let c = 0; c < this.ch; c++) this.rings.push(new Float32Array(this.cap));
-    this.lastSample = new Float32Array(this.ch);
-    this.rd = 0;
-    this.wr = 0;
-    this.count = 0;
-    this.srcSr = 48000;
-    this.phase = 0;
-    this.primed = false;
-    this.fadeGain = 0;
-    this.port.onmessage = (ev) => {
-      const d = ev.data;
-      if (!d || !d.planes || !d.frames) return;
-      const frames = d.frames;
-      if (d.sr && d.sr >= 8000) this.srcSr = d.sr;
-      const cap = this.cap;
-      // Keep max latency strictly bounded with click-free 64-sample crossfade on burst trim
-      if (this.count + frames > 14400) {
-        const keep = 2400;
-        const drop = Math.max(0, this.count - keep);
-        const newRd = (this.rd + drop) % cap;
-        const xf = Math.min(64, keep);
-        for (let c = 0; c < this.ch; c++) {
-          const ring = this.rings[c];
-          for (let i = 0; i < xf; i++) {
-            const a = i / xf;
-            const oIdx = (this.rd + i) % cap;
-            const nIdx = (newRd + i) % cap;
-            ring[nIdx] = ring[oIdx] * (1.0 - a) + ring[nIdx] * a;
-          }
-        }
-        this.rd = newRd;
-        this.count -= drop;
-        this.phase = 0;
-      }
-      for (let c = 0; c < this.ch; c++) {
-        const src = d.planes[c];
-        const ring = this.rings[c];
-        let w = this.wr;
-        if (src) {
-          for (let i = 0; i < frames; i++) {
-            ring[w] = src[i];
-            if (++w >= cap) w = 0;
-          }
-        } else {
-          for (let i = 0; i < frames; i++) {
-            ring[w] = 0;
-            if (++w >= cap) w = 0;
-          }
-        }
-      }
-      this.wr = (this.wr + frames) % cap;
-      this.count += frames;
-      if (!this.primed && this.count >= 1920) {
-        this.primed = true;
-        this.fadeGain = 0;
-      }
-    };
-  }
-  process(_inputs, outputs) {
-    const out = outputs[0];
-    if (!out || !out.length) return true;
-    const n = out[0].length;
-    // Smooth micro-rate clock-drift controller (~45ms target fill, +/-0.4% max inaudible nudge)
-    const driftErr = (this.count - 2160) / 48000;
-    const driftAdj = Math.max(-0.004, Math.min(0.004, driftErr * 0.15));
-    const step = (this.srcSr / sampleRate) * (1.0 + driftAdj);
-    const minNeed = Math.ceil(step) + 1;
-    const cap = this.cap;
-    const ch = this.ch;
-    for (let i = 0; i < n; i++) {
-      if (!this.primed || this.count < minNeed) {
-        this.primed = false;
-        this.fadeGain = 0;
-        for (let c = 0; c < out.length; c++) {
-          const sc = c < ch ? c : 0;
-          this.lastSample[sc] *= 0.96;
-          out[c][i] = this.lastSample[sc];
-        }
-        continue;
-      }
-      if (this.fadeGain < 1.0) {
-        this.fadeGain = Math.min(1.0, this.fadeGain + (1.0 / 128.0));
-      }
-      const g = this.fadeGain;
-      const i0 = this.rd;
-      const i1 = (i0 + 1) >= cap ? 0 : (i0 + 1);
-      const frac = this.phase;
-      const inv = 1.0 - frac;
-      for (let c = 0; c < out.length; c++) {
-        const sc = c < ch ? c : (c % ch);
-        const v = (this.rings[sc][i0] * inv + this.rings[sc][i1] * frac) * g;
-        out[c][i] = v;
-        this.lastSample[sc] = v;
-      }
-      this.phase += step;
-      const adv = Math.floor(this.phase);
-      if (adv > 0) {
-        this.phase -= adv;
-        this.rd = (this.rd + adv) % cap;
-        this.count -= adv;
-      }
-    }
-    return true;
-  }
-}
-registerProcessor('c360-pcm-player', C360PcmPlayer);
-`;
-                    const blob = new Blob([procCode], { type: 'application/javascript' });
-                    this._audioWorkletUrl = URL.createObjectURL(blob);
-                    await this._audioCtx.audioWorklet.addModule(this._audioWorkletUrl);
+                    await this._audioCtx.audioWorklet.addModule('/static/c360_audio_worklet.js?v=' + Date.now());
                     if (!this._audioStarting || !this._audioCtx) return;
                     workletNode = new AudioWorkletNode(this._audioCtx, 'c360-pcm-player', {
                         numberOfInputs: 0,
@@ -4489,10 +4409,10 @@ registerProcessor('c360-pcm-player', C360PcmPlayer);
                 out.innerHTML = `<div class="success-box">Listening for Xbox 360 game &amp; dashboard audio — ${modeMsg}.</div>`;
             }
 
-            const resp = await fetch('/api/stream/audio.pcm?framed=1', { signal: this._audioAbort.signal });
+            const resp = await fetch(`/api/stream/audio.pcm?framed=1&t=${Date.now()}`, { signal: this._audioAbort.signal, cache: 'no-store' });
             if (!resp.ok || !resp.body) throw new Error('Audio stream unavailable');
             const reader = resp.body.getReader();
-            let nextPlayTime = this._audioCtx.currentTime + 0.05;
+            let nextPlayTime = this._audioCtx.currentTime + 0.055;
             let carry = new Uint8Array(0);
 
             while (this._audioPlayActive && this._audioCtx) {
@@ -4507,22 +4427,27 @@ registerProcessor('c360-pcm-player', C360PcmPlayer);
 
                 while (off + 8 <= merged.byteLength) {
                     const sr = Math.max(8000, dv.getUint16(off, true) * 10);
-                    const srcCh = dv.getUint16(off + 2, true) || 2;
+                    const srcCh = dv.getUint16(off + 2, true);
                     const plen = dv.getUint32(off + 4, true);
-                    if (plen === 0 || plen > 65536) {
+                    if (plen === 0) {
+                        off += 8;
+                        continue;
+                    }
+                    if (plen > 65536) {
                         off = merged.byteLength;
                         break;
                     }
                     if (off + 8 + plen > merged.byteLength) break;
 
-                    const frames = Math.floor(plen / (srcCh * 2));
+                    const chSafe = srcCh || 2;
+                    const frames = Math.floor(plen / (chSafe * 2));
                     if (frames > 0) {
                         const base = off + 8;
-                        const use6ch = (srcCh === 6 && discrete51 && liveMode !== 'stereo');
+                        const use6ch = (chSafe === 6 && discrete51 && liveMode !== 'stereo');
                         const outCh = workletNode ? workletCh : (use6ch ? 6 : 2);
                         const planes = Array.from({ length: outCh }, () => new Float32Array(frames));
 
-                        if (srcCh === 6 && use6ch && outCh === 6) {
+                        if (chSafe === 6 && use6ch && outCh === 6) {
                             // Discrete 5.1 Surround Sound (FL, FR, FC, LFE, BL, BR)
                             for (let c = 0; c < 6; c++) {
                                 const chData = planes[c];
@@ -4530,7 +4455,7 @@ registerProcessor('c360-pcm-player', C360PcmPlayer);
                                     chData[i] = dv.getInt16(base + (i * 6 + c) * 2, true) / 32768.0;
                                 }
                             }
-                        } else if (srcCh === 6) {
+                        } else if (chSafe === 6) {
                             // Spatial Virtual Surround downmix with transparent soft-knee limiter (linear <= 0.85)
                             const outL = planes[0];
                             const outR = planes[1];
@@ -4562,8 +4487,8 @@ registerProcessor('c360-pcm-player', C360PcmPlayer);
                             const outL = planes[0];
                             const outR = planes[1];
                             for (let i = 0; i < frames; i++) {
-                                const s0 = dv.getInt16(base + (i * srcCh) * 2, true) / 32768.0;
-                                const s1 = srcCh >= 2 ? dv.getInt16(base + (i * srcCh + 1) * 2, true) / 32768.0 : s0;
+                                const s0 = dv.getInt16(base + (i * chSafe) * 2, true) / 32768.0;
+                                const s1 = chSafe >= 2 ? dv.getInt16(base + (i * chSafe + 1) * 2, true) / 32768.0 : s0;
                                 outL[i] = s0;
                                 outR[i] = s1;
                             }
@@ -4580,14 +4505,17 @@ registerProcessor('c360-pcm-player', C360PcmPlayer);
                                 audioBuf.copyToChannel(planes[c], c);
                             }
                             const now = this._audioCtx.currentTime;
-                            if (nextPlayTime < now + 0.002 || nextPlayTime > now + 0.35) {
-                                nextPlayTime = now + 0.06;
+                            if (nextPlayTime < now + 0.004 || nextPlayTime > now + 0.30) {
+                                nextPlayTime = now + 0.055;
                             }
+                            const leadErr = nextPlayTime - now - 0.055;
+                            const rate = Math.max(0.996, Math.min(1.004, 1.0 + leadErr * 0.15));
                             const src = this._audioCtx.createBufferSource();
                             src.buffer = audioBuf;
+                            src.playbackRate.value = rate;
                             src.connect(this._audioGain);
                             src.start(nextPlayTime);
-                            nextPlayTime += audioBuf.duration;
+                            nextPlayTime += audioBuf.duration / rate;
                         }
                     }
                     off += 8 + plen;
@@ -4646,11 +4574,12 @@ registerProcessor('c360-pcm-player', C360PcmPlayer);
 
     async toggleStreamVideoFeed() {
         const wrap = document.getElementById('streamVideoWrap');
+        const canvas = document.getElementById('streamVideoCanvas');
         const img = document.getElementById('streamVideoImg');
         const btn = document.getElementById('streamToggleVideoBtn');
         const fsBtn = document.getElementById('streamFullscreenVideoBtn');
         const out = document.getElementById('streamRxOutput');
-        if (!wrap || !img) return;
+        if (!wrap || (!canvas && !img)) return;
         const visible = Boolean(this._videoFeedActive) || wrap.style.display !== 'none';
         if (visible) {
             this.hideStreamVideoFeed();
@@ -4669,38 +4598,152 @@ registerProcessor('c360-pcm-player', C360PcmPlayer);
             }
             this._videoFeedActive = true;
             wrap.style.display = 'block';
-            img.onerror = () => {
-                if (!this._videoFeedActive) return;
-                clearTimeout(this._videoRetryTimer);
-                this._videoRetryTimer = setTimeout(() => {
-                    if (this._videoFeedActive && img) {
-                        img.src = `/api/stream/video.mjpg?t=${Date.now()}`;
-                    }
-                }, 1500);
-            };
-            img.src = `/api/stream/video.mjpg?t=${Date.now()}`;
             if (btn) {
                 btn.textContent = 'Watch Video: ON';
                 btn.className = 'btn btn-sm btn-outline';
             }
             if (fsBtn) fsBtn.style.display = 'inline-flex';
-            if (out) out.innerHTML = '<div class="success-box">Video preview active — enable Video on your Xbox 360 to see live screen here.</div>';
+            if (out) out.innerHTML = '<div class="success-box">Video preview active — enable Video on your Xbox 360 to see live 30fps HD screen here.</div>';
+
+            if (canvas && typeof createImageBitmap === 'function' && canvas.getContext) {
+                canvas.style.display = 'block';
+                if (img) img.style.display = 'none';
+                this._runDesktopMjpegCanvasLoop(canvas);
+            } else if (img) {
+                img.style.display = 'block';
+                if (canvas) canvas.style.display = 'none';
+                img.onerror = () => {
+                    if (!this._videoFeedActive) return;
+                    clearTimeout(this._videoRetryTimer);
+                    this._videoRetryTimer = setTimeout(() => {
+                        if (this._videoFeedActive && img) {
+                            img.src = `/api/stream/video.mjpg?t=${Date.now()}`;
+                        }
+                    }, 1500);
+                };
+                img.src = `/api/stream/video.mjpg?t=${Date.now()}`;
+            }
         }
+    }
+
+    async _runDesktopMjpegCanvasLoop(canvas) {
+        const ctx2d = canvas.getContext('2d', { alpha: false });
+        const concatU8 = (a, b) => {
+            const out = new Uint8Array(a.length + b.length);
+            out.set(a, 0);
+            out.set(b, a.length);
+            return out;
+        };
+        const findHeaderEnd = (buf) => {
+            for (let i = 0; i + 3 < buf.length; i++) {
+                if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) return i;
+            }
+            return -1;
+        };
+        let pendingBitmap = null;
+        let rafScheduled = false;
+        const drawFrame = () => {
+            rafScheduled = false;
+            const bmp = pendingBitmap;
+            pendingBitmap = null;
+            if (!bmp) return;
+            if (this._videoFeedActive && ctx2d) {
+                if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+                    canvas.width = bmp.width;
+                    canvas.height = bmp.height;
+                }
+                ctx2d.imageSmoothingEnabled = true;
+                ctx2d.imageSmoothingQuality = 'high';
+                ctx2d.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+            }
+            try { bmp.close(); } catch (_) {}
+        };
+
+        while (this._videoFeedActive) {
+            const ac = new AbortController();
+            this._videoAbort = ac;
+            let lastRxAt = Date.now();
+            const watchdog = setInterval(() => {
+                if (!this._videoFeedActive || Date.now() - lastRxAt > 4000) {
+                    try { ac.abort(); } catch (_) {}
+                }
+            }, 1000);
+            try {
+                const resp = await fetch(`/api/stream/video.mjpg?t=${Date.now()}`, { signal: ac.signal, cache: 'no-store' });
+                if (!resp.ok || !resp.body) throw new Error('Video stream unavailable');
+                const reader = resp.body.getReader();
+                let buf = new Uint8Array(0);
+                const dec = new TextDecoder('ascii');
+                while (this._videoFeedActive) {
+                    const { value, done } = await reader.read();
+                    if (done || !value || !this._videoFeedActive) break;
+                    lastRxAt = Date.now();
+                    buf = concatU8(buf, value);
+                    while (this._videoFeedActive) {
+                        const hdrEnd = findHeaderEnd(buf);
+                        if (hdrEnd < 0) {
+                            if (buf.length > 65536) buf = buf.slice(buf.length - 4096);
+                            break;
+                        }
+                        const hdrText = dec.decode(buf.subarray(0, hdrEnd));
+                        const mLen = /Content-Length:\s*(\d+)/i.exec(hdrText);
+                        if (!mLen) {
+                            buf = buf.slice(hdrEnd + 4);
+                            continue;
+                        }
+                        const frameLen = parseInt(mLen[1], 10);
+                        if (!frameLen || frameLen > 4194304) {
+                            buf = buf.slice(hdrEnd + 4);
+                            continue;
+                        }
+                        const mimeMatch = /Content-Type:\s*([^\r\n;]+)/i.exec(hdrText);
+                        const mime = mimeMatch ? mimeMatch[1].trim() : 'image/jpeg';
+                        const bodyStart = hdrEnd + 4;
+                        const bodyEnd = bodyStart + frameLen;
+                        if (buf.length < bodyEnd) break;
+                        const frameBytes = buf.slice(bodyStart, bodyEnd);
+                        const skipCrLf = (buf[bodyEnd] === 13 && buf[bodyEnd + 1] === 10) ? 2 : 0;
+                        buf = buf.slice(bodyEnd + skipCrLf);
+                        try {
+                            const bmp = await createImageBitmap(new Blob([frameBytes], { type: mime }));
+                            if (pendingBitmap) { try { pendingBitmap.close(); } catch (_) {} }
+                            pendingBitmap = bmp;
+                            if (!rafScheduled) {
+                                rafScheduled = true;
+                                requestAnimationFrame(drawFrame);
+                            }
+                        } catch (_) {}
+                    }
+                }
+            } catch (_) {
+                if (!this._videoFeedActive) break;
+                await new Promise(r => setTimeout(r, 800));
+            } finally {
+                clearInterval(watchdog);
+                if (this._videoAbort === ac) this._videoAbort = null;
+            }
+        }
+        if (pendingBitmap) { try { pendingBitmap.close(); } catch (_) {} pendingBitmap = null; }
     }
 
     hideStreamVideoFeed() {
         this._videoFeedActive = false;
+        try { this._videoAbort?.abort(); } catch (_) {}
+        this._videoAbort = null;
         clearTimeout(this._videoRetryTimer);
         this._videoRetryTimer = null;
         const wrap = document.getElementById('streamVideoWrap');
+        const canvas = document.getElementById('streamVideoCanvas');
         const img = document.getElementById('streamVideoImg');
         const btn = document.getElementById('streamToggleVideoBtn');
         const fsBtn = document.getElementById('streamFullscreenVideoBtn');
         if (wrap) wrap.style.display = 'none';
+        if (canvas) canvas.style.display = 'none';
         if (img) {
             img.onerror = null;
             img.src = '';
             img.removeAttribute('src');
+            img.style.display = 'none';
         }
         if (btn) {
             btn.textContent = 'Watch Video: OFF';

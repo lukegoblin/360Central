@@ -1,8 +1,8 @@
 # 360Central Network Audio (PC Bluetooth Bridge) & PC-Offloaded Video Streaming Protocol v2
 
 Enables an Xbox 360 running **360Central** (`360Central.xex` + resident `360CentralPlugin.xex`) to stream:
-1. **Low-latency 48 kHz Stereo / 5.1 Surround PCM Audio over LAN UDP (`port 36002`)** to a paired Windows or macOS machine running 360Central Desktop — allowing the PC/Mac to act as a **Bluetooth audio bridge** or **OBS Studio audio source**, with dual-layer frozen-buffer anti-beep protection on emulator/game exits.
-2. **PC-Offloaded Live Video over LAN TCP (`port 36003`)** (toggleable inside the Xbox 360 dashboard menu): the Xbox 360 sends ultra-thin dirty 16×16 tiles (`CODEC_TILE_565 = 4`) with zero DCT/Huffman CPU load, while the paired desktop/laptop performs persistent canvas reconstruction, bicubic upscaling, and high-quality 4:4:4 JPEG encoding for Desktop WebView & OBS Studio.
+1. **Low-latency 48 kHz Stereo / 5.1 Surround PCM Audio over LAN UDP (`port 36002`)** to a paired Windows or macOS machine running 360Central Desktop — with desktop-side UDP sequence reordering (10 ms jitter window), packet loss concealment (PLC), and dual-layer frozen-buffer anti-beep protection, feeding WebAudio (`AudioWorklet`) or OBS Studio.
+2. **PC-Offloaded 30 fps Live Video over LAN TCP (`port 36003`)** (toggleable inside the Xbox 360 dashboard menu): the Xbox 360 sends ultra-thin pipelined dirty 16×16 tiles (`CODEC_TILE_565 = 4`) with zero DCT/Huffman CPU load, while the paired desktop/laptop performs persistent canvas reconstruction, decoupled background JPEG encoding, optional 720p HD bicubic/Lanczos upscaling + unsharp masking, and OBS Studio / WebView streaming.
 3. **Guide HUD `"360Central Home"` Branding**: Resident `360CentralPlugin.xex` patches `hud.xex` `"Xbox Home"` labels to `"360Central Home"` while `launch.ini` routes `Default` directly back to `360Central.xex`.
 
 ---
@@ -31,7 +31,7 @@ Persistent TCP stream from Xbox 360 → PC/Mac; each frame is prefixed with a **
 |---|---|---|---|---|
 | `0` | 6 | `char[6]` | `magic` | `"C360V1"` |
 | `6` | 1 | `u8` | `codec` | `1` = JPEG, `2` = Raw RGB565 (LE), `3` = BMP, `4` = Dirty 16×16 Tile-Delta RGB565 (PC-Offloaded) |
-| `7` | 1 | `u8` | `flags` | For `codec=4`: Bit 0 = `1` Keyframe (reset canvas); Bit 1 = `1` Title/Game Loading transition keepalive |
+| `7` | 1 | `u8` | `flags` | For `codec=4`: Bit 0 = `1` Keyframe (reset canvas); Bit 1 = `1` Title/Game Loading transition keepalive; Bit 2 (`0x04`) = `1` More tile chunks follow for the same frame |
 | `8` | 2 | `u16` | `width` | e.g., `640`, `800`, `960`, or `1280` |
 | `10` | 2 | `u16` | `height` | e.g., `360`, `448`, `544`, or `720` |
 | `12` | 4 | `u32` | `payload_bytes` | Byte length of payload immediately following (`1 .. 4 MB`) |
@@ -61,7 +61,7 @@ Written atomically by `360Central.xex` whenever toggled in the Dashboard UI and 
   "target_ip": "192.168.1.50",
   "audio_port": 36002,
   "video_port": 36003,
-  "video_fps": 24,
+  "video_fps": 30,
   "video_width": 640,
   "video_height": 360
 }

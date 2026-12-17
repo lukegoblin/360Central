@@ -25,6 +25,9 @@ typedef SOCKET c360_st_sock_t;
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#if !defined(__XSDK__)
+#include <netinet/tcp.h>
+#endif
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -129,7 +132,7 @@ bool LoadStreamConfig(const std::string& dash_dir, StreamBridgeConfig& out_cfg) 
 
     if (out_cfg.audio_port <= 0) out_cfg.audio_port = kStreamDefaultAudioUdpPort;
     if (out_cfg.video_port <= 0) out_cfg.video_port = kStreamDefaultVideoTcpPort;
-    if (out_cfg.video_fps < 5 || out_cfg.video_fps > 30) out_cfg.video_fps = 24;
+    if (out_cfg.video_fps < 5 || out_cfg.video_fps > 30) out_cfg.video_fps = 30;
     if (out_cfg.video_width < 320 || out_cfg.video_width > 1280) out_cfg.video_width = 640;
     if (out_cfg.video_height < 180 || out_cfg.video_height > 720) out_cfg.video_height = 360;
     return true;
@@ -501,25 +504,35 @@ static bool SendVideoFrameIsolated(
             return false;
         }
         fcntl(s, F_SETFL, orig_fl & ~O_NONBLOCK);
+        int nodelay = 1;
+        setsockopt(s, IPPROTO_TCP, 1, &nodelay, sizeof(nodelay));
         sock = s;
         next_retry_unix = 0;
     }
 
-    u8 hdr[16];
-    std::memcpy(hdr, "C360V1", 6);
-    hdr[6] = codec;
-    hdr[7] = 0;
-    WriteU16LE(&hdr[8], width);
-    WriteU16LE(&hdr[10], height);
-    WriteU32LE(&hdr[12], payload_bytes);
+    // Coalesce 16-byte C360V1 header + first chunk into one send() to avoid Nagle/delayed-ACK stalls
+    u32 first_len = (payload_bytes > 32752u) ? 32752u : payload_bytes;
+    std::vector<u8> head_pkt(16u + first_len);
+    std::memcpy(&head_pkt[0], "C360V1", 6);
+    head_pkt[6] = codec;
+    head_pkt[7] = 0;
+    WriteU16LE(&head_pkt[8], width);
+    WriteU16LE(&head_pkt[10], height);
+    WriteU32LE(&head_pkt[12], payload_bytes);
+    std::memcpy(&head_pkt[16], payload, first_len);
 
-    int h_sent = send(sock, reinterpret_cast<const char*>(hdr), 16, 0);
-    if (h_sent != 16) {
-        C360_ST_CLOSE(sock);
-        sock = C360_ST_INVALID;
-        return false;
+    u32 h_sent = 0;
+    while (h_sent < static_cast<u32>(head_pkt.size())) {
+        int n = send(sock, reinterpret_cast<const char*>(&head_pkt[h_sent]),
+                     static_cast<int>(head_pkt.size() - h_sent), 0);
+        if (n <= 0) {
+            C360_ST_CLOSE(sock);
+            sock = C360_ST_INVALID;
+            return false;
+        }
+        h_sent += static_cast<u32>(n);
     }
-    u32 offset = 0;
+    u32 offset = first_len;
     while (offset < payload_bytes) {
         u32 remain = payload_bytes - offset;
         int chunk = (remain > 32768) ? 32768 : static_cast<int>(remain);
@@ -834,6 +847,10 @@ bool StreamBridgeClient::EnsureVideoSocket() {
         return false;
     }
     fcntl(s, F_SETFL, orig_fl & ~O_NONBLOCK);
+    {
+        int nodelay = 1;
+        setsockopt(s, IPPROTO_TCP, 1, &nodelay, sizeof(nodelay));
+    }
 #else
     unsigned long ip = inet_addr(cfg_.target_ip.c_str());
     if (ip == INADDR_NONE) {
@@ -849,6 +866,17 @@ bool StreamBridgeClient::EnsureVideoSocket() {
         video_next_retry_unix_ = now_u + 3ULL;
         return false;
     }
+#ifdef TCP_NODELAY
+    {
+        int nodelay = 1;
+#if defined(_XBOX) || defined(_WIN32)
+        setsockopt(static_cast<SOCKET>(s), IPPROTO_TCP, TCP_NODELAY,
+                   reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+#else
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+#endif
+    }
+#endif
 #endif
     video_sock_ = s;
     video_next_retry_unix_ = 0;
@@ -1134,22 +1162,30 @@ bool StreamBridgeClient::SendVideoFrame(
     if (!payload || payload_bytes == 0 || payload_bytes > 2 * 1024 * 1024) return false;
     if (!EnsureVideoSocket()) return false;
 
-    u8 hdr[16];
-    std::memcpy(hdr, "C360V1", 6);
-    hdr[6] = codec;
-    hdr[7] = 0;
-    WriteU16LE(&hdr[8], width);
-    WriteU16LE(&hdr[10], height);
-    WriteU32LE(&hdr[12], payload_bytes);
+    // Coalesce 16-byte C360V1 header + first chunk into one TCP send
+    u32 first_len = (payload_bytes > 32752u) ? 32752u : payload_bytes;
+    std::vector<u8> head_pkt(16u + first_len);
+    std::memcpy(&head_pkt[0], "C360V1", 6);
+    head_pkt[6] = codec;
+    head_pkt[7] = 0;
+    WriteU16LE(&head_pkt[8], width);
+    WriteU16LE(&head_pkt[10], height);
+    WriteU32LE(&head_pkt[12], payload_bytes);
+    std::memcpy(&head_pkt[16], payload, first_len);
 
-    int h_sent = send(video_sock_, reinterpret_cast<const char*>(hdr), 16, 0);
-    if (h_sent != 16) {
-        C360_ST_CLOSE(video_sock_);
-        video_sock_ = C360_ST_INVALID;
-        return false;
+    u32 h_sent = 0;
+    while (h_sent < static_cast<u32>(head_pkt.size())) {
+        int n = send(video_sock_, reinterpret_cast<const char*>(&head_pkt[h_sent]),
+                     static_cast<int>(head_pkt.size() - h_sent), 0);
+        if (n <= 0) {
+            C360_ST_CLOSE(video_sock_);
+            video_sock_ = C360_ST_INVALID;
+            return false;
+        }
+        h_sent += static_cast<u32>(n);
     }
 
-    u32 offset = 0;
+    u32 offset = first_len;
     while (offset < payload_bytes) {
         u32 remain = payload_bytes - offset;
         int chunk = (remain > 32768) ? 32768 : static_cast<int>(remain);

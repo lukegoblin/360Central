@@ -310,6 +310,19 @@ def _merge_target_defaults(raw):
     return merged
 
 
+def _merge_stream_settings(raw):
+    merged = {
+        'obs_enabled': False,
+        'pc_upscale_720p': True,
+    }
+    if isinstance(raw, dict):
+        if 'obs_enabled' in raw:
+            merged['obs_enabled'] = bool(raw['obs_enabled'])
+        if 'pc_upscale_720p' in raw:
+            merged['pc_upscale_720p'] = bool(raw['pc_upscale_720p'])
+    return merged
+
+
 def load_config():
     if os.path.exists(CONFIG_FILE):
         try:
@@ -319,6 +332,7 @@ def load_config():
                     data.setdefault('download_folders', {})
                     data['target'] = _merge_target_defaults(data.get('target') or data.get('xbox360_manager'))
                     data['ai'] = ai_mod.merge_ai_settings(data.get('ai'))
+                    data['stream_settings'] = _merge_stream_settings(data.get('stream_settings'))
                     return data
         except (json.JSONDecodeError, IOError) as e:
             logger.warning(f"Failed to load config.json: {e}")
@@ -326,6 +340,7 @@ def load_config():
         'download_folders': {},
         'target': _merge_target_defaults(None),
         'ai': ai_mod.merge_ai_settings(None),
+        'stream_settings': _merge_stream_settings(None),
     }
 
 
@@ -405,6 +420,21 @@ def update_target_settings(patch):
     if 'invalidate_library_cache' in globals():
         invalidate_library_cache()
     return current
+
+
+def get_stream_settings():
+    with config_lock:
+        return _merge_stream_settings(CONFIG.get('stream_settings'))
+
+
+def update_stream_settings(patch):
+    with config_lock:
+        current = _merge_stream_settings(CONFIG.get('stream_settings'))
+        if isinstance(patch, dict):
+            current = _merge_stream_settings({**current, **patch})
+        CONFIG['stream_settings'] = current
+        _save_config_unlocked(CONFIG)
+        return current
 
 
 def get_ai_settings():
@@ -5128,30 +5158,38 @@ def _companion_status_summary():
 
 COMPANION_MGR = comp_mod.CompanionManager(
     state_file=os.path.join(DATA_DIR, 'companion.json'),
-    app_version='0.0.17-beta',
+    app_version='0.0.18',
     status_provider=_companion_status_summary,
 )
 
 STREAM_RX = stream_mod.StreamReceiverManager()
-_OBS_STREAM_ENABLED = False
 _OBS_STREAM_LOCK = threading.Lock()
+_BOOT_STREAM_SETTINGS = get_stream_settings()
+_OBS_STREAM_ENABLED = bool(_BOOT_STREAM_SETTINGS.get('obs_enabled', False))
+STREAM_RX.set_settings(pc_upscale_720p=bool(_BOOT_STREAM_SETTINGS.get('pc_upscale_720p', True)))
 
 
 def _get_obs_urls():
-    """Return ready-to-paste OBS Browser Source & Media Source URLs."""
-    base_url = ''
+    """Return permanent, restart-proof OBS Browser Source & Media Source URLs."""
+    req_base = ''
     try:
-        base_url = (request.host_url or '').rstrip('/')
+        req_base = (request.host_url or '').rstrip('/')
     except RuntimeError:
-        base_url = ''
-    if not base_url:
-        base_url = 'http://127.0.0.1:5000'
+        req_base = ''
+    if not req_base:
+        req_base = 'http://127.0.0.1:5000'
+    comp_port = int(getattr(COMPANION_MGR, 'http_port', comp_mod.DEFAULT_HTTP_PORT) or comp_mod.DEFAULT_HTTP_PORT)
     lan_ip = comp_mod.detect_lan_ipv4()
-    lan_base = f"http://{lan_ip}:{COMPANION_MGR.http_port}" if COMPANION_MGR.is_enabled() else base_url
+    if COMPANION_MGR.is_enabled() and COMPANION_MGR.is_http_running():
+        local_base = f'http://127.0.0.1:{comp_port}'
+        lan_base = f'http://{lan_ip}:{comp_port}'
+    else:
+        local_base = req_base
+        lan_base = req_base
     return {
-        'browser_source': f'{base_url}/obs/stream',
-        'video_mjpg': f'{base_url}/obs/video.mjpg',
-        'audio_wav': f'{base_url}/obs/audio.wav',
+        'browser_source': f'{local_base}/obs/stream',
+        'video_mjpg': f'{local_base}/obs/video.mjpg',
+        'audio_wav': f'{local_base}/obs/audio.wav',
         'lan_browser_source': f'{lan_base}/obs/stream',
         'lan_video_mjpg': f'{lan_base}/obs/video.mjpg',
         'lan_audio_wav': f'{lan_base}/obs/audio.wav',
@@ -5929,6 +5967,22 @@ def api_stream_status():
     return jsonify({'ok': True, **st})
 
 
+@app.route('/api/stream/settings', methods=['GET', 'POST'])
+def api_stream_settings():
+    """Get or update desktop-offloaded streaming settings (720p HD upscaling/sharpening)."""
+    auth_err = require_session()
+    if auth_err:
+        return auth_err
+    if request.method == 'POST':
+        data = request.get_json(silent=True) or {}
+        if 'pc_upscale_720p' in data:
+            want_up = bool(data.get('pc_upscale_720p'))
+            update_stream_settings({'pc_upscale_720p': want_up})
+            STREAM_RX.set_settings(pc_upscale_720p=want_up)
+    st = STREAM_RX.get_status()
+    return jsonify({'ok': True, **STREAM_RX.get_settings(), 'video_pc_encoder': st.get('video_pc_encoder', '')})
+
+
 @app.route('/api/stream/obs/toggle', methods=['POST'])
 def api_stream_obs_toggle():
     """Enable/disable OBS & streaming software source endpoints (Video + Audio + Combined Browser Source)."""
@@ -5940,6 +5994,7 @@ def api_stream_obs_toggle():
     with _OBS_STREAM_LOCK:
         want = bool(data.get('enabled', not _OBS_STREAM_ENABLED))
         _OBS_STREAM_ENABLED = want
+    update_stream_settings({'obs_enabled': want})
     if want and not STREAM_RX.is_running():
         STREAM_RX.start()
     elif not want and bool(data.get('stop_receiver_if_idle', False)):
@@ -5951,13 +6006,32 @@ def api_stream_obs_toggle():
     return jsonify({'ok': True, **st})
 
 
+@app.route('/obs/audio_worklet.js', methods=['GET'])
+def obs_audio_worklet_js():
+    """Serve the shared studio AudioWorkletProcessor module for OBS Browser Source (localhost & LAN)."""
+    for cand in (
+        os.path.join(RESOURCE_DIR, 'static', 'c360_audio_worklet.js'),
+        os.path.join(BASE_DIR, 'static', 'c360_audio_worklet.js'),
+    ):
+        if os.path.isfile(cand):
+            with open(cand, 'r', encoding='utf-8') as f:
+                js_body = f.read()
+            return Response(
+                js_body,
+                mimetype='application/javascript',
+                headers={'Cache-Control': 'no-store, no-cache', 'Access-Control-Allow-Origin': '*'},
+            )
+    return jsonify({'error': 'Worklet missing'}), 404
+
+
 @app.route('/obs/stream', methods=['GET'])
 def obs_browser_source_page():
-    """Borderless 16:9 OBS Studio Browser Source combining live Xbox 360 video + 48kHz stereo audio."""
+    """Borderless 16:9 OBS Studio Browser Source combining live Fetch-Canvas video + studio 48kHz audio."""
     if not _obs_access_allowed():
         return Response(
-            '<html><body style="margin:0;background:#0d1117;color:#c9d1d9;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;">'
-            '<div>Enable <b>OBS Studio</b> in 360Central Desktop App &rarr; Stream &amp; Link.</div></body></html>',
+            '<html><head><meta http-equiv="refresh" content="3"></head>'
+            '<body style="margin:0;background:#0d1117;color:#c9d1d9;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;">'
+            '<div>Enable <b>OBS Studio</b> in 360Central Desktop App &rarr; Stream &amp; Link (auto-connecting...).</div></body></html>',
             status=403,
             mimetype='text/html',
         )
@@ -5972,28 +6046,138 @@ def obs_browser_source_page():
 <title>360Central OBS Stream Source</title>
 <style>
   html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }}
-  #vid {{ width: 100vw; height: 100vh; object-fit: contain; display: {'block' if want_video else 'none'}; background: #000; }}
+  #vidCanvas, #vidImg {{ width: 100vw; height: 100vh; object-fit: contain; display: none; background: #000; }}
 </style>
 </head>
 <body>
-  <img id="vid" src="{'/obs/video.mjpg' if want_video else ''}" alt="Xbox 360 Live">
+  <canvas id="vidCanvas" width="1280" height="720"></canvas>
+  <img id="vidImg" alt="Xbox 360 Live">
   <script>
   (function() {{
     const wantVideo = {'true' if want_video else 'false'};
     const wantAudio = {'true' if want_audio else 'false'};
     if (wantVideo) {{
-      const img = document.getElementById('vid');
-      img.onerror = function() {{ setTimeout(() => {{ img.src = '/obs/video.mjpg?t=' + Date.now(); }}, 1500); }};
+      const canvas = document.getElementById('vidCanvas');
+      const fallbackImg = document.getElementById('vidImg');
+      if (canvas && typeof createImageBitmap === 'function' && canvas.getContext) {{
+        canvas.style.display = 'block';
+        const ctx2d = canvas.getContext('2d', {{ alpha: false }});
+        let pendingBitmap = null;
+        let rafScheduled = false;
+        let activeVideo = true;
+        function drawLoop() {{
+          rafScheduled = false;
+          const bmp = pendingBitmap;
+          pendingBitmap = null;
+          if (!bmp) return;
+          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {{
+            canvas.width = bmp.width;
+            canvas.height = bmp.height;
+          }}
+          ctx2d.imageSmoothingEnabled = true;
+          ctx2d.imageSmoothingQuality = 'high';
+          ctx2d.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+          try {{ bmp.close(); }} catch (_) {{}}
+        }}
+        function concatU8(a, b) {{
+          const out = new Uint8Array(a.length + b.length);
+          out.set(a, 0);
+          out.set(b, a.length);
+          return out;
+        }}
+        function findHeaderEnd(buf, start) {{
+          for (let i = start; i + 3 < buf.length; i++) {{
+            if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) return i;
+          }}
+          return -1;
+        }}
+        async function runMjpegVideo() {{
+          while (activeVideo) {{
+            const ac = new AbortController();
+            let lastRxAt = Date.now();
+            const watchdog = setInterval(() => {{
+              if (Date.now() - lastRxAt > 4000) {{
+                try {{ ac.abort(); }} catch (_) {{}}
+              }}
+            }}, 1000);
+            try {{
+              const resp = await fetch('/obs/video.mjpg?t=' + Date.now(), {{ signal: ac.signal, cache: 'no-store' }});
+              if (!resp.ok || !resp.body) throw new Error('video unavailable');
+              const reader = resp.body.getReader();
+              let buf = new Uint8Array(0);
+              const dec = new TextDecoder('ascii');
+              while (activeVideo) {{
+                const {{ value, done }} = await reader.read();
+                if (done || !value) break;
+                lastRxAt = Date.now();
+                buf = concatU8(buf, value);
+                while (true) {{
+                  const hdrEnd = findHeaderEnd(buf, 0);
+                  if (hdrEnd < 0) {{
+                    if (buf.length > 65536) buf = buf.slice(buf.length - 4096);
+                    break;
+                  }}
+                  const hdrText = dec.decode(buf.subarray(0, hdrEnd));
+                  const mLen = /Content-Length:\\s*(\\d+)/i.exec(hdrText);
+                  if (!mLen) {{
+                    buf = buf.slice(hdrEnd + 4);
+                    continue;
+                  }}
+                  const frameLen = parseInt(mLen[1], 10);
+                  if (!frameLen || frameLen > 4194304) {{
+                    buf = buf.slice(hdrEnd + 4);
+                    continue;
+                  }}
+                  const mimeMatch = /Content-Type:\\s*([^\\r\\n;]+)/i.exec(hdrText);
+                  const mime = mimeMatch ? mimeMatch[1].trim() : 'image/jpeg';
+                  const bodyStart = hdrEnd + 4;
+                  const bodyEnd = bodyStart + frameLen;
+                  if (buf.length < bodyEnd) break;
+                  const frameBytes = buf.slice(bodyStart, bodyEnd);
+                  buf = buf.slice(bodyEnd + (buf[bodyEnd] === 13 && buf[bodyEnd + 1] === 10 ? 2 : 0));
+                  try {{
+                    const bmp = await createImageBitmap(new Blob([frameBytes], {{ type: mime }}));
+                    if (pendingBitmap) {{ try {{ pendingBitmap.close(); }} catch (_) {{}} }}
+                    pendingBitmap = bmp;
+                    if (!rafScheduled) {{
+                      rafScheduled = true;
+                      requestAnimationFrame(drawLoop);
+                    }}
+                  }} catch (_) {{}}
+                }}
+              }}
+            }} catch (_) {{
+              await new Promise(r => setTimeout(r, 800));
+            }} finally {{
+              clearInterval(watchdog);
+            }}
+          }}
+        }}
+        runMjpegVideo();
+      }} else if (fallbackImg) {{
+        fallbackImg.style.display = 'block';
+        fallbackImg.onerror = function() {{ setTimeout(() => {{ fallbackImg.src = '/obs/video.mjpg?t=' + Date.now(); }}, 1500); }};
+        fallbackImg.src = '/obs/video.mjpg';
+      }}
     }}
     if (wantAudio) {{
       let active = true;
       async function runAudio() {{
         while (active) {{
           let ctx = null;
+          let workletNode = null;
+          let resumeGuard = null;
+          let tryResume = null;
+          let audioAc = null;
+          let audioWatchdog = null;
           try {{
             const AC = window.AudioContext || window.webkitAudioContext;
             try {{ ctx = new AC({{ sampleRate: 48000, latencyHint: 'interactive' }}); }} catch (_) {{ ctx = new AC(); }}
-            try {{ await ctx.resume(); }} catch (_) {{}}
+            tryResume = () => {{ if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {{}}); }};
+            tryResume();
+            ctx.addEventListener('statechange', tryResume);
+            document.addEventListener('visibilitychange', tryResume);
+            resumeGuard = setInterval(tryResume, 2000);
             try {{
               if (ctx.destination && ctx.destination.maxChannelCount >= 6) {{
                 ctx.destination.channelCount = 6;
@@ -6002,100 +6186,31 @@ def obs_browser_source_page():
               }}
             }} catch (_) {{}}
             const hwCh = (ctx.destination && ctx.destination.channelCount >= 6) ? 6 : 2;
-            let workletNode = null;
-            let workletUrl = null;
             if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {{
               try {{
-                const procCode = `
-class C360ObsPcmPlayer extends AudioWorkletProcessor {{
-  constructor(opts) {{
-    super();
-    this.ch = (opts && opts.processorOptions && opts.processorOptions.channels) || 2;
-    this.cap = 32768;
-    this.rings = [];
-    for (let c = 0; c < this.ch; c++) this.rings.push(new Float32Array(this.cap));
-    this.lastSample = new Float32Array(this.ch);
-    this.rd = 0; this.wr = 0; this.count = 0; this.srcSr = 48000; this.phase = 0; this.primed = false; this.fadeGain = 0;
-    this.port.onmessage = (ev) => {{
-      const d = ev.data;
-      if (!d || !d.planes || !d.frames) return;
-      const frames = d.frames;
-      if (d.sr && d.sr >= 8000) this.srcSr = d.sr;
-      const cap = this.cap;
-      if (this.count + frames > 14400) {{
-        const keep = 2400;
-        const drop = Math.max(0, this.count - keep);
-        const newRd = (this.rd + drop) % cap;
-        const xf = Math.min(64, keep);
-        for (let c = 0; c < this.ch; c++) {{
-          const ring = this.rings[c];
-          for (let i = 0; i < xf; i++) {{
-            const a = i / xf;
-            const oIdx = (this.rd + i) % cap, nIdx = (newRd + i) % cap;
-            ring[nIdx] = ring[oIdx] * (1.0 - a) + ring[nIdx] * a;
-          }}
-        }}
-        this.rd = newRd;
-        this.count -= drop;
-        this.phase = 0;
-      }}
-      for (let c = 0; c < this.ch; c++) {{
-        const src = d.planes[c], ring = this.rings[c];
-        let w = this.wr;
-        if (src) {{ for (let i = 0; i < frames; i++) {{ ring[w] = src[i]; if (++w >= cap) w = 0; }} }}
-        else {{ for (let i = 0; i < frames; i++) {{ ring[w] = 0; if (++w >= cap) w = 0; }} }}
-      }}
-      this.wr = (this.wr + frames) % cap;
-      this.count += frames;
-      if (!this.primed && this.count >= 1920) {{ this.primed = true; this.fadeGain = 0; }}
-    }};
-  }}
-  process(_in, outputs) {{
-    const out = outputs[0];
-    if (!out || !out.length) return true;
-    const n = out[0].length, driftAdj = Math.max(-0.004, Math.min(0.004, ((this.count - 2160) / 48000) * 0.15));
-    const step = (this.srcSr / sampleRate) * (1.0 + driftAdj), minNeed = Math.ceil(step) + 1, cap = this.cap, ch = this.ch;
-    for (let i = 0; i < n; i++) {{
-      if (!this.primed || this.count < minNeed) {{
-        this.primed = false; this.fadeGain = 0;
-        for (let c = 0; c < out.length; c++) {{
-          const sc = c < ch ? c : 0;
-          this.lastSample[sc] *= 0.96;
-          out[c][i] = this.lastSample[sc];
-        }}
-        continue;
-      }}
-      if (this.fadeGain < 1.0) this.fadeGain = Math.min(1.0, this.fadeGain + (1.0 / 128.0));
-      const g = this.fadeGain, i0 = this.rd, i1 = (i0 + 1) >= cap ? 0 : (i0 + 1), frac = this.phase, inv = 1.0 - frac;
-      for (let c = 0; c < out.length; c++) {{
-        const sc = c < ch ? c : (c % ch);
-        const v = (this.rings[sc][i0] * inv + this.rings[sc][i1] * frac) * g;
-        out[c][i] = v; this.lastSample[sc] = v;
-      }}
-      this.phase += step;
-      const adv = Math.floor(this.phase);
-      if (adv > 0) {{ this.phase -= adv; this.rd = (this.rd + adv) % cap; this.count -= adv; }}
-    }}
-    return true;
-  }}
-}}
-registerProcessor('c360-obs-pcm', C360ObsPcmPlayer);`;
-                workletUrl = URL.createObjectURL(new Blob([procCode], {{ type: 'application/javascript' }}));
-                await ctx.audioWorklet.addModule(workletUrl);
-                workletNode = new AudioWorkletNode(ctx, 'c360-obs-pcm', {{
+                await ctx.audioWorklet.addModule('/obs/audio_worklet.js?v=' + Date.now());
+                workletNode = new AudioWorkletNode(ctx, 'c360-pcm-player', {{
                   numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [hwCh], processorOptions: {{ channels: hwCh }}
                 }});
                 workletNode.connect(ctx.destination);
               }} catch (_) {{ workletNode = null; }}
             }}
-            const resp = await fetch('/obs/audio.pcm?framed=1&t=' + Date.now());
+            audioAc = new AbortController();
+            let lastAudioRxAt = Date.now();
+            audioWatchdog = setInterval(() => {{
+              if (Date.now() - lastAudioRxAt > 5000) {{
+                try {{ audioAc.abort(); }} catch (_) {{}}
+              }}
+            }}, 1000);
+            const resp = await fetch('/obs/audio.pcm?framed=1&t=' + Date.now(), {{ signal: audioAc.signal, cache: 'no-store' }});
             if (!resp.ok || !resp.body) throw new Error('stream unavailable');
             const reader = resp.body.getReader();
-            let nextTime = ctx.currentTime + 0.05;
+            let nextTime = ctx.currentTime + 0.055;
             let carry = new Uint8Array(0);
             while (active) {{
               const {{ value, done }} = await reader.read();
               if (done || !value) break;
+              lastAudioRxAt = Date.now();
               const merged = new Uint8Array(carry.length + value.length);
               merged.set(carry, 0);
               merged.set(value, carry.length);
@@ -6103,21 +6218,23 @@ registerProcessor('c360-obs-pcm', C360ObsPcmPlayer);`;
               const dv = new DataView(merged.buffer, merged.byteOffset, merged.byteLength);
               while (off + 8 <= merged.byteLength) {{
                 const sr = Math.max(8000, dv.getUint16(off, true) * 10);
-                const srcCh = dv.getUint16(off + 2, true) || 2;
+                const srcCh = dv.getUint16(off + 2, true);
                 const plen = dv.getUint32(off + 4, true);
-                if (plen === 0 || plen > 65536) {{ off = merged.byteLength; break; }}
+                if (plen === 0) {{ off += 8; continue; }}
+                if (plen > 65536) {{ off = merged.byteLength; break; }}
                 if (off + 8 + plen > merged.byteLength) break;
-                const frames = Math.floor(plen / (srcCh * 2));
+                const chSafe = srcCh || 2;
+                const frames = Math.floor(plen / (chSafe * 2));
                 if (frames > 0) {{
-                  const outCh = workletNode ? hwCh : ((srcCh === 6 && hwCh >= 6) ? 6 : 2);
+                  const outCh = workletNode ? hwCh : ((chSafe === 6 && hwCh >= 6) ? 6 : 2);
                   const planes = Array.from({{ length: outCh }}, () => new Float32Array(frames));
                   const base = off + 8;
-                  if (srcCh === 6 && outCh === 6) {{
+                  if (chSafe === 6 && outCh === 6) {{
                     for (let c = 0; c < 6; c++) {{
                       const chArr = planes[c];
                       for (let i = 0; i < frames; i++) chArr[i] = dv.getInt16(base + (i * 6 + c) * 2, true) / 32768.0;
                     }}
-                  }} else if (srcCh === 6) {{
+                  }} else if (chSafe === 6) {{
                     const oL = planes[0], oR = planes[1];
                     const softClip = (x) => {{ const ax = x < 0 ? -x : x; if (ax <= 0.85) return x; const y = 0.85 + 0.15 * Math.tanh((ax - 0.85) / 0.15); return x < 0 ? -y : y; }};
                     for (let i = 0; i < frames; i++) {{
@@ -6131,8 +6248,8 @@ registerProcessor('c360-obs-pcm', C360ObsPcmPlayer);`;
                   }} else {{
                     const oL = planes[0], oR = planes[1];
                     for (let i = 0; i < frames; i++) {{
-                      const s0 = dv.getInt16(base + (i * srcCh) * 2, true) / 32768.0;
-                      const s1 = srcCh >= 2 ? dv.getInt16(base + (i * srcCh + 1) * 2, true) / 32768.0 : s0;
+                      const s0 = dv.getInt16(base + (i * chSafe) * 2, true) / 32768.0;
+                      const s1 = chSafe >= 2 ? dv.getInt16(base + (i * chSafe + 1) * 2, true) / 32768.0 : s0;
                       oL[i] = s0; oR[i] = s1;
                     }}
                   }}
@@ -6142,12 +6259,15 @@ registerProcessor('c360-obs-pcm', C360ObsPcmPlayer);`;
                     const buf = ctx.createBuffer(outCh, frames, sr);
                     for (let c = 0; c < outCh; c++) buf.copyToChannel(planes[c], c);
                     const now = ctx.currentTime;
-                    if (nextTime < now + 0.002 || nextTime > now + 0.35) nextTime = now + 0.06;
+                    if (nextTime < now + 0.004 || nextTime > now + 0.30) nextTime = now + 0.055;
+                    const leadErr = nextTime - now - 0.055;
+                    const rate = Math.max(0.996, Math.min(1.004, 1.0 + leadErr * 0.15));
                     const src = ctx.createBufferSource();
                     src.buffer = buf;
+                    src.playbackRate.value = rate;
                     src.connect(ctx.destination);
                     src.start(nextTime);
-                    nextTime += buf.duration;
+                    nextTime += buf.duration / rate;
                   }}
                 }}
                 off += 8 + plen;
@@ -6157,8 +6277,12 @@ registerProcessor('c360-obs-pcm', C360ObsPcmPlayer);`;
           }} catch (_) {{
             await new Promise(r => setTimeout(r, 1500));
           }} finally {{
+            if (audioWatchdog) clearInterval(audioWatchdog);
+            if (resumeGuard) clearInterval(resumeGuard);
+            if (tryResume) {{
+              try {{ document.removeEventListener('visibilitychange', tryResume); }} catch (_) {{}}
+            }}
             try {{ if (workletNode) workletNode.disconnect(); }} catch (_) {{}}
-            try {{ if (workletUrl) URL.revokeObjectURL(workletUrl); }} catch (_) {{}}
             try {{ if (ctx) ctx.close(); }} catch (_) {{}}
           }}
         }}
@@ -9356,6 +9480,8 @@ def start_background_services():
                 STREAM_RX.start()
             ccfg = COMPANION_MGR.get_server_config()
             print(f"  LAN Companion ON  : http://{ccfg['host_ip']}:{ccfg['http_port']} (UDP {ccfg['udp_port']}, PIN {ccfg['pin']})")
+        elif _OBS_STREAM_ENABLED and not STREAM_RX.is_running():
+            STREAM_RX.start()
     except Exception:
         pass
 

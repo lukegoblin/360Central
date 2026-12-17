@@ -390,6 +390,10 @@ class CompanionManager:
         with self._lock:
             return bool(self._state["enabled"])
 
+    def is_http_running(self):
+        with self._lock:
+            return bool(self._http_server is not None and self._http_bound_port > 0)
+
     @property
     def http_port(self):
         with self._lock:

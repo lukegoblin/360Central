@@ -53,6 +53,7 @@ export PYINSTALLER_CONFIG_DIR="${PYINSTALLER_CONFIG_DIR:-$BUILD_DIR/pyi_cache}"
     --hidden-import stream_receiver \
     --hidden-import PIL.Image \
     --hidden-import PIL.ImageDraw \
+    --hidden-import PIL.ImageFilter \
     --hidden-import PIL.ImageFont \
     --hidden-import PIL.JpegImagePlugin \
     --collect-all internetarchive \

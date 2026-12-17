@@ -277,7 +277,7 @@ static bool EnsureFirstBootConsoleBackup(
     std::ostringstream os;
     os << "# 360Central Seamless First-Boot Console Snapshot\n";
     os << "# Generated automatically without interrupting dashboard launch.\n";
-    os << "dashboard_version = 0.0.17-beta\n";
+    os << "dashboard_version = 0.0.18\n";
     os << "cpu_temp_c = " << telemetry.cpu_temp_c << "\n";
     os << "gpu_temp_c = " << telemetry.gpu_temp_c << "\n";
     os << "edram_temp_c = " << telemetry.edram_temp_c << "\n";
@@ -2310,8 +2310,8 @@ int main(int argc, char** argv) {
         // When 360CentralPlugin.xex is resident in memory, it streams video directly on a background thread
         // (zero main-thread capture overhead and seamless continuity into games!). Fall back to dashboard capture otherwise.
         if (stream_cfg.video_enabled && !stream_cfg.target_ip.empty() && !c360::IsResidentPluginLoaded()) {
-            unsigned int frame_div = static_cast<unsigned int>(stream_cfg.video_fps > 0 ? (60 / stream_cfg.video_fps) : 4);
-            if (frame_div < 3) frame_div = 3;
+            unsigned int frame_div = static_cast<unsigned int>(stream_cfg.video_fps > 0 ? (60 / stream_cfg.video_fps) : 2);
+            if (frame_div < 2) frame_div = 2;
             if ((loop_frame % frame_div) == 0) {
                 xsdk_vid_cap = &stream_client;
             }

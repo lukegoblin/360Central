@@ -18,7 +18,7 @@ New to 360Central? Here is everything you need to go from a blank USB drive to p
 1. **Sign In (or Continue as Guest):** Sign in with your free **Internet Archive email & password** to unlock login-restricted game archives, or choose **Guest** for public archives, local imports, and drive setup.
 2. **Build Your Playable USB Drive (`Drive Builder`):** Plug in a USB flash drive or external HDD, open **Drive Builder**, click your detected drive pill, and press **Build Playable Drive** (check **Format selected drive to FAT32 first** if it's a blank or non-FAT32 drive). 360Central installs the dashboard, retro emulators, BIOS files, and all folders automatically.
 3. **Find or Import Games (`Discover` & `Import`):** Search 42+ consoles in **Discover** (or pick Xbox 360, Original Xbox, or retro ROM files you already own in **Import**), click **Download**, and choose **Auto-Sort**. Xbox 360 ISOs automatically convert to FAT32-safe GOD format, retro ROMs sort into their emulator folders, and native 360 games offer matching Title Updates & DLCs.
-4. **Browse Your Library & Wireless Play (`Library` & `Companion & Audio/Video`):** Open **Library** to view all installed games with cover art. To route Xbox 360 sound to your PC/Mac's Bluetooth headphones or queue downloads from your TV, open **Drive Builder → Companion & Audio/Video**.
+4. **Browse Your Library & Wireless Play (`Library` & `Stream & Link`):** Open **Library** to view all installed games with cover art. To stream crisp 30 fps 720p video + 48 kHz surround/stereo audio to your PC/Mac's Bluetooth headphones or OBS Studio—or queue downloads directly from your TV—open the **Stream & Link** tab.
 
 > **Looking for Advanced settings?** Power-user tools live under **Drive Builder → Advanced** (and manual folder paths, FTP settings, or optional AI configuration live under the **Profile** menu in the top-right corner).
 
@@ -35,7 +35,8 @@ New to 360Central? Here is everything you need to go from a blank USB drive to p
 | **Download Queue** | Unified **Queue** workspace with global & per-item **Pause / Resume** (HTTP Range mid-file resume), **Retry**, **Remove**, **Clear Finished**, and post-install **Get TUs / DLC / Compat** quick action. |
 | **Zero-Lag Unified Library** | Single searchable viewer for Xbox 360 GOD/XBLA/DLC/TU, Original Xbox, all 40 Salvia ROM folders (including nested `fbneo/neocd`, `fbneo/megadrive`, and `mame2003/roms`), and `Downloads`. Covers, STFS icons, title screens, and gameplay snaps hydrate in a non-blocking background pool (`XboxUnity` + GitHub Raw CDN / Libretro fuzzy index). |
 | **Import** | Batch-convert and deploy local Xbox 360 `.iso`/`.iso.gz`/GOD/XBLA/DLC/Title Updates, Original Xbox folders/ISOs, **Salvia retro ROMs** (`.gba`, `.nes`, `.sfc`, `.z64`, `.md`, `.pce`, etc.), and archives (`.zip`, `.7z`, `.rar`) directly to USB/HDD or FTP. |
-| **Drive Builder (`Playable Drive`, `Companion & Audio/Video`, `Advanced`)** | Clean 3-tab workspace: **Playable Drive** formats USB/HDD drives to **FAT32** (including >32 GB), deploys **BadBuilder** exploit payloads (**ABadAvatar** / **BadUpdate** + **XeUnshackle-Max** with auto-generated `XeUnshackleConfig.txt` for zero-prompt seamless boot, or classic **XeUnshackle** / **FreeMyXe**), **360Central Dashboard** (`Apps/360Central`), optional **Aurora** (`Apps/Aurora`), **Salvia 360** (`Apps/Salvia` + 40 `roms/` folders), **Salvia 360 BIOS Updater** (1-click Internet Archive search & install for missing emulator BIOS files), **XeXMenu**, hardened `launch.ini`, and v5 `.txbm` (with safe handling when previously mapped external drives are unplugged). **Companion & Audio/Video** hosts the **LAN PC Companion Server** and **Xbox 360 Audio (Bluetooth Bridge) & Video Receiver**. **Advanced** houses **1-Click Local XDK Builder** (Windows), **Salvia Direct-Boot Bridge**, **Aurora Migration**, and **Original Xbox `HddX`** compatibility setup. |
+| **Drive Builder (`Playable Drive`, `Advanced`)** | Formats USB/HDD drives to **FAT32** (including >32 GB), deploys **BadBuilder** exploit payloads (**ABadAvatar** / **BadUpdate** + **XeUnshackle-Max** with auto-generated `XeUnshackleConfig.txt` for zero-prompt seamless boot, or classic **XeUnshackle** / **FreeMyXe**), **360Central Dashboard** (`Apps/360Central`), optional **Aurora** (`Apps/Aurora`), **Salvia 360** (`Apps/Salvia` + 40 `roms/` folders), **Salvia 360 BIOS Updater** (1-click Internet Archive search & install for missing emulator BIOS files), **XeXMenu**, hardened `launch.ini`, and v5 `.txbm` (with safe handling when previously mapped external drives are unplugged). **Advanced** houses **1-Click Local XDK Builder** (Windows), **Salvia Direct-Boot Bridge**, **Aurora Migration**, and **Original Xbox `HddX`** compatibility setup. |
+| **Stream & Link (`Bluetooth Audio`, `30 fps HD Video`, `OBS Studio`, `PC Companion`)** | Receives **30 fps Xbox 360 video** over TCP (`36003`) using a thin-console / heavy-PC pipeline (desktop handles 1280×720 Lanczos upscaling, unsharp masking, and C-native JPEG encoding via Pillow), routes **48 kHz Stereo / 5.1 Surround audio** over UDP (`36002`) with sequence reordering, Packet Loss Concealment, and the shared `c360-pcm-player` studio AudioWorklet (Catmull-Rom resampling + DC blocker + adaptive jitter buffer + clock-drift PLL), serves **1-click OBS Studio sources** (Browser Source `/obs/stream` or Media Sources `/obs/video.mjpg` & `/obs/audio.wav` on permanent localhost & 2-PC LAN URLs), relays Bluetooth gamepads, and hosts the **LAN PC Companion Server**. |
 | **Optional AI Assistant** | **OFF by default.** Attach an **LM Studio** (local or LAN/Tailscale), **Ollama**, or OpenAI-compatible model under **Profile → AI Settings** to search/budget-download games, locate Xbox 360 **Title Updates / Compatibility Packs / DLCs** (`find_xbox360_addons`), audit/clean folders, sort `Downloads`/`LargeFiles`, or act as an Auto-Sort tiebreaker. |
 
 ### Native Xbox 360 Dashboard (`360Central.xex`) & Resident Plugin (`360CentralPlugin.xex`)
@@ -46,7 +47,7 @@ New to 360Central? Here is everything you need to go from a blank USB drive to p
 | **Salvia Direct-Boot Bridge** | Selecting any retro ROM launches directly into Salvia 360 via `Apps/Salvia/salvia_handoff.json` with zero intermediate emulator menu, returning cleanly to 360Central on exit (`salvia-bridge/`). |
 | **Full Aurora / DashLaunch Parity & Live Blocking** | Built-in background **FTP Server**, dual-pane **File Manager**, **SMC Temp/Fan Monitor & Control**, **Title Update / DLC / Multi-Disc / Trainers & Salvia `.cht` Cheats**, **LiNK / XLink Kai System Link**, and an interactive **DashLaunch `launch.ini` Editor** with perfected anti-ban Live Blocking (`liveblock`, `livestrong`, `noupdater`, `signnotice`, `xhttp`, 1-click `[Y]` Harden, boot safety badge) plus `contpatch`, `xblapatch`, `licpatch`, `fakelive`, `pingpatch`, `autoswap`, and `fatalreboot`. |
 | **On-Console Game Discovery** | Browse Internet Archive directly from the Xbox 360: lightweight (`<150 MB`) retro ROMs download standalone directly on-console, while heavy Xbox 360 / OG Xbox ISOs and `.7z`/`.rar` packs delegate to your linked PC/Mac Companion for host-side GOD conversion and LAN transfer. |
-| **Bluetooth Audio Bridge & Live Video Stream** | Streams low-latency **48 kHz stereo PCM audio** over LAN UDP (`36002`) to 360Central Desktop's WebAudio player so your Windows PC or Mac acts as a **Bluetooth audio receiver** for headphones/AirPods/speakers — **both in Dashboard and in-game** via `360CentralPlugin.xex` (`plugin2`). Optional **live video streaming** over TCP (`36003`) toggles directly from the Xbox 360 Quick Menu. |
+| **30 fps HD Video Stream, BT Audio Bridge & OBS Studio** | `360CentralPlugin.xex` (`plugin2`) captures ultra-thin `640×360` (up to `1280×720`) tile deltas at a locked **30 fps** over pipelined TCP chunks (`36003`, offloading upscaling/sharpening/JPEG encoding to your PC/Mac) alongside **48 kHz 5.1 Surround / Stereo PCM audio** over UDP (`36002`) with headroom-preserving soft-clipping, **both in Dashboard and in-game**, complete with seamless `1280×720` Game Loading transitions for OBS Studio. |
 | **`"360Central Home"` Guide Branding** | `360CentralPlugin.xex` patches Xbox Guide (`hud.xex`) `"Xbox Home"` / `"Return to Xbox Home"` labels to **`360Central Home`** in memory while `launch.ini` `Default` returns directly to `360Central.xex`. |
 
 ---
@@ -85,10 +86,10 @@ Open **`http://127.0.0.1:5000`** in your browser.
 ```
 
 ### 4. Xbox 360 Dashboard & Resident Plugin (`360Central.xex` + `360CentralPlugin.xex`)
-> **Legal Hygiene Notice:** No proprietary Microsoft Xbox 360 SDK (XDK) headers, libraries, or binaries are committed to this repository (enforced by `scripts/verify_repo_hygiene.py` and CI). Supply your own local XDK via `%XEDK%`.
+> **Legal Hygiene Notice:** No proprietary Microsoft Xbox 360 SDK (XDK) headers, libraries, or binaries are committed to this repository (enforced by `scripts/verify_repo_hygiene.py` and CI). Automated GitHub Releases compile clean-room `.xex` binaries using open-source [`xenosworks/xsdk`](https://github.com/xenosworks/xsdk).
 
-* **One-Click Build (Windows Desktop App):** Open **Drive Builder → Advanced → 360Central Xbox 360 Dashboard (XDK Build & Deploy)** and click **Build `360Central.xex`**, then **Deploy to Drive**.
-* **Command-Line Build (Windows + VS2010 + XDK):**
+* **End Users:** Leave **Drive Builder** on **Auto-Fetch Latest Release** to install prebuilt clean-room `360Central.xex` & `360CentralPlugin.xex` automatically, or compile with `xsdk` via [`xbox360-dash/scripts/build_xsdk.sh`](xbox360-dash/scripts/build_xsdk.sh).
+* **Optional Local XDK Build (Windows + VS2010 + `%XEDK%`):** Open **Drive Builder → Advanced → 360Central Xbox 360 Dashboard (XDK Build & Deploy)** and click **Build `360Central.xex`**, or run:
 ```powershell
 .\xbox360-dash\scripts\build_xex.ps1
 ```
@@ -140,14 +141,18 @@ Running **Drive Builder** or clicking **Auto-Map All** under **Profile → Paths
 
 ---
 
-## Using Audio Bluetooth Bridge & Video Streaming
+## Using Audio Bluetooth Bridge, 30 fps Video Streaming & OBS Studio
 
 1. Pair your Bluetooth headphones, AirPods, or speakers to your Windows PC or Mac as usual.
-2. Open **360Central Desktop → Drive Builder → Companion & Audio/Video → Xbox 360 Audio (Bluetooth Bridge) & Video Receiver** and click **Listen on PC / Bluetooth Output** (or pair via **PC Companion Server** so the receiver auto-starts whenever you toggle streaming on the console).
+2. Open **360Central Desktop → Stream & Link**:
+   - Click **Listen to Audio** to route Xbox 360 **5.1 Surround / Stereo** game & dashboard audio through the `c360-pcm-player` studio AudioWorklet (4-point Catmull-Rom resampling + DC blocker + adaptive jitter buffer) to your Bluetooth headset or speakers.
+   - Click **Watch Video** for the live desktop preview (leave **Video Output** on **Crisp 720p HD (PC Upscale)** so your desktop upscales & sharpens incoming frames to `1280×720` with zero extra load on the Xbox 360).
+   - Toggle **OBS Studio: ON** to reveal permanent copy-paste **Browser Source** (`/obs/stream`, combining `Fetch → createImageBitmap` 30 fps video + synchronized AudioWorklet sound) and **Media Source** (`/obs/video.mjpg` + `/obs/audio.wav`) URLs for both same-PC (`127.0.0.1`) and 2-PC LAN (`:36001`) streaming setups.
+   - Optionally enable **LAN PC Companion Server** so the receiver auto-starts whenever you connect from your Xbox 360.
 3. On your Xbox 360, press **Start → Audio (Bluetooth Bridge) & Video Stream...**:
    - Toggle **Network Audio Stream (PC BT Bridge)** to **ON** (press **`[X]`** to send a stereo calibration chime).
-   - Optionally toggle **Network Video Stream** to **ON** and click **Show Video Feed** on your PC/Mac.
-   - Ensure **Resident Plugin (`plugin2`)** is **Registered** so audio streaming continues in-game and the Xbox Guide displays **`360Central Home`**.
+   - Toggle **Network Video Stream** to **ON** (default preset: **Crisp 720p PC-Upscale (`640×360`, 30 fps)**; optional `800×448 @ 30fps`, `960×544 @ 30fps`, `1280×720 @ 24fps`, and `640×360 @ 20fps` modes).
+   - Ensure **Resident Plugin (`plugin2`)** is **Registered** so audio & video streaming stay seamlessly connected across dashboard and in-game transitions (displaying a `1280×720` **Loading Game...** screen in OBS during title switches) and the Xbox Guide displays **`360Central Home`**.
 
 ---
 
@@ -166,7 +171,8 @@ Running **Drive Builder** or clicking **Auto-Map All** under **Profile → Paths
 * **Login rejected on Internet Archive:** Enter the **email address** tied to your archive.org account (not your screenname).
 * **Drive Builder can't auto-download a release:** GitHub unauthenticated API rate limits (60 req/hr) can throttle fetches — expand **Optional Local `.zip` Overrides** to supply any archive locally.
 * **Windows FAT32 format says access denied:** Close Explorer windows pointing at the drive and restart as Administrator (or use the system tray's **Restart as Administrator** option).
-* **No Bluetooth audio on PC/Mac:** Ensure the Xbox 360 and PC/Mac are on the same LAN, Windows Firewall / macOS Firewall allows UDP `36002` (and TCP `36003` for video), and you clicked **Listen on PC / Bluetooth Output** in Drive Builder.
+* **No Bluetooth audio or choppy video on PC/Mac:** Ensure the Xbox 360 and PC/Mac are on the same LAN, Windows Firewall / macOS Firewall allows UDP `36002` and TCP `36003`, **`Pillow>=10.0`** is installed (`pip install -r requirements.txt` when running from source so desktop 720p JPEG encoding & upscaling are active), and you toggled **Listen to Audio** / **OBS Studio** in **Stream & Link**.
+* **OBS Studio shows disabled screen or stale Browser Source:** Ensure **OBS Studio: ON** is enabled in **Stream & Link** (the 403 placeholder auto-refreshes every 3 seconds once enabled). For 2-PC streaming setups, keep **LAN PC Companion Server** running so the LAN URLs on port `36001` remain reachable.
 * **Original Xbox games won't boot on 360:** Connect to FTP and click **Check Drive** under **Drive Builder → Advanced → Original Xbox (HddX) Setup** to confirm `/HddX/Compatibility` is installed.
 
 ---

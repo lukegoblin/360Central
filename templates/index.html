@@ -502,6 +502,13 @@
                             <option value="stereo">Stereo (2ch)</option>
                         </select>
                     </label>
+                    <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--text-secondary);" title="Let your connected PC/Mac upscale &amp; sharpen incoming frames to 1280x720 HD">
+                        Video Output
+                        <select id="streamVideoQualitySelect" class="select-input" style="width:auto; min-width:170px; padding:4px 8px; font-size:0.8rem;">
+                            <option value="720p" selected>Crisp 720p HD (PC Upscale)</option>
+                            <option value="native">Native Source</option>
+                        </select>
+                    </label>
                     <label style="display:inline-flex; align-items:center; gap:6px; font-size:0.85rem; color:var(--text-secondary);">
                         Volume
                         <input type="range" id="streamVolumeSlider" min="0" max="100" value="90" style="width:96px;">
@@ -538,7 +545,8 @@
                 </div>
 
                 <div id="streamVideoWrap" class="sub-card" style="display:none; margin-top:12px; text-align:center;">
-                    <img id="streamVideoImg" alt="Xbox 360 Live Video Stream" style="max-width:100%; max-height:420px; border-radius:8px; background:#000;">
+                    <canvas id="streamVideoCanvas" width="1280" height="720" style="max-width:100%; max-height:420px; border-radius:8px; background:#000; display:none; margin:0 auto;"></canvas>
+                    <img id="streamVideoImg" alt="Xbox 360 Live Video Stream" style="max-width:100%; max-height:420px; border-radius:8px; background:#000; display:none; margin:0 auto;">
                 </div>
                 <div id="streamRxOutput" class="result-output"></div>
             </div>

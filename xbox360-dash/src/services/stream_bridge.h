@@ -40,7 +40,7 @@ struct StreamBridgeConfig {
           guide_home_branding(true),
           audio_port(kStreamDefaultAudioUdpPort),
           video_port(kStreamDefaultVideoTcpPort),
-          video_fps(24),
+          video_fps(30),
           video_width(640),
           video_height(360) {}
 };

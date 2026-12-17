@@ -28,15 +28,20 @@ import zlib
 try:
     from PIL import Image as _PILImage
     from PIL import ImageDraw as _PILImageDraw
+    from PIL import ImageFilter as _PILImageFilter
     from PIL import ImageFont as _PILImageFont
     _HAS_PIL = True
-    _PIL_BICUBIC = getattr(getattr(_PILImage, "Resampling", _PILImage), "BICUBIC")
+    _RESAMPLING = getattr(_PILImage, "Resampling", _PILImage)
+    _PIL_BICUBIC = getattr(_RESAMPLING, "BICUBIC")
+    _PIL_LANCZOS = getattr(_RESAMPLING, "LANCZOS", _PIL_BICUBIC)
 except Exception:
     _PILImage = None
     _PILImageDraw = None
+    _PILImageFilter = None
     _PILImageFont = None
     _HAS_PIL = False
     _PIL_BICUBIC = None
+    _PIL_LANCZOS = None
 
 AUDIO_MAGIC = b"C360A1"
 LOADING_MAGIC = b"C360L1"
@@ -53,6 +58,7 @@ CODEC_TILE_565 = 4
 
 VIDEO_FLAG_KEYFRAME = 0x01
 VIDEO_FLAG_LOADING = 0x02
+VIDEO_FLAG_MORE_TILES = 0x04
 
 TILE_SOLID = 0
 TILE_RAW565 = 1
@@ -172,61 +178,71 @@ def _rgb565_to_bmp(width, height, rgb565_bytes):
 
 
 def _encode_pil_image_jpeg(img, width):
-    """PC-offloaded high-quality JPEG encoding (4:4:4 crisp chroma <= 640px, 4:2:2 for HD)."""
+    """PC-offloaded high-quality JPEG encoding (4:4:4 crisp chroma <= 640px, high-clarity 4:2:2 for 720p)."""
     buf = io.BytesIO()
-    quality = 90 if width <= 800 else 88
+    quality = 90 if width <= 640 else 89
     subsampling = 0 if width <= 640 else 1
     img.save(buf, format="JPEG", quality=quality, subsampling=subsampling, optimize=False)
     return buf.getvalue()
 
 
-class _VideoCanvasDecoder:
-    """Per-connection PC-side video frame reconstructor & encoder.
+def encode_video_snapshot(snap, pc_upscale_720p=True):
+    """Convert an immutable frame snapshot into (bytes, mime, out_width, out_height) off the TCP thread.
 
-    Offloads heavy JPEG compression, bicubic upscaling, and color-space conversion onto the
-    desktop/laptop CPU so the Xbox 360 only sends ultra-lightweight dirty 16x16 tiles.
+    Performs C-native BGR;16 conversion, bicubic half-tile restoration, optional Lanczos/Bicubic
+    1280x720 PC upscaling + subtle unsharp masking, and Pillow JPEG encoding (or BMP fallback).
+    """
+    kind, width, height, data, extra = snap
+    if kind == "passthrough":
+        return data, extra, width, height
+
+    if _HAS_PIL:
+        im = _PILImage.frombytes("RGB", (width, height), data, "raw", "BGR;16")
+        if extra:
+            for x0, y0, tw, th, raw128 in extra:
+                t_im = _PILImage.frombytes("RGB", (8, 8), raw128, "raw", "BGR;16").resize(
+                    (16, 16), _PIL_BICUBIC
+                )
+                if tw < 16 or th < 16:
+                    t_im = t_im.crop((0, 0, tw, th))
+                im.paste(t_im, (x0, y0))
+
+        out_w, out_h = width, height
+        if pc_upscale_720p and (width < 1280 or height < 720):
+            resample = _PIL_LANCZOS if width <= 800 else _PIL_BICUBIC
+            im = im.resize((1280, 720), resample)
+            if _PILImageFilter is not None:
+                im = im.filter(_PILImageFilter.UnsharpMask(radius=0.9, percent=65, threshold=3))
+            out_w, out_h = 1280, 720
+        return _encode_pil_image_jpeg(im, out_w), "image/jpeg", out_w, out_h
+
+    return _rgb565_to_bmp(width, height, data), "image/bmp", width, height
+
+
+class _VideoCanvasDecoder:
+    """Fast flat-RGB565 per-connection canvas reconstructor.
+
+    Maintains a persistent raw RGB565 buffer so TCP tile-delta assembly takes < 1 ms per frame
+    with zero per-tile PIL object churn; heavy RGB conversion, 720p upscaling, sharpening, and
+    JPEG encoding happen asynchronously on the dedicated Xbox360VideoEncoder thread.
     """
 
     def __init__(self):
         self._w = 0
         self._h = 0
-        self._pil_canvas = None
-        self._bgr_canvas = None
-        self._last_encoded = b""
-        self._last_mime = "image/jpeg"
+        self._rgb565_canvas = bytearray()
+        self._half_tiles = {}
+        self._has_canvas = False
 
     def _ensure_canvas(self, width, height, reset=False):
-        if reset or self._w != width or self._h != height:
+        if reset or self._w != width or self._h != height or len(self._rgb565_canvas) != (width * height * 2):
             self._w = width
             self._h = height
-            self._last_encoded = b""
-            if _HAS_PIL:
-                self._pil_canvas = _PILImage.new("RGB", (width, height), (0, 0, 0))
-                self._bgr_canvas = None
-            else:
-                self._pil_canvas = None
-                self._bgr_canvas = bytearray(width * height * 3)
+            self._rgb565_canvas = bytearray(width * height * 2)
+            self._half_tiles = {}
+            self._has_canvas = False
 
-    def _encode_bgr_canvas_to_bmp(self):
-        w, h = self._w, self._h
-        row_bytes = w * 3
-        row_stride = (row_bytes + 3) & ~3
-        pad = b"\x00" * (row_stride - row_bytes)
-        buf = self._bgr_canvas
-        rows = []
-        for y in range(h - 1, -1, -1):
-            start = y * row_bytes
-            row = bytes(buf[start:start + row_bytes])
-            rows.append(row + pad if pad else row)
-        pixel_data = b"".join(rows)
-        img_size = len(pixel_data)
-        file_size = 54 + img_size
-        hdr = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, 54) + struct.pack(
-            "<IiiHHIIiiII", 40, w, h, 1, 24, 0, img_size, 2835, 2835, 0, 0
-        )
-        return hdr + pixel_data
-
-    def _apply_tile_bgr_fallback(self, tx, ty, mode, raw_bytes, solid_px=0):
+    def _blit_tile_565(self, tx, ty, raw512):
         w, h = self._w, self._h
         x0 = tx * 16
         y0 = ty * 16
@@ -234,110 +250,105 @@ class _VideoCanvasDecoder:
         th = min(16, h - y0)
         if tw <= 0 or th <= 0:
             return
-        lut = _get_rgb565_bgr_lut()
-        canvas = self._bgr_canvas
-        stride = w * 3
-
-        if mode == TILE_SOLID:
-            row_fill = lut[solid_px] * tw
+        self._half_tiles.pop((tx, ty), None)
+        canvas = self._rgb565_canvas
+        stride = w * 2
+        tw_b = tw * 2
+        if len(raw512) >= 512:
+            mv = memoryview(raw512)
+            row_dst = y0 * stride + x0 * 2
             for by in range(th):
-                dst = (y0 + by) * stride + x0 * 3
-                canvas[dst:dst + tw * 3] = row_fill
-            return
+                src_off = by * 32
+                canvas[row_dst:row_dst + tw_b] = mv[src_off:src_off + tw_b]
+                row_dst += stride
 
-        if mode == TILE_HALF565:
-            px8 = array.array("H")
-            px8.frombytes(raw_bytes)
-            if sys.byteorder != "little":
-                px8.byteswap()
-            for by in range(th):
-                sy = by >> 1
-                row_b = bytearray()
-                for bx in range(tw):
-                    row_b.extend(lut[px8[sy * 8 + (bx >> 1)]])
-                dst = (y0 + by) * stride + x0 * 3
-                canvas[dst:dst + tw * 3] = row_b
+    def _blit_solid_565(self, tx, ty, px_bytes):
+        w, h = self._w, self._h
+        x0 = tx * 16
+        y0 = ty * 16
+        tw = min(16, w - x0)
+        th = min(16, h - y0)
+        if tw <= 0 or th <= 0:
             return
+        self._half_tiles.pop((tx, ty), None)
+        canvas = self._rgb565_canvas
+        stride = w * 2
+        tw_b = tw * 2
+        row_fill = px_bytes * tw
+        row_dst = y0 * stride + x0 * 2
+        for _ in range(th):
+            canvas[row_dst:row_dst + tw_b] = row_fill
+            row_dst += stride
 
-        px16 = array.array("H")
-        px16.frombytes(raw_bytes)
-        if sys.byteorder != "little":
-            px16.byteswap()
-        lut_get = lut.__getitem__
-        join_b = b"".join
+    def _blit_half_565(self, tx, ty, raw128):
+        w, h = self._w, self._h
+        x0 = tx * 16
+        y0 = ty * 16
+        tw = min(16, w - x0)
+        th = min(16, h - y0)
+        if tw <= 0 or th <= 0:
+            return
+        self._half_tiles[(tx, ty)] = (x0, y0, tw, th, raw128)
+        canvas = self._rgb565_canvas
+        stride = w * 2
+        tw_b = tw * 2
         for by in range(th):
-            s0 = by * 16
-            row_b = join_b(map(lut_get, px16[s0:s0 + tw]))
-            dst = (y0 + by) * stride + x0 * 3
-            canvas[dst:dst + tw * 3] = row_b
+            sy = (by >> 1) * 16
+            row_b = bytearray(tw_b)
+            for bx in range(tw):
+                s = sy + ((bx >> 1) * 2)
+                row_b[bx * 2] = raw128[s]
+                row_b[bx * 2 + 1] = raw128[s + 1]
+            row_dst = (y0 + by) * stride + x0 * 2
+            canvas[row_dst:row_dst + tw_b] = row_b
 
-    def decode(self, codec, flags, width, height, payload):
+    def apply_packet(self, codec, flags, width, height, payload):
+        """Apply one C360V1 TCP packet. Returns (snapshot_or_None, is_idle_hb)."""
         if width <= 0 or height <= 0 or width > 1920 or height > 1080:
-            return b"", "image/jpeg"
+            return None, False
 
         if codec == CODEC_JPEG:
-            return payload, "image/jpeg"
+            return ("passthrough", width, height, payload, "image/jpeg"), False
 
         if codec == CODEC_BMP:
-            return payload, "image/bmp"
+            return ("passthrough", width, height, payload, "image/bmp"), False
 
         if codec == CODEC_RGB565:
             expected = width * height * 2
             if len(payload) < expected:
-                return b"", "image/jpeg"
-            if _HAS_PIL:
-                im = _PILImage.frombytes("RGB", (width, height), payload[:expected], "raw", "BGR;16")
-                return _encode_pil_image_jpeg(im, width), "image/jpeg"
-            return _rgb565_to_bmp(width, height, payload), "image/bmp"
+                return None, False
+            return ("rgb565", width, height, bytes(payload[:expected]), None), False
 
         if codec == CODEC_TILE_565:
             # 1-byte no-change heartbeat keeps stream live at ~0 KB/s when idle
-            if len(payload) == 1 and payload[0] == 0xFF and self._last_encoded:
-                return self._last_encoded, self._last_mime
+            if len(payload) == 1 and payload[0] == 0xFF:
+                return None, self._has_canvas
 
-            is_kf = bool(flags & 0x01)
+            is_kf = bool(flags & VIDEO_FLAG_KEYFRAME)
+            more_tiles = bool(flags & VIDEO_FLAG_MORE_TILES)
             self._ensure_canvas(width, height, reset=is_kf)
 
             pos = 0
             plen = len(payload)
-            rgb_lut = _get_rgb565_rgb_tuple_lut() if _HAS_PIL else None
-            pil_canvas = self._pil_canvas
-
             while pos + 3 <= plen:
                 tx = payload[pos]
                 ty = payload[pos + 1]
                 mode = payload[pos + 2]
                 pos += 3
 
-                x0 = tx * 16
-                y0 = ty * 16
-                tw = min(16, width - x0)
-                th = min(16, height - y0)
-
                 if mode == TILE_SOLID:
                     if pos + 2 > plen:
                         break
-                    px = payload[pos] | (payload[pos + 1] << 8)
+                    px_bytes = payload[pos:pos + 2]
                     pos += 2
-                    if tw > 0 and th > 0:
-                        if _HAS_PIL:
-                            pil_canvas.paste(rgb_lut[px], (x0, y0, x0 + tw, y0 + th))
-                        else:
-                            self._apply_tile_bgr_fallback(tx, ty, TILE_SOLID, b"", solid_px=px)
+                    self._blit_solid_565(tx, ty, px_bytes)
 
                 elif mode == TILE_RAW565:
                     if pos + 512 > plen:
                         break
                     raw = payload[pos:pos + 512]
                     pos += 512
-                    if tw > 0 and th > 0:
-                        if _HAS_PIL:
-                            t_im = _PILImage.frombytes("RGB", (16, 16), raw, "raw", "BGR;16")
-                            if tw < 16 or th < 16:
-                                t_im = t_im.crop((0, 0, tw, th))
-                            pil_canvas.paste(t_im, (x0, y0))
-                        else:
-                            self._apply_tile_bgr_fallback(tx, ty, TILE_RAW565, raw)
+                    self._blit_tile_565(tx, ty, raw)
 
                 elif mode == TILE_RLE565:
                     if pos + 2 > plen:
@@ -348,45 +359,33 @@ class _VideoCanvasDecoder:
                         break
                     raw = _decode_rle565_tile(payload, pos, rle_len)
                     pos += rle_len
-                    if raw and tw > 0 and th > 0:
-                        if _HAS_PIL:
-                            t_im = _PILImage.frombytes("RGB", (16, 16), raw, "raw", "BGR;16")
-                            if tw < 16 or th < 16:
-                                t_im = t_im.crop((0, 0, tw, th))
-                            pil_canvas.paste(t_im, (x0, y0))
-                        else:
-                            self._apply_tile_bgr_fallback(tx, ty, TILE_RAW565, raw)
+                    if raw:
+                        self._blit_tile_565(tx, ty, raw)
 
                 elif mode == TILE_HALF565:
                     if pos + 128 > plen:
                         break
                     raw = payload[pos:pos + 128]
                     pos += 128
-                    if tw > 0 and th > 0:
-                        if _HAS_PIL:
-                            t_im = _PILImage.frombytes("RGB", (8, 8), raw, "raw", "BGR;16").resize(
-                                (16, 16), _PIL_BICUBIC
-                            )
-                            if tw < 16 or th < 16:
-                                t_im = t_im.crop((0, 0, tw, th))
-                            pil_canvas.paste(t_im, (x0, y0))
-                        else:
-                            self._apply_tile_bgr_fallback(tx, ty, TILE_HALF565, raw)
+                    self._blit_half_565(tx, ty, raw)
                 else:
                     break
 
-            if _HAS_PIL:
-                encoded = _encode_pil_image_jpeg(pil_canvas, width)
-                mime = "image/jpeg"
-            else:
-                encoded = self._encode_bgr_canvas_to_bmp()
-                mime = "image/bmp"
+            self._has_canvas = True
+            if more_tiles:
+                return None, False
 
-            self._last_encoded = encoded
-            self._last_mime = mime
-            return encoded, mime
+            half_list = list(self._half_tiles.values()) if self._half_tiles else None
+            return ("rgb565", width, height, bytes(self._rgb565_canvas), half_list), False
 
-        return b"", "image/jpeg"
+        return None, False
+
+    def decode(self, codec, flags, width, height, payload, pc_upscale_720p=False):
+        snap, _ = self.apply_packet(codec, flags, width, height, payload)
+        if snap is None:
+            return b"", "image/jpeg"
+        encoded, mime, _ow, _oh = encode_video_snapshot(snap, pc_upscale_720p=pc_upscale_720p)
+        return encoded, mime
 
 
 def _build_standby_bmp(width=640, height=360):
@@ -412,6 +411,8 @@ def _build_standby_bmp(width=640, height=360):
 
 
 _STANDBY_BMP_BYTES = None
+_STANDBY_JPEG_BYTES = None
+_STANDBY_LOCK = threading.Lock()
 _LOADING_FRAME_CACHE = {}
 _LOADING_CACHE_LOCK = threading.Lock()
 _PIL_FONT_CACHE = {}
@@ -619,6 +620,75 @@ def get_standby_bmp_bytes():
     return _STANDBY_BMP_BYTES
 
 
+def get_standby_frame_bytes(width=1280, height=720):
+    """Return a cached 360Central standby JPEG matching OBS & Desktop live stream codec/aspect."""
+    global _STANDBY_JPEG_BYTES
+    if not _HAS_PIL:
+        return get_standby_bmp_bytes(), "image/bmp"
+
+    with _STANDBY_LOCK:
+        if _STANDBY_JPEG_BYTES is not None:
+            return _STANDBY_JPEG_BYTES, "image/jpeg"
+
+    w = 1280 if int(width or 0) >= 800 else 640
+    h = 720 if w == 1280 else 360
+    scale = w / 1280.0
+    img = _PILImage.new("RGB", (w, h), (11, 15, 22))
+    draw = _PILImageDraw.Draw(img)
+    for y in range(0, h, 4):
+        t = y / float(max(1, h - 1))
+        draw.rectangle((0, y, w, min(h, y + 4)), fill=(int(11 + 8 * t), int(15 + 11 * t), int(22 + 14 * t)))
+
+    bar_h = max(4, int(6 * scale))
+    draw.rectangle((0, 0, w, bar_h), fill=(16, 124, 16))
+    draw.rectangle((0, h - bar_h, w, h), fill=(16, 124, 16))
+
+    cx0, cy0 = int(w * 0.16), int(h * 0.24)
+    cx1, cy1 = int(w * 0.84), int(h * 0.76)
+    rad = max(10, int(22 * scale))
+    try:
+        draw.rounded_rectangle((cx0, cy0, cx1, cy1), radius=rad, fill=(20, 27, 38), outline=(45, 62, 82), width=max(1, int(2 * scale)))
+    except Exception:
+        draw.rectangle((cx0, cy0, cx1, cy1), fill=(20, 27, 38), outline=(45, 62, 82))
+
+    pill_w = int(310 * scale)
+    pill_h = int(38 * scale)
+    px0 = (w - pill_w) // 2
+    py0 = cy0 + int(44 * scale)
+    try:
+        draw.rounded_rectangle((px0, py0, px0 + pill_w, py0 + pill_h), radius=pill_h // 2, fill=(16, 124, 16))
+    except Exception:
+        draw.rectangle((px0, py0, px0 + pill_w, py0 + pill_h), fill=(16, 124, 16))
+
+    f_pill = _load_ui_font(max(11, int(19 * scale)))
+    f_head = _load_ui_font(max(18, int(42 * scale)))
+    f_sub = _load_ui_font(max(11, int(19 * scale)))
+
+    def _draw_centered(y_pos, text, font, fill):
+        try:
+            bbox = draw.textbbox((0, 0), text, font=font)
+            tw = bbox[2] - bbox[0]
+        except Exception:
+            tw = len(text) * 8
+        draw.text(((w - tw) // 2, y_pos), text, font=font, fill=fill)
+
+    _draw_centered(py0 + int(7 * scale), "360CENTRAL  •  LIVE STREAM", f_pill, (240, 255, 244))
+    _draw_centered(cy0 + int(124 * scale), "Waiting for Xbox 360 Video...", f_head, (240, 246, 252))
+    _draw_centered(
+        cy0 + int(202 * scale),
+        "On your console press [Start] -> Audio & Video Streaming -> Send Game Video: ON",
+        f_sub,
+        (158, 174, 194),
+    )
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=88, subsampling=1, optimize=False)
+    jpg = buf.getvalue()
+    with _STANDBY_LOCK:
+        _STANDBY_JPEG_BYTES = jpg
+    return jpg, "image/jpeg"
+
+
 def build_streaming_wav_header(sample_rate=48000, channels=2, bits_per_sample=16):
     """Build a streaming RIFF/WAVE header (44-byte PCM for 1/2ch, 68-byte WAVE_FORMAT_EXTENSIBLE for 5.1 6ch)."""
     sr = int(sample_rate)
@@ -724,36 +794,34 @@ def convert_pcm_channels(pcm_bytes, src_ch, dst_ch):
 
     if src_ch == 6 and dst_ch == 2:
         # ITU-R BS.775 stereo downmix with gentle LFE warmth & soft-knee limiting (zero hard clipping!)
+        fl_a = samples[0::6]
+        fr_a = samples[1::6]
+        fc_a = samples[2::6]
+        lfe_a = samples[3::6]
+        bl_a = samples[4::6]
+        br_a = samples[5::6]
+        clip = _soft_clip_s16
+        out_l = [0] * n_frames
+        out_r = [0] * n_frames
         for i in range(n_frames):
-            base = i * 6
-            fl, fr, fc, lfe, bl, br = (
-                samples[base], samples[base + 1], samples[base + 2],
-                samples[base + 3], samples[base + 4], samples[base + 5],
-            )
-            fc_m = (fc * 181) >> 8
-            lfe_m = (lfe * 96) >> 8
-            l = fl + fc_m + lfe_m + ((bl * 181) >> 8)
-            r = fr + fc_m + lfe_m + ((br * 181) >> 8)
-            out[i * 2] = _soft_clip_s16(l)
-            out[i * 2 + 1] = _soft_clip_s16(r)
+            fc_m = (fc_a[i] * 181) >> 8
+            lfe_m = (lfe_a[i] * 96) >> 8
+            out_l[i] = clip(fl_a[i] + fc_m + lfe_m + ((bl_a[i] * 181) >> 8))
+            out_r[i] = clip(fr_a[i] + fc_m + lfe_m + ((br_a[i] * 181) >> 8))
+        out[0::2] = array.array("h", out_l)
+        out[1::2] = array.array("h", out_r)
     elif src_ch == 2 and dst_ch == 6:
-        for i in range(n_frames):
-            out[i * 6] = samples[i * 2]
-            out[i * 6 + 1] = samples[i * 2 + 1]
+        out[0::6] = samples[0::2]
+        out[1::6] = samples[1::2]
     elif src_ch == 1 and dst_ch == 2:
-        for i in range(n_frames):
-            s = samples[i]
-            out[i * 2] = s
-            out[i * 2 + 1] = s
+        out[0::2] = samples
+        out[1::2] = samples
     elif src_ch == 1 and dst_ch == 6:
-        for i in range(n_frames):
-            s = samples[i]
-            out[i * 6] = s
-            out[i * 6 + 1] = s
-            out[i * 6 + 2] = s
+        out[0::6] = samples
+        out[1::6] = samples
+        out[2::6] = samples
     else:
-        for i in range(n_frames):
-            out[i * dst_ch] = samples[i * src_ch]
+        out[0::dst_ch] = samples[0::src_ch]
 
     if sys.byteorder != "little":
         out.byteswap()
@@ -810,6 +878,7 @@ class StreamReceiverManager:
 
         self._video_sock = None
         self._video_thread = None
+        self._video_encoder_thread = None
         self._video_bound_port = 0
         self._video_error = ""
         self._video_clients = set()
@@ -817,6 +886,8 @@ class StreamReceiverManager:
         # Live telemetry
         self._audio_packets = 0
         self._audio_dropped = 0
+        self._audio_reordered = 0
+        self._audio_plc_concealed = 0
         self._audio_beep_suppressed = 0
         self._audio_bytes = 0
         self._audio_last_seq = None
@@ -827,12 +898,15 @@ class StreamReceiverManager:
         self._audio_level = 0.0
         self._audio_rate_window = collections.deque(maxlen=64)
 
+        self._pc_upscale_720p = True
         self._video_frames = 0
         self._video_bytes = 0
         self._video_last_rx = 0.0
         self._video_source_ip = ""
         self._video_width = 0
         self._video_height = 0
+        self._video_output_width = 0
+        self._video_output_height = 0
         self._video_codec = CODEC_TILE_565
         self._video_fps_window = collections.deque(maxlen=32)
         self._video_loading = False
@@ -843,7 +917,9 @@ class StreamReceiverManager:
         # Connected HTTP audio stream subscribers (bounded per-client queues for low latency)
         self._audio_subscribers = set()
 
-        # Latest video frame + condition variable for MJPEG subscribers
+        # Decoupled PC encoder mailbox + condition variable for MJPEG subscribers
+        self._encode_cond = threading.Condition(self._lock)
+        self._pending_encode_snap = None
         self._video_cond = threading.Condition(self._lock)
         self._latest_frame_bytes = b""
         self._latest_frame_mime = "image/jpeg"
@@ -852,6 +928,18 @@ class StreamReceiverManager:
     def is_running(self):
         with self._lock:
             return self._running
+
+    def get_settings(self):
+        with self._lock:
+            return {
+                "pc_upscale_720p": bool(self._pc_upscale_720p),
+            }
+
+    def set_settings(self, pc_upscale_720p=None):
+        with self._lock:
+            if pc_upscale_720p is not None:
+                self._pc_upscale_720p = bool(pc_upscale_720p)
+            return self.get_settings()
 
     def start(self, bind_host="0.0.0.0", audio_port=None, video_port=None):
         with self._lock:
@@ -915,6 +1003,10 @@ class StreamReceiverManager:
                 )
                 self._audio_thread.start()
             if self._video_sock is not None:
+                self._video_encoder_thread = threading.Thread(
+                    target=self._video_encoder_loop, args=(stop_ev,), name="Xbox360VideoEncoder", daemon=True
+                )
+                self._video_encoder_thread.start()
                 self._video_thread = threading.Thread(
                     target=self._video_accept_loop, args=(stop_ev,), name="Xbox360VideoRx", daemon=True
                 )
@@ -935,14 +1027,18 @@ class StreamReceiverManager:
             self._video_bound_port = 0
             ath = self._audio_thread
             vth = self._video_thread
+            eth = self._video_encoder_thread
             self._audio_thread = None
             self._video_thread = None
+            self._video_encoder_thread = None
+            self._pending_encode_snap = None
             self._audio_level = 0.0
             for q in list(self._audio_subscribers):
                 try:
                     q.put_nowait(None)
                 except queue.Full:
                     pass
+            self._encode_cond.notify_all()
             self._video_cond.notify_all()
 
         for s in [asock, vsock] + clients:
@@ -951,7 +1047,7 @@ class StreamReceiverManager:
                     s.close()
                 except OSError:
                     pass
-        for t in (ath, vth):
+        for t in (ath, vth, eth):
             if t is not None and t.is_alive():
                 t.join(timeout=2.0)
         return self.get_status()
@@ -971,20 +1067,141 @@ class StreamReceiverManager:
 
     def _audio_loop(self, stop_ev=None):
         ev = stop_ev or self._stop
-        # Independent PC-side frozen-loop / emulator exit beep detector:
-        # Handles both period-1 loops (stereo 256-sample packets) & period-3 loops (5.1 86/86/84 sub-packets)
+        # Independent PC-side frozen-loop / emulator exit beep detector + 10ms UDP jitter reorderer + PLC:
         recent_crcs = collections.deque(maxlen=4)
         stuck_run = 0
         stuck_muted = False
         need_fade_in = False
+        expected_seq = None
+        last_src_ip = ""
+        last_was_tone = None
+        reorder_buf = {}  # seq -> (rx_mono, src_ip, sr_hz, channels, is_test_tone, pcm)
+        last_good_pcm = b""
+        last_good_ch = 2
+        last_good_sr = 48000
+        vu_tick = 0
+        cur_level = 0.0
+
+        def _emit_ordered_packet(src_ip, seq_num, sr_hz, channels, is_test_tone, pcm_raw, rx_wall):
+            nonlocal stuck_run, stuck_muted, need_fade_in, last_good_pcm, last_good_ch, last_good_sr
+            nonlocal vu_tick, cur_level
+            pcm = pcm_raw
+            vu_tick += 1
+            if (vu_tick % 3) == 1 or len(pcm) >= 2048 or cur_level == 0.0:
+                cur_level = _compute_pcm_rms_level(pcm)
+            level = cur_level
+
+            # PC-side frozen/looping emulator exit beep suppression (defense-in-depth alongside plugin)
+            suppressed_now = False
+            if not is_test_tone:
+                if level < 0.0012:
+                    stuck_run = 0
+                    stuck_muted = False
+                    recent_crcs.clear()
+                else:
+                    crc = zlib.crc32(pcm) & 0xFFFFFFFF
+                    is_repeat = False
+                    if len(recent_crcs) >= 1 and crc == recent_crcs[-1]:
+                        is_repeat = True
+                    elif channels == 6 and len(recent_crcs) >= 3 and crc == recent_crcs[-3]:
+                        is_repeat = True
+                    recent_crcs.append(crc)
+
+                    thresh = 42 if channels == 6 else 14  # ~75ms of bit-identical looping audio
+                    if is_repeat:
+                        stuck_run += 1
+                        if stuck_run == thresh:
+                            pcm = _apply_pcm_ramp(pcm, channels, fade_out=True)
+                            stuck_muted = True
+                            suppressed_now = True
+                        elif stuck_muted:
+                            pcm = b"\x00" * len(pcm)
+                            level = 0.0
+                    else:
+                        stuck_run = 0
+                        if stuck_muted or need_fade_in:
+                            pcm = _apply_pcm_ramp(pcm, channels, fade_out=False)
+                            stuck_muted = False
+                            need_fade_in = False
+
+            if level > 0.0:
+                last_good_pcm = pcm
+                last_good_ch = channels
+                last_good_sr = sr_hz
+
+            pkt_item = (sr_hz, int(channels), pcm)
+            with self._lock:
+                self._audio_packets += 1
+                self._audio_bytes += len(pcm)
+                self._audio_last_rx = rx_wall
+                self._audio_source_ip = src_ip
+                self._audio_sample_rate = sr_hz
+                self._audio_channels = int(channels)
+                self._audio_level = level
+                self._audio_last_seq = seq_num
+                if suppressed_now:
+                    self._audio_beep_suppressed += 1
+                self._audio_rate_window.append((rx_wall, len(pcm)))
+                subs = list(self._audio_subscribers)
+
+            for q in subs:
+                try:
+                    q.put_nowait(pkt_item)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        q.put_nowait(pkt_item)
+                    except queue.Full:
+                        pass
+
+        def _flush_reorder_ready(force_expired=False):
+            nonlocal expected_seq, need_fade_in
+            mono_now = time.monotonic()
+            wall_now = time.time()
+            while expected_seq is not None and reorder_buf:
+                if expected_seq in reorder_buf:
+                    _t, ip_s, sr_s, ch_s, tone_s, p_s = reorder_buf.pop(expected_seq)
+                    _emit_ordered_packet(ip_s, expected_seq, sr_s, ch_s, tone_s, p_s, wall_now)
+                    expected_seq = (expected_seq + 1) & 0xFFFFFFFF
+                    continue
+                oldest_seq = min(
+                    reorder_buf.keys(),
+                    key=lambda s: (s - expected_seq) & 0xFFFFFFFF,
+                )
+                oldest_ts = reorder_buf[oldest_seq][0]
+                if not force_expired and (mono_now - oldest_ts) < 0.010 and len(reorder_buf) < 16:
+                    break
+                gap = (oldest_seq - expected_seq) & 0xFFFFFFFF
+                # Brief Packet Loss Concealment for tiny 1-2 packet Wi-Fi drops
+                if 1 <= gap <= 2 and last_good_pcm and last_good_ch > 0:
+                    plc_pcm = _apply_pcm_ramp(last_good_pcm, last_good_ch, fade_out=True)
+                    _emit_ordered_packet(
+                        reorder_buf[oldest_seq][1], expected_seq, last_good_sr, last_good_ch, False, plc_pcm, wall_now
+                    )
+                    with self._lock:
+                        self._audio_plc_concealed += 1
+                    need_fade_in = True
+                with self._lock:
+                    if gap <= 500:
+                        self._audio_dropped += gap
+                expected_seq = oldest_seq
 
         while not ev.is_set():
             sock = self._audio_sock
             if sock is None:
                 break
             try:
+                sock.settimeout(0.004 if reorder_buf else 0.15)
+            except OSError:
+                pass
+            try:
                 data, addr = sock.recvfrom(8192)
             except socket.timeout:
+                if reorder_buf:
+                    _flush_reorder_ready(force_expired=False)
                 with self._lock:
                     if time.time() - self._audio_last_rx > 0.5:
                         self._audio_level = 0.0
@@ -992,6 +1209,8 @@ class StreamReceiverManager:
                         stuck_run = 0
                         stuck_muted = False
                         need_fade_in = True
+                        expected_seq = None
+                        reorder_buf.clear()
                 continue
             except OSError:
                 break
@@ -1022,9 +1241,15 @@ class StreamReceiverManager:
                 continue
 
             now = time.time()
-            # Reject slightly out-of-order late UDP packets so audio never glitches backwards
+            sr_hz = max(8000, int(sr_div10) * 10)
+            is_test_tone = bool(flags & 0x0001)
+
             with self._lock:
-                new_session = (self._audio_last_rx > 0.0 and (now - self._audio_last_rx) > 1.5)
+                new_session = (
+                    (self._audio_last_rx > 0.0 and (now - self._audio_last_rx) > 1.5)
+                    or (last_src_ip and addr[0] != last_src_ip)
+                    or (last_was_tone is not None and is_test_tone != last_was_tone)
+                )
                 if new_session:
                     self._audio_rate_window.clear()
                     self._audio_last_seq = None
@@ -1032,80 +1257,88 @@ class StreamReceiverManager:
                     stuck_run = 0
                     stuck_muted = False
                     need_fade_in = True
-                elif self._audio_last_seq is not None:
-                    behind = (self._audio_last_seq - seq) & 0xFFFFFFFF
-                    if 0 < behind < 32:
-                        continue
+                    expected_seq = None
+                    reorder_buf.clear()
 
-            level = _compute_pcm_rms_level(pcm)
-            is_test_tone = bool(flags & 0x0001)
+            last_src_ip = addr[0]
+            last_was_tone = is_test_tone
 
-            # PC-side frozen/looping emulator exit beep suppression (defense-in-depth alongside plugin)
-            suppressed_now = False
-            if not is_test_tone:
-                if level < 0.0015:
-                    stuck_run = 0
-                    stuck_muted = False
-                    recent_crcs.clear()
-                else:
-                    crc = zlib.crc32(pcm) & 0xFFFFFFFF
-                    is_repeat = False
-                    if len(recent_crcs) >= 1 and crc == recent_crcs[-1]:
-                        is_repeat = True
-                    elif channels == 6 and len(recent_crcs) >= 3 and crc == recent_crcs[-3]:
-                        is_repeat = True
-                    recent_crcs.append(crc)
+            if expected_seq is None:
+                _emit_ordered_packet(addr[0], seq, sr_hz, int(channels), is_test_tone, pcm, now)
+                expected_seq = (seq + 1) & 0xFFFFFFFF
+                continue
 
-                    thresh = 42 if channels == 6 else 14  # ~75ms of bit-identical looping audio
-                    if is_repeat:
-                        stuck_run += 1
-                        if stuck_run == thresh:
-                            pcm = _apply_pcm_ramp(pcm, channels, fade_out=True)
-                            stuck_muted = True
-                            suppressed_now = True
-                        elif stuck_muted:
-                            pcm = b"\x00" * len(pcm)
-                            level = 0.0
-                    else:
-                        stuck_run = 0
-                        if stuck_muted or need_fade_in:
-                            pcm = _apply_pcm_ramp(pcm, channels, fade_out=False)
-                            stuck_muted = False
-                            need_fade_in = False
-
-            sr_hz = max(8000, int(sr_div10) * 10)
-            pkt_item = (sr_hz, int(channels), pcm)
-
-            with self._lock:
-                self._audio_packets += 1
-                self._audio_bytes += len(pcm)
-                self._audio_last_rx = now
-                self._audio_source_ip = addr[0]
-                self._audio_sample_rate = sr_hz
-                self._audio_channels = int(channels)
-                self._audio_level = level
-                if suppressed_now:
-                    self._audio_beep_suppressed += 1
-                self._audio_rate_window.append((now, len(pcm)))
-                if self._audio_last_seq is not None and seq > self._audio_last_seq + 1:
-                    gap = seq - self._audio_last_seq - 1
+            diff = (seq - expected_seq) & 0xFFFFFFFF
+            if diff == 0:
+                _emit_ordered_packet(addr[0], seq, sr_hz, int(channels), is_test_tone, pcm, now)
+                expected_seq = (expected_seq + 1) & 0xFFFFFFFF
+                if reorder_buf:
+                    _flush_reorder_ready(force_expired=False)
+            elif 0 < diff <= 16:
+                if seq not in reorder_buf:
+                    reorder_buf[seq] = (time.monotonic(), addr[0], sr_hz, int(channels), is_test_tone, pcm)
+                    with self._lock:
+                        self._audio_reordered += 1
+                _flush_reorder_ready(force_expired=False)
+            elif diff > 16 and diff < 0x80000000:
+                # Large forward jump (sender restarted or long dropout): flush buffered + resync cleanly
+                _flush_reorder_ready(force_expired=True)
+                gap = (seq - expected_seq) & 0xFFFFFFFF
+                with self._lock:
                     if gap <= 500:
                         self._audio_dropped += gap
-                self._audio_last_seq = seq
-                subs = list(self._audio_subscribers)
+                need_fade_in = True
+                _emit_ordered_packet(addr[0], seq, sr_hz, int(channels), is_test_tone, pcm, now)
+                expected_seq = (seq + 1) & 0xFFFFFFFF
+            else:
+                # Stale late packet already past expected_seq; ignore silently
+                continue
 
-            for q in subs:
-                try:
-                    q.put_nowait(pkt_item)
-                except queue.Full:
-                    try:
-                        q.get_nowait()
-                    except queue.Empty:
-                        pass
-                    try:
-                        q.put_nowait(pkt_item)
-                    except queue.Full:
-                        pass
+    def _video_encoder_loop(self, stop_ev=None):
+        """Dedicated PC/Mac CPU worker that handles RGB565->RGB888 conversion, 720p upscaling,
+        unsharp masking, and Pillow JPEG encoding cleanly decoupled from TCP socket I/O."""
+        ev = stop_ev or self._stop
+        while not ev.is_set():
+            job = None
+            with self._lock:
+                while not ev.is_set() and self._running and self._pending_encode_snap is None:
+                    self._encode_cond.wait(timeout=0.25)
+                if ev.is_set() or not self._running:
+                    break
+                if self._pending_encode_snap is not None:
+                    job = self._pending_encode_snap
+                    self._pending_encode_snap = None
+                upscale = self._pc_upscale_720p
+            if job is None:
+                continue
+
+            snap, src_ip, width, height, codec, total_bytes, rx_wall = job
+            frame_bytes, frame_mime, out_w, out_h = encode_video_snapshot(snap, pc_upscale_720p=upscale)
+            if not frame_bytes:
+                continue
+
+            now = time.time()
+            with self._lock:
+                if self._video_last_rx > 0.0 and (now - self._video_last_rx) > 2.5:
+                    self._video_fps_window.clear()
+                self._video_frames += 1
+                self._video_bytes += total_bytes
+                self._video_last_rx = now
+                self._video_source_ip = src_ip
+                self._video_width = int(width)
+                self._video_height = int(height)
+                self._video_output_width = int(out_w)
+                self._video_output_height = int(out_h)
+                self._video_codec = int(codec)
+                self._video_fps_window.append(now)
+                self._latest_frame_bytes = frame_bytes
+                self._latest_frame_mime = frame_mime
+                self._latest_frame_seq += 1
+                if self._video_loading and now >= self._video_loading_hold_until:
+                    self._video_loading = False
+                    self._video_loading_title = ""
+                    self._video_loading_hold_until = 0.0
+                self._video_cond.notify_all()
 
     def _video_accept_loop(self, stop_ev=None):
         ev = stop_ev or self._stop
@@ -1138,6 +1371,7 @@ class StreamReceiverManager:
             pass
         decoder = _VideoCanvasDecoder()
         got_any_frame = False
+        pending_chunk_bytes = 0
         try:
             while not ev.is_set():
                 hdr = _recv_exact(conn, 16, ev)
@@ -1155,6 +1389,7 @@ class StreamReceiverManager:
                 now = time.time()
                 # Plugin explicit title-transition / frontbuffer-unmapped loading heartbeat
                 if (flags & VIDEO_FLAG_LOADING) or (codec == CODEC_TILE_565 and payload_len == 1 and payload[0] == 0xFE):
+                    pending_chunk_bytes = 0
                     with self._lock:
                         self._video_loading = True
                         self._video_loading_since = now
@@ -1166,32 +1401,37 @@ class StreamReceiverManager:
                         self._video_cond.notify_all()
                     continue
 
-                frame_bytes, frame_mime = decoder.decode(codec, flags, width, height, payload)
-                if not frame_bytes:
+                pending_chunk_bytes += len(payload)
+                snap, is_idle_hb = decoder.apply_packet(codec, flags, width, height, payload)
+                if is_idle_hb:
+                    pending_chunk_bytes = 0
+                    with self._lock:
+                        if self._latest_frame_bytes:
+                            got_any_frame = True
+                            if self._video_last_rx > 0.0 and (now - self._video_last_rx) > 2.5:
+                                self._video_fps_window.clear()
+                            self._video_frames += 1
+                            self._video_bytes += 1
+                            self._video_last_rx = now
+                            self._video_source_ip = addr[0]
+                            self._video_width = int(width)
+                            self._video_height = int(height)
+                            self._video_codec = int(codec)
+                            self._video_fps_window.append(now)
+                            self._latest_frame_seq += 1
+                            self._video_cond.notify_all()
                     continue
 
+                if snap is None:
+                    # Wait for remaining chunks (VIDEO_FLAG_MORE_TILES)
+                    continue
+
+                total_b = pending_chunk_bytes
+                pending_chunk_bytes = 0
                 got_any_frame = True
-                is_idle_hb = (codec == CODEC_TILE_565 and payload_len == 1 and payload[0] == 0xFF)
                 with self._lock:
-                    if self._video_last_rx > 0.0 and (now - self._video_last_rx) > 2.5:
-                        self._video_fps_window.clear()
-                    self._video_frames += 1
-                    self._video_bytes += len(payload)
-                    self._video_last_rx = now
-                    self._video_source_ip = addr[0]
-                    self._video_width = int(width)
-                    self._video_height = int(height)
-                    self._video_codec = int(codec)
-                    self._video_fps_window.append(now)
-                    self._latest_frame_bytes = frame_bytes
-                    self._latest_frame_mime = frame_mime
-                    self._latest_frame_seq += 1
-                    # Keep loading screen up during brief dashboard teardown hold window; clear on real game frame!
-                    if self._video_loading and not is_idle_hb and now >= self._video_loading_hold_until:
-                        self._video_loading = False
-                        self._video_loading_title = ""
-                        self._video_loading_hold_until = 0.0
-                    self._video_cond.notify_all()
+                    self._pending_encode_snap = (snap, addr[0], width, height, codec, total_b, now)
+                    self._encode_cond.notify()
         finally:
             with self._lock:
                 self._video_clients.discard(conn)
@@ -1255,42 +1495,44 @@ class StreamReceiverManager:
     def iter_audio_framed_chunks(self):
         """Channel-tagged PCM stream (<HHI: sample_rate_div10, channels, payload_bytes + s16le PCM).
         Coalesces 5.33ms UDP sub-packets into steady ~16ms (768-sample) frames so WebAudio & OBS
-        receive a rock-solid 62.5 Hz stream with minimal latency and fast idle silence flushing.
+        receive a rock-solid 62.5 Hz stream with zero idle silence bloat.
         """
         q = queue.Queue(maxsize=256)
         with self._lock:
             self._audio_subscribers.add(q)
             stop_ev = self._stop
-        silence_pcm = b"\x00" * (768 * 2 * 2)
-        silence_frame = struct.pack("<HHI", 4800, 2, len(silence_pcm)) + silence_pcm
+        keepalive_hdr = struct.pack("<HHI", 4800, 0, 0)
         pending_item = None
         was_active = False
+        last_ch = 2
+        last_sr = 48000
         try:
-            yield silence_frame
+            yield keepalive_hdr
             while not stop_ev.is_set():
                 if pending_item is not None:
                     item = pending_item
                     pending_item = None
                 else:
-                    wait_s = 0.08 if was_active else 0.40
+                    wait_s = 0.06 if was_active else 0.50
                     try:
                         item = q.get(timeout=wait_s)
                     except queue.Empty:
                         if not self.is_running():
                             break
                         if was_active:
-                            # Immediately flush 2 short silence frames (~32ms) so WebAudio ramps cleanly to 0
                             was_active = False
-                            yield silence_frame
-                            yield silence_frame
+                            fade_sil = b"\x00" * (256 * last_ch * 2)
+                            yield struct.pack("<HHI", max(800, last_sr // 10), last_ch, len(fade_sil)) + fade_sil
                         else:
-                            yield silence_frame
+                            yield keepalive_hdr
                         continue
                 if item is None:
                     break
                 was_active = True
 
                 sr_hz, ch, pcm = item
+                last_ch = int(ch) if int(ch) in (1, 2, 6) else 2
+                last_sr = int(sr_hz) or 48000
                 frame_stride = max(2, int(ch) * 2)
                 target_bytes = 768 * frame_stride  # ~16ms @ 48 kHz (3 x 256 Xbox hardware ticks)
                 batch = bytearray(pcm)
@@ -1319,27 +1561,47 @@ class StreamReceiverManager:
                 self._audio_subscribers.discard(q)
 
     def iter_audio_wav_stream(self, target_channels=None):
-        """Continuous real-time 48kHz 16-bit Stereo or 5.1 Surround WAV HTTP stream for OBS/VLC/FFmpeg."""
+        """Continuous real-time clock-paced 48kHz 16-bit Stereo or 5.1 Surround WAV stream for OBS/VLC/FFmpeg."""
         q = queue.Queue(maxsize=256)
         with self._lock:
             sr = int(self._audio_sample_rate or 48000)
             ch = int(target_channels) if target_channels in (1, 2, 6) else int(self._audio_channels or 2)
             self._audio_subscribers.add(q)
             stop_ev = self._stop
-        silence_idle = b"\x00" * (max(1, sr // 20) * ch * 2)  # 50ms silence chunks when idle
+        chunk_frames = max(1, sr // 50)  # Exact 20ms (960 frames @ 48kHz) wall-clock pacing
+        silence_20ms = b"\x00" * (chunk_frames * ch * 2)
         target_bytes = 768 * ch * 2
+        was_active = False
+        next_idle_ts = time.monotonic()
         try:
             yield build_streaming_wav_header(sample_rate=sr, channels=ch, bits_per_sample=16)
             while not stop_ev.is_set():
-                try:
-                    item = q.get(timeout=0.06)
-                except queue.Empty:
-                    if not self.is_running():
-                        break
-                    yield silence_idle
-                    continue
+                if was_active:
+                    try:
+                        item = q.get(timeout=0.04)
+                    except queue.Empty:
+                        if not self.is_running():
+                            break
+                        was_active = False
+                        next_idle_ts = time.monotonic() + 0.020
+                        yield silence_20ms
+                        continue
+                else:
+                    wait_rem = max(0.002, min(0.020, next_idle_ts - time.monotonic()))
+                    try:
+                        item = q.get(timeout=wait_rem)
+                    except queue.Empty:
+                        if not self.is_running():
+                            break
+                        next_idle_ts += 0.020
+                        now_m = time.monotonic()
+                        if next_idle_ts < now_m - 0.1:
+                            next_idle_ts = now_m
+                        yield silence_20ms
+                        continue
                 if item is None:
                     break
+
                 _sr, src_ch, pcm = item
                 batch = bytearray(convert_pcm_channels(pcm, src_ch, ch))
                 deadline = time.monotonic() + 0.018
@@ -1356,21 +1618,51 @@ class StreamReceiverManager:
                         return
                     _sr2, src_ch2, pcm2 = nxt
                     batch.extend(convert_pcm_channels(pcm2, src_ch2, ch))
-                yield bytes(batch)
+                out_bytes = bytes(batch)
+                if not was_active:
+                    out_bytes = _apply_pcm_ramp(out_bytes, ch, fade_out=False)
+                    was_active = True
+                yield out_bytes
         finally:
             with self._lock:
                 self._audio_subscribers.discard(q)
 
     def iter_video_mjpeg_frames(self, include_standby=True):
         """Generator yielding continuous multipart MJPEG frames for OBS & Desktop.
-        Automatically bridges game launches and title transitions with an animated
-        'Loading Game...' screen so OBS NEVER drops or loses the video connection!
+        Uses uniform JPEG standby/loading/gameplay frames so FFmpeg/OBS Media Source probes
+        in <100ms and never stalls on codec/resolution switches during game launches.
         """
         last_seq = -1
         sent_initial = False
         loading_phase = 0
         next_loading_ts = 0.0
         last_keepalive = 0.0
+
+        def _format_mjpeg_part(frame_bytes, frame_mime):
+            hdr = (
+                f"--c360frame\r\n"
+                f"Content-Type: {frame_mime}\r\n"
+                f"Content-Length: {len(frame_bytes)}\r\n\r\n"
+            ).encode("ascii")
+            return hdr + frame_bytes + b"\r\n"
+
+        # Immediately prime OBS/FFmpeg probe when idle so Media Source opens instantaneously
+        if include_standby:
+            with self._lock:
+                has_live = (self._latest_frame_seq > 0 and bool(self._latest_frame_bytes))
+                is_loading_now = self._video_loading
+                running_now = self._running
+            if running_now and not has_live and not is_loading_now:
+                sb_bytes, sb_mime = get_standby_frame_bytes()
+                part = _format_mjpeg_part(sb_bytes, sb_mime)
+                for _ in range(3):
+                    if self._stop.is_set():
+                        break
+                    yield part
+                    time.sleep(0.025)
+                sent_initial = True
+                last_keepalive = time.time()
+
         while not self._stop.is_set():
             frame = b""
             mime = "image/jpeg"
@@ -1397,8 +1689,8 @@ class StreamReceiverManager:
                             render_loading = (
                                 self._video_loading_title,
                                 loading_phase,
-                                self._video_width or 1280,
-                                self._video_height or 720,
+                                self._video_output_width or self._video_width or 1280,
+                                self._video_output_height or self._video_height or 720,
                             )
                             loading_phase = (loading_phase + 1) % 12
                             next_loading_ts = mono + 0.18
@@ -1416,13 +1708,12 @@ class StreamReceiverManager:
                     next_loading_ts = 0.0
                     sent_initial = True
                 elif not sent_initial and include_standby:
-                    frame = get_standby_bmp_bytes()
-                    mime = "image/bmp"
+                    frame, mime = get_standby_frame_bytes()
                     last_seq = self._latest_frame_seq
                     sent_initial = True
                     last_keepalive = now
                 else:
-                    self._video_cond.wait(timeout=0.45)
+                    self._video_cond.wait(timeout=0.35)
                     if not self._running:
                         break
                     now2 = time.time()
@@ -1431,8 +1722,8 @@ class StreamReceiverManager:
                         render_loading = (
                             self._video_loading_title,
                             loading_phase,
-                            self._video_width or 1280,
-                            self._video_height or 720,
+                            self._video_output_width or self._video_width or 1280,
+                            self._video_output_height or self._video_height or 720,
                         )
                         loading_phase = (loading_phase + 1) % 12
                         next_loading_ts = mono2 + 0.18
@@ -1443,10 +1734,13 @@ class StreamReceiverManager:
                         mime = self._latest_frame_mime
                         next_loading_ts = 0.0
                         sent_initial = True
-                    elif include_standby and (now2 - last_keepalive) >= 2.0:
-                        # Periodic keepalive frame so OBS Media Source / Browser Source never times out
-                        frame = self._latest_frame_bytes or get_standby_bmp_bytes()
-                        mime = self._latest_frame_mime if self._latest_frame_bytes else "image/bmp"
+                    elif include_standby and (now2 - last_keepalive) >= 0.5:
+                        # Frequent 0.5s keepalive keeps OBS Media Source & Browser watchdog green
+                        if self._latest_frame_bytes:
+                            frame = self._latest_frame_bytes
+                            mime = self._latest_frame_mime
+                        else:
+                            frame, mime = get_standby_frame_bytes()
                         last_keepalive = now2
 
             # Render/fetch loading screen OUTSIDE self._lock so audio/video receivers are never stalled
@@ -1455,12 +1749,7 @@ class StreamReceiverManager:
 
             if not frame:
                 continue
-            header = (
-                f"--c360frame\r\n"
-                f"Content-Type: {mime}\r\n"
-                f"Content-Length: {len(frame)}\r\n\r\n"
-            ).encode("ascii")
-            yield header + frame + b"\r\n"
+            yield _format_mjpeg_part(frame, mime)
 
     def get_status(self):
         now = time.time()
@@ -1482,6 +1771,9 @@ class StreamReceiverManager:
                 if dt > 0.05:
                     video_fps = round((len(self._video_fps_window) - 1) / dt, 1)
 
+            out_w = (self._video_output_width or self._video_width) if video_active else 0
+            out_h = (self._video_output_height or self._video_height) if video_active else 0
+
             return {
                 "running": self._running,
                 "audio_port": self._audio_bound_port or self._audio_port,
@@ -1496,6 +1788,8 @@ class StreamReceiverManager:
                 "audio_layout": "5.1 Surround" if self._audio_channels == 6 else ("Mono" if self._audio_channels == 1 else "Stereo"),
                 "audio_packets": self._audio_packets,
                 "audio_dropped": self._audio_dropped,
+                "audio_reordered": self._audio_reordered,
+                "audio_plc_concealed": self._audio_plc_concealed,
                 "audio_beep_suppressed": self._audio_beep_suppressed,
                 "audio_kbps": audio_kbps if audio_active else 0.0,
                 "audio_level": round(self._audio_level if audio_active else 0.0, 3),
@@ -1504,13 +1798,18 @@ class StreamReceiverManager:
                 "video_loading": video_loading,
                 "video_loading_title": self._video_loading_title if video_loading else "",
                 "video_source_ip": self._video_source_ip if video_active else "",
-                "video_width": self._video_width if video_active else 0,
-                "video_height": self._video_height if video_active else 0,
+                "video_width": out_w,
+                "video_height": out_h,
+                "video_source_width": self._video_width if video_active else 0,
+                "video_source_height": self._video_height if video_active else 0,
+                "video_output_width": out_w,
+                "video_output_height": out_h,
+                "video_pc_upscale_720p": bool(self._pc_upscale_720p),
                 "video_frames": self._video_frames,
                 "video_fps": video_fps if video_active else 0.0,
                 "video_codec": self._video_codec if video_active else 0,
                 "video_codec_name": ("Loading Game..." if video_loading else CODEC_NAMES.get(self._video_codec, "Stream")) if video_active else "",
-                "video_pc_encoder": "Pillow JPEG (4:4:4)" if _HAS_PIL else "Pure Python BMP",
+                "video_pc_encoder": ("Pillow JPEG (720p HD Upscale)" if (self._pc_upscale_720p and _HAS_PIL) else ("Pillow JPEG (4:4:4)" if _HAS_PIL else "Pure Python BMP")),
             }
 
 
