@@ -114,10 +114,11 @@ class C360PcmPlayer extends AudioWorkletProcessor {
         }
         this.primed = false;
         this.fadeGain = 0;
-        for (let c = 0; c < out.length; c++) {
-          const sc = c < ch ? c : 0;
+        for (let sc = 0; sc < ch; sc++) {
           this.lastSample[sc] *= 0.94;
-          out[c][i] = this.lastSample[sc];
+        }
+        for (let c = 0; c < out.length; c++) {
+          out[c][i] = this.lastSample[c < ch ? c : (c % ch)];
         }
         continue;
       }

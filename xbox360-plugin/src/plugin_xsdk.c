@@ -774,8 +774,14 @@ static uint32_t FlushMixedAudioFrame(
                 w += 12u;
             }
             int32_t pkt_len = (int32_t)(16u + n * 12u);
-            if (NetDll_sendto(caller, sock, g_audio_pkt, pkt_len, 0, &dst, (int32_t)sizeof(dst)) != pkt_len) {
-                return 0u;
+            int32_t sent = NetDll_sendto(caller, sock, g_audio_pkt, pkt_len, 0, &dst, (int32_t)sizeof(dst));
+            if (sent != pkt_len) {
+                /* Retry ONLY this failed sub-packet after 1ms (no duplicate sub-packets, no double fade!) */
+                c360_sleep_ms(1u);
+                sent = NetDll_sendto(caller, sock, g_audio_pkt, pkt_len, 0, &dst, (int32_t)sizeof(dst));
+                if (sent != pkt_len) {
+                    return 0u;
+                }
             }
             base += n;
         }
@@ -808,7 +814,12 @@ static uint32_t FlushMixedAudioFrame(
         w += 4u;
     }
     int32_t pkt_len = (int32_t)(16u + C360_AUDIO_SAMPLES * 4u);
-    return (NetDll_sendto(caller, sock, g_audio_pkt, pkt_len, 0, &dst, (int32_t)sizeof(dst)) == pkt_len) ? 1u : 0u;
+    int32_t sent = NetDll_sendto(caller, sock, g_audio_pkt, pkt_len, 0, &dst, (int32_t)sizeof(dst));
+    if (sent != pkt_len) {
+        c360_sleep_ms(1u);
+        sent = NetDll_sendto(caller, sock, g_audio_pkt, pkt_len, 0, &dst, (int32_t)sizeof(dst));
+    }
+    return (sent == pkt_len) ? 1u : 0u;
 }
 
 /*
@@ -855,7 +866,10 @@ static uint32_t AnalyzeMixedAudioFrame(uint32_t *out_peak, uint32_t *out_is_dc) 
     }
 
     *out_peak = peak;
-    *out_is_dc = (same_dc && peak > 64u) ? 1u : 0u;
+    /* Only flag DC rail when FL or FR itself is stuck at a non-zero constant (never mute 5.1 center/rear-only audio!) */
+    uint32_t abs_first_fl = (first_fl < 0) ? (uint32_t)(-first_fl) : (uint32_t)first_fl;
+    uint32_t abs_first_fr = (first_fr < 0) ? (uint32_t)(-first_fr) : (uint32_t)first_fr;
+    *out_is_dc = (same_dc && (abs_first_fl > 64u || abs_first_fr > 64u)) ? 1u : 0u;
     return h;
 }
 
@@ -992,11 +1006,6 @@ static uint32_t AudioSenderThread(void *param) {
                 }
 
                 uint32_t ok = FlushMixedAudioFrame(sock, caller, ip_be, port, surround, fade_mode);
-                if (!ok) {
-                    /* Brief 1ms retry on transient XNet TX ring contention so video bursts never drop audio */
-                    c360_sleep_ms(1u);
-                    ok = FlushMixedAudioFrame(sock, caller, ip_be, port, surround, fade_mode);
-                }
                 if (!ok) {
                     ++fail_streak;
                     if (fail_streak >= 24u) {
@@ -1208,8 +1217,8 @@ static void c360_encode_tile_bc1(const uint16_t tile[256], uint8_t out[128]) {
     for (uint32_t by = 0u; by < 16u; by += 4u) {
         for (uint32_t bx = 0u; bx < 16u; bx += 4u) {
             uint16_t blk[16];
-            int32_t min_l = 0x7FFFFFFF;
-            int32_t max_l = -1;
+            uint32_t min_k = 0xFFFFFFFFu;
+            uint32_t max_k = 0u;
             uint16_t c_min = 0u;
             uint16_t c_max = 0u;
             uint32_t bi = 0u;
@@ -1219,12 +1228,13 @@ static void c360_encode_tile_bc1(const uint16_t tile[256], uint8_t out[128]) {
                 for (uint32_t px = 0u; px < 4u; ++px) {
                     uint16_t p = row[px];
                     blk[bi++] = p;
-                    int32_t r = (int32_t)((p >> 11) & 31u);
-                    int32_t g = (int32_t)((p >> 5)  & 63u);
-                    int32_t b = (int32_t)(p & 31u);
-                    int32_t l = (r + g) * 6 + b * 2;
-                    if (l < min_l) { min_l = l; c_min = p; }
-                    if (l > max_l) { max_l = l; c_max = p; }
+                    uint32_t r = (uint32_t)((p >> 11) & 31u);
+                    uint32_t g = (uint32_t)((p >> 5)  & 63u);
+                    uint32_t b = (uint32_t)(p & 31u);
+                    /* Pack unique RGB565 value in low 16 bits so equal-luma colors (e.g. red vs green) NEVER collide! */
+                    uint32_t key = (((r + g) * 6u + b * 2u) << 16) | (uint32_t)p;
+                    if (key < min_k) { min_k = key; c_min = p; }
+                    if (key > max_k) { max_k = key; c_max = p; }
                 }
             }
 

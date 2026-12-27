@@ -994,6 +994,7 @@ class StreamReceiverManager:
         self._latest_frame_bytes = b""
         self._latest_frame_mime = "image/jpeg"
         self._latest_frame_seq = 0
+        self._latest_frame_rx = 0.0
 
     def is_running(self):
         with self._lock:
@@ -1404,6 +1405,7 @@ class StreamReceiverManager:
                 self._latest_frame_bytes = frame_bytes
                 self._latest_frame_mime = frame_mime
                 self._latest_frame_seq += 1
+                self._latest_frame_rx = now
                 if self._video_loading and now >= self._video_loading_hold_until:
                     self._video_loading = False
                     self._video_loading_title = ""
@@ -1489,6 +1491,13 @@ class StreamReceiverManager:
                             self._video_codec = int(codec)
                             self._video_fps_window.append(now)
                             self._latest_frame_seq += 1
+                            # Clear loading screen on static game title screens once a post-load frame exists & hold expired
+                            if (self._video_loading and
+                                self._latest_frame_rx >= self._video_loading_since and
+                                now >= self._video_loading_hold_until):
+                                self._video_loading = False
+                                self._video_loading_title = ""
+                                self._video_loading_hold_until = 0.0
                             self._video_cond.notify_all()
                     continue
 
