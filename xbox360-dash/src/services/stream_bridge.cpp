@@ -122,6 +122,7 @@ bool LoadStreamConfig(const std::string& dash_dir, StreamBridgeConfig& out_cfg) 
     ExtractJsonBoolField(text, "audio_enabled", out_cfg.audio_enabled);
     ExtractJsonBoolField(text, "video_enabled", out_cfg.video_enabled);
     ExtractJsonBoolField(text, "audio_surround", out_cfg.audio_surround);
+    ExtractJsonBoolField(text, "hdmi_audio_enabled", out_cfg.hdmi_audio_enabled);
     ExtractJsonBoolField(text, "guide_home_branding", out_cfg.guide_home_branding);
     ExtractJsonStringField(text, "target_ip", out_cfg.target_ip);
     ExtractJsonIntField(text, "audio_port", out_cfg.audio_port);
@@ -147,6 +148,7 @@ bool SaveStreamConfig(const std::string& dash_dir, const StreamBridgeConfig& cfg
     out << "  \"audio_enabled\": " << (cfg.audio_enabled ? "true" : "false") << ",\n";
     out << "  \"video_enabled\": " << (cfg.video_enabled ? "true" : "false") << ",\n";
     out << "  \"audio_surround\": " << (cfg.audio_surround ? "true" : "false") << ",\n";
+    out << "  \"hdmi_audio_enabled\": " << (cfg.hdmi_audio_enabled ? "true" : "false") << ",\n";
     out << "  \"guide_home_branding\": " << (cfg.guide_home_branding ? "true" : "false") << ",\n";
     out << "  \"target_ip\": \"" << EscapeJsonString(cfg.target_ip) << "\",\n";
     out << "  \"audio_port\": " << (cfg.audio_port > 0 ? cfg.audio_port : kStreamDefaultAudioUdpPort) << ",\n";

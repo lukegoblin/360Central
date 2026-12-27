@@ -1408,7 +1408,9 @@ int main(int argc, char** argv) {
             }
             if (ui_snd >= 0) {
 #ifdef __XSDK__
-                dash_audio.Trigger(ui_snd);
+                if (stream_cfg.hdmi_audio_enabled || !stream_cfg.audio_enabled || c360::IsResidentPluginLoaded()) {
+                    dash_audio.Trigger(ui_snd);
+                }
 #endif
                 if (stream_cfg.audio_enabled && !stream_cfg.target_ip.empty() && !c360::IsResidentPluginLoaded()) {
                     stream_client.SendUiNavTone(ui_snd);
@@ -2020,6 +2022,7 @@ int main(int argc, char** argv) {
             }
             std::string snote = "Streaming saved (Audio=" +
                 std::string(stream_cfg.audio_enabled ? (stream_cfg.audio_surround ? "5.1 ON" : "Stereo ON") : "OFF") +
+                ", HDMI=" + std::string(stream_cfg.hdmi_audio_enabled ? "ON" : "Muted") +
                 ", Video=" + std::string(stream_cfg.video_enabled ? "ON" : "OFF") +
                 (c360::IsResidentPluginLoaded() ? ", In-Game Plugin ACTIVE" : "") + ")";
             ui.SetStreamBridgeState(stream_cfg, stream_plugin_present, stream_plugin2_reg, snote);
@@ -2121,7 +2124,9 @@ int main(int argc, char** argv) {
                                   stream_cfg.audio_port > 0 ? stream_cfg.audio_port : c360::kStreamDefaultAudioUdpPort);
                     toast_msg = tbuf;
                 } else {
-                    dash_audio.Trigger(DashboardAudioEngine::SND_SURROUND_TEST);
+                    if (stream_cfg.hdmi_audio_enabled || !stream_cfg.audio_enabled) {
+                        dash_audio.Trigger(DashboardAudioEngine::SND_SURROUND_TEST);
+                    }
                     if (stream_client.SendTestToneBurst(420)) {
                         char tbuf[160];
                         C360_SNPRINTF(tbuf, sizeof(tbuf), "Sent 48kHz stereo test chime to %s:%d!",

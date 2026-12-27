@@ -25,6 +25,7 @@ struct StreamBridgeConfig {
     bool audio_enabled;
     bool video_enabled;
     bool audio_surround;      // true = 5.1 Surround Sound (6ch), false = Stereo (2ch)
+    bool hdmi_audio_enabled;  // true = keep Xbox HDMI/TV/Optical audio ON alongside streaming (default), false = mute TV while streaming
     bool guide_home_branding; // Patch Xbox Guide "Xbox Home" -> "360Central Home"
     std::string target_ip;
     int audio_port;
@@ -37,6 +38,7 @@ struct StreamBridgeConfig {
         : audio_enabled(false),
           video_enabled(false),
           audio_surround(true),
+          hdmi_audio_enabled(true),
           guide_home_branding(true),
           audio_port(kStreamDefaultAudioUdpPort),
           video_port(kStreamDefaultVideoTcpPort),

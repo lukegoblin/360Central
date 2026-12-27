@@ -64,6 +64,7 @@ TILE_SOLID = 0
 TILE_RAW565 = 1
 TILE_RLE565 = 2
 TILE_HALF565 = 3
+TILE_BC1 = 4
 
 CODEC_NAMES = {
     CODEC_JPEG: "JPEG",
@@ -144,6 +145,37 @@ def _decode_rle565_tile(data, offset, rle_len):
     return out if len(out) == 512 else out[:512]
 
 
+def _decode_bc1_tile_rgb565(raw):
+    """Pure-Python BC1/DXT1 decoder for one 16x16 tile -> 512 bytes of row-major LE RGB565.
+
+    Used only when Pillow is unavailable; matches Pillow's native 'bcn' decoder (c0 > c1 4-color
+    opaque mode: 0=c0, 1=c1, 2=2/3c0+1/3c1, 3=1/3c0+2/3c1).
+    """
+    out = array.array("H", [0] * 256)
+    blk = 0
+    for by in range(0, 16, 4):
+        for bx in range(0, 16, 4):
+            c0, c1, bits = struct.unpack_from("<HHI", raw, blk * 8)
+            blk += 1
+            r0, g0, b0 = (c0 >> 11) & 31, (c0 >> 5) & 63, c0 & 31
+            r1, g1, b1 = (c1 >> 11) & 31, (c1 >> 5) & 63, c1 & 31
+            if c0 > c1:
+                c2 = (((2 * r0 + r1 + 1) // 3) << 11) | (((2 * g0 + g1 + 1) // 3) << 5) | ((2 * b0 + b1 + 1) // 3)
+                c3 = (((r0 + 2 * r1 + 1) // 3) << 11) | (((g0 + 2 * g1 + 1) // 3) << 5) | ((b0 + 2 * b1 + 1) // 3)
+                pal = (c0, c1, c2, c3)
+            else:
+                c2 = (((r0 + r1) >> 1) << 11) | (((g0 + g1) >> 1) << 5) | ((b0 + b1) >> 1)
+                pal = (c0, c1, c2, 0)
+            for py in range(4):
+                row_off = ((by + py) << 4) + bx
+                for px in range(4):
+                    sel = (bits >> (((py << 2) | px) << 1)) & 3
+                    out[row_off + px] = pal[sel]
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
+
+
 def _rgb565_to_bmp(width, height, rgb565_bytes):
     """Convert a raw little-endian RGB565 frame into an uncompressed 24-bit BMP at C-speed (zero external deps)."""
     expected = width * height * 2
@@ -199,20 +231,32 @@ def encode_video_snapshot(snap, pc_upscale_720p=True):
     if _HAS_PIL:
         im = _PILImage.frombytes("RGB", (width, height), data, "raw", "BGR;16")
         if extra:
-            for x0, y0, tw, th, raw128 in extra:
-                t_im = _PILImage.frombytes("RGB", (8, 8), raw128, "raw", "BGR;16").resize(
-                    (16, 16), _PIL_BICUBIC
-                )
-                if tw < 16 or th < 16:
-                    t_im = t_im.crop((0, 0, tw, th))
-                im.paste(t_im, (x0, y0))
+            if isinstance(extra, dict):
+                bc1_tiles = extra.get("bc1")
+                half_tiles = extra.get("half")
+            else:
+                bc1_tiles = None
+                half_tiles = extra
+            if bc1_tiles:
+                for x0, y0, tw, th, raw128 in bc1_tiles:
+                    t_im = _PILImage.frombytes("RGBA", (16, 16), raw128, "bcn", (1,))
+                    if tw < 16 or th < 16:
+                        t_im = t_im.crop((0, 0, tw, th))
+                    im.paste(t_im, (x0, y0))
+            if half_tiles:
+                for x0, y0, tw, th, raw128 in half_tiles:
+                    t_im = _PILImage.frombytes("RGB", (8, 8), raw128, "raw", "BGR;16").resize(
+                        (16, 16), _PIL_BICUBIC
+                    )
+                    if tw < 16 or th < 16:
+                        t_im = t_im.crop((0, 0, tw, th))
+                    im.paste(t_im, (x0, y0))
 
         out_w, out_h = width, height
         if pc_upscale_720p and (width < 1280 or height < 720):
-            resample = _PIL_LANCZOS if width <= 800 else _PIL_BICUBIC
-            im = im.resize((1280, 720), resample)
             if _PILImageFilter is not None:
-                im = im.filter(_PILImageFilter.UnsharpMask(radius=0.9, percent=65, threshold=3))
+                im = im.filter(_PILImageFilter.UnsharpMask(radius=0.8, percent=55, threshold=3))
+            im = im.resize((1280, 720), _PIL_BICUBIC)
             out_w, out_h = 1280, 720
         return _encode_pil_image_jpeg(im, out_w), "image/jpeg", out_w, out_h
 
@@ -232,6 +276,7 @@ class _VideoCanvasDecoder:
         self._h = 0
         self._rgb565_canvas = bytearray()
         self._half_tiles = {}
+        self._bc1_tiles = {}
         self._has_canvas = False
 
     def _ensure_canvas(self, width, height, reset=False):
@@ -240,6 +285,7 @@ class _VideoCanvasDecoder:
             self._h = height
             self._rgb565_canvas = bytearray(width * height * 2)
             self._half_tiles = {}
+            self._bc1_tiles = {}
             self._has_canvas = False
 
     def _blit_tile_565(self, tx, ty, raw512):
@@ -251,6 +297,7 @@ class _VideoCanvasDecoder:
         if tw <= 0 or th <= 0:
             return
         self._half_tiles.pop((tx, ty), None)
+        self._bc1_tiles.pop((tx, ty), None)
         canvas = self._rgb565_canvas
         stride = w * 2
         tw_b = tw * 2
@@ -271,6 +318,7 @@ class _VideoCanvasDecoder:
         if tw <= 0 or th <= 0:
             return
         self._half_tiles.pop((tx, ty), None)
+        self._bc1_tiles.pop((tx, ty), None)
         canvas = self._rgb565_canvas
         stride = w * 2
         tw_b = tw * 2
@@ -288,6 +336,7 @@ class _VideoCanvasDecoder:
         th = min(16, h - y0)
         if tw <= 0 or th <= 0:
             return
+        self._bc1_tiles.pop((tx, ty), None)
         self._half_tiles[(tx, ty)] = (x0, y0, tw, th, raw128)
         canvas = self._rgb565_canvas
         stride = w * 2
@@ -368,6 +417,22 @@ class _VideoCanvasDecoder:
                     raw = payload[pos:pos + 128]
                     pos += 128
                     self._blit_half_565(tx, ty, raw)
+
+                elif mode == TILE_BC1:
+                    if pos + 128 > plen:
+                        break
+                    raw = payload[pos:pos + 128]
+                    pos += 128
+                    x0 = tx * 16
+                    y0 = ty * 16
+                    tw = min(16, width - x0)
+                    th = min(16, height - y0)
+                    if tw > 0 and th > 0:
+                        if _HAS_PIL:
+                            self._half_tiles.pop((tx, ty), None)
+                            self._bc1_tiles[(tx, ty)] = (x0, y0, tw, th, raw)
+                        else:
+                            self._blit_tile_565(tx, ty, _decode_bc1_tile_rgb565(raw))
                 else:
                     break
 
@@ -375,8 +440,13 @@ class _VideoCanvasDecoder:
             if more_tiles:
                 return None, False
 
-            half_list = list(self._half_tiles.values()) if self._half_tiles else None
-            return ("rgb565", width, height, bytes(self._rgb565_canvas), half_list), False
+            extra = None
+            if self._bc1_tiles or self._half_tiles:
+                extra = {
+                    "bc1": list(self._bc1_tiles.values()) if self._bc1_tiles else None,
+                    "half": list(self._half_tiles.values()) if self._half_tiles else None,
+                }
+            return ("rgb565", width, height, bytes(self._rgb565_canvas), extra), False
 
         return None, False
 
@@ -959,7 +1029,7 @@ class StreamReceiverManager:
             try:
                 asock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
-                    asock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 524288)
+                    asock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1048576)
                 except OSError:
                     pass
                 asock.bind((bind_host, self._audio_port))

@@ -43,7 +43,8 @@ Persistent TCP stream from Xbox 360 → PC/Mac; each frame is prefixed with a **
   - `mode = 0` (`TILE_SOLID`): 2-byte LE RGB565 solid color fill.
   - `mode = 1` (`TILE_RAW565`): 512 bytes of row-major 16×16 LE RGB565 pixels (lossless).
   - `mode = 2` (`TILE_RLE565`): `u16 LE rle_bytes` + PackBits-16 stream (`c < 128`: repeat next `u16` `c+1` times; `c >= 128`: copy `c-127` literal `u16` pixels) (lossless).
-  - `mode = 3` (`TILE_HALF565`): 128 bytes of 8×8 LE RGB565 pixels (adaptive Wi-Fi backpressure only; bicubic-upscaled on PC/Mac).
+  - `mode = 3` (`TILE_HALF565`): 128 bytes of 8×8 LE RGB565 pixels (legacy; bicubic-upscaled on PC/Mac).
+  - `mode = 4` (`TILE_BC1`): 128 bytes = 16 × 8-byte BC1/DXT1 opaque blocks (4×4 pixels each, full 16×16 resolution at 4:1 ratio; decoded natively by Pillow's `bcn` codec on PC/Mac).
 
 ---
 
@@ -57,6 +58,7 @@ Written atomically by `360Central.xex` whenever toggled in the Dashboard UI and 
   "audio_enabled": false,
   "video_enabled": false,
   "audio_surround": true,
+  "hdmi_audio_enabled": true,
   "guide_home_branding": true,
   "target_ip": "192.168.1.50",
   "audio_port": 36002,

@@ -1373,7 +1373,7 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
 
     // 3k. Plain-English Audio & Video Streaming + 5.1 Surround + PC Auto-Find overlay
     if (overlay_ == OVERLAY_STREAMING) {
-        static const int kStreamRows = 8;
+        static const int kStreamRows = 9;
         if (in.btn_b || in.btn_back) {
             overlay_ = OVERLAY_NONE;
             return act;
@@ -1393,12 +1393,15 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
                 stream_cfg_.audio_enabled = !stream_cfg_.audio_enabled;
                 act.type = ACTION_STREAM_SAVE_CONFIG;
             } else if (stream_menu_index_ == 1) {
-                stream_cfg_.audio_surround = !stream_cfg_.audio_surround;
+                stream_cfg_.hdmi_audio_enabled = !stream_cfg_.hdmi_audio_enabled;
                 act.type = ACTION_STREAM_SAVE_CONFIG;
             } else if (stream_menu_index_ == 2) {
-                stream_cfg_.video_enabled = !stream_cfg_.video_enabled;
+                stream_cfg_.audio_surround = !stream_cfg_.audio_surround;
                 act.type = ACTION_STREAM_SAVE_CONFIG;
             } else if (stream_menu_index_ == 3) {
+                stream_cfg_.video_enabled = !stream_cfg_.video_enabled;
+                act.type = ACTION_STREAM_SAVE_CONFIG;
+            } else if (stream_menu_index_ == 4) {
                 if (stream_cfg_.video_width <= 640 && stream_cfg_.video_fps >= 28) {
                     stream_cfg_.video_width = 800; stream_cfg_.video_height = 448; stream_cfg_.video_fps = 30;
                 } else if (stream_cfg_.video_width <= 800 && stream_cfg_.video_width > 640) {
@@ -1411,14 +1414,14 @@ DashboardAction DashboardUI::Update(const InputFrame& in, LibraryDb& db) {
                     stream_cfg_.video_width = 640; stream_cfg_.video_height = 360; stream_cfg_.video_fps = 30;
                 }
                 act.type = ACTION_STREAM_SAVE_CONFIG;
-            } else if (stream_menu_index_ == 4 && in.btn_a) {
-                act.type = ACTION_STREAM_SET_IP_OSK;
             } else if (stream_menu_index_ == 5 && in.btn_a) {
+                act.type = ACTION_STREAM_SET_IP_OSK;
+            } else if (stream_menu_index_ == 6 && in.btn_a) {
                 act.type = ACTION_STREAM_TEST_TONE;
-            } else if (stream_menu_index_ == 6) {
+            } else if (stream_menu_index_ == 7) {
                 stream_cfg_.guide_home_branding = !stream_cfg_.guide_home_branding;
                 act.type = ACTION_STREAM_SAVE_CONFIG;
-            } else if (stream_menu_index_ == 7 && in.btn_a) {
+            } else if (stream_menu_index_ == 8 && in.btn_a) {
                 act.type = ACTION_STREAM_TOGGLE_PLUGIN2;
             }
         }
@@ -4605,7 +4608,7 @@ void DashboardUI::RenderSystemLinkOverlay() {
 void DashboardUI::RenderStreamingOverlay() {
     DrawRect(0.0f, 0.0f, 1280.0f, 720.0f, kColScrim);
     float mx, my, mw, mh;
-    ComputeModalBox(1040.0f, 594.0f, mx, my, mw, mh);
+    ComputeModalBox(1040.0f, 616.0f, mx, my, mw, mh);
     DrawRect(mx, my, mw, mh, kColBgSecondary);
     DrawRectOutline(mx, my, mw, mh, 2.0f, kColAccent);
 
@@ -4644,15 +4647,16 @@ void DashboardUI::RenderStreamingOverlay() {
     else if (stream_cfg_.video_fps <= 24) qual_label = "Wi-Fi Saver (640x360, 20 fps)";
 
     const bool plugin_live = IsResidentPluginLoaded();
-    std::string rows[8];
+    std::string rows[9];
     rows[0] = std::string("Send Game Audio to PC / OBS   : ") + (stream_cfg_.audio_enabled ? "ON  (Active in Games & Dash)" : "OFF");
-    rows[1] = std::string("Audio Channels                : ") + (stream_cfg_.audio_surround ? "5.1 Surround Sound (6ch)" : "Stereo (2ch)");
-    rows[2] = std::string("Send Game Video to PC / OBS   : ") + (stream_cfg_.video_enabled ? "ON  (Live Screen Active)" : "OFF");
-    rows[3] = std::string("Video Quality                 : ") + qual_label;
-    rows[4] = std::string("PC Address                    : ") + (stream_cfg_.target_ip.empty() ? std::string("Not set  ([Y] Auto-Find  |  [A] Type IP)") : (stream_cfg_.target_ip + "  ([A] Edit  |  [Y] Auto-Find)"));
-    rows[5] = std::string("Test ") + (stream_cfg_.audio_surround ? "5.1 Surround" : "Stereo") + " Chime Now  [A or X]";
-    rows[6] = std::string("Xbox Guide Button Name        : ") + (stream_cfg_.guide_home_branding ? "360Central Home (ON)" : "Stock Xbox Home (OFF)");
-    rows[7] = std::string("In-Game Stream Plugin         : ") +
+    rows[1] = std::string("Xbox HDMI / TV Audio Output   : ") + (stream_cfg_.hdmi_audio_enabled ? "ON  (Play on TV/HDMI + Stream)" : "OFF (Mute TV while Streaming)");
+    rows[2] = std::string("Audio Channels                : ") + (stream_cfg_.audio_surround ? "5.1 Surround Sound (6ch)" : "Stereo (2ch)");
+    rows[3] = std::string("Send Game Video to PC / OBS   : ") + (stream_cfg_.video_enabled ? "ON  (Live Screen Active)" : "OFF");
+    rows[4] = std::string("Video Quality                 : ") + qual_label;
+    rows[5] = std::string("PC Address                    : ") + (stream_cfg_.target_ip.empty() ? std::string("Not set  ([Y] Auto-Find  |  [A] Type IP)") : (stream_cfg_.target_ip + "  ([A] Edit  |  [Y] Auto-Find)"));
+    rows[6] = std::string("Test ") + (stream_cfg_.audio_surround ? "5.1 Surround" : "Stereo") + " Chime Now  [A or X]";
+    rows[7] = std::string("Xbox Guide Button Name        : ") + (stream_cfg_.guide_home_branding ? "360Central Home (ON)" : "Stock Xbox Home (OFF)");
+    rows[8] = std::string("In-Game Stream Plugin         : ") +
               (plugin_live
                    ? (stream_plugin2_registered_ ? "ACTIVE IN MEMORY + Boot Enabled" : "ACTIVE IN MEMORY (press A for auto-boot)")
                    : (stream_plugin2_registered_
@@ -4661,18 +4665,18 @@ void DashboardUI::RenderStreamingOverlay() {
                                  ? "Ready on drive (press A to load & enable)"
                                  : "Missing (re-deploy 360Central-Xbox360.zip)")));
 
-    for (int i = 0; i < 8; ++i) {
-        float iy = my + 118.0f + i * 44.0f;
+    for (int i = 0; i < 9; ++i) {
+        float iy = my + 116.0f + i * 42.0f;
         bool sel = (i == stream_menu_index_);
-        u32 bg = sel ? (i == 5 ? kColXboxGreen : kColAccentSoft) : kColBgElevated;
-        u32 fg = sel ? (i == 5 ? kColBgPrimary : kColTextPrimary) : kColTextMuted;
-        DrawRect(mx + 24.0f, iy, mw - 48.0f, 38.0f, bg);
-        if (sel && i != 5) DrawRect(mx + 24.0f, iy, 4.0f, 38.0f, kColAccent);
-        DrawTextFitted(mx + 40.0f, iy + 11.0f, rows[i], mw - 88.0f, 1.38f, fg);
+        u32 bg = sel ? (i == 6 ? kColXboxGreen : kColAccentSoft) : kColBgElevated;
+        u32 fg = sel ? (i == 6 ? kColBgPrimary : kColTextPrimary) : kColTextMuted;
+        DrawRect(mx + 24.0f, iy, mw - 48.0f, 36.0f, bg);
+        if (sel && i != 6) DrawRect(mx + 24.0f, iy, 4.0f, 36.0f, kColAccent);
+        DrawTextFitted(mx + 40.0f, iy + 10.0f, rows[i], mw - 88.0f, 1.36f, fg);
     }
 
     if (!stream_note_.empty()) {
-        DrawTextFitted(mx + 26.0f, my + mh - 68.0f, stream_note_, mw - 52.0f, 1.32f, kColXboxGreen);
+        DrawTextFitted(mx + 26.0f, my + mh - 74.0f, stream_note_, mw - 52.0f, 1.32f, kColXboxGreen);
     }
     DrawTextFitted(mx + 26.0f, my + mh - 36.0f,
                    "[A / Left / Right] Toggle   [Y] Auto-Find PC   [X] Test Audio Chime   [B] Close",
