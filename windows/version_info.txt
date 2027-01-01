@@ -23,7 +23,7 @@ VSVersionInfo(
             StringStruct(u'InternalName', u'360Central'),
             StringStruct(u'OriginalFilename', u'360Central.exe'),
             StringStruct(u'ProductName', u'360Central'),
-            StringStruct(u'ProductVersion', u'0.0.20-beta'),
+            StringStruct(u'ProductVersion', u'0.0.20'),
           ]
         )
       ]
