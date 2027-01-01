@@ -250,8 +250,21 @@ static volatile uint32_t g_audio_seq = 0u;
 /* Mixed 256-sample 6ch accumulator used exclusively by AudioSenderThread */
 static int32_t g_mix_ch[C360_AUDIO_CH][C360_AUDIO_SAMPLES];
 static uint32_t g_mix_has_data = 0u;
-/* 32-byte aligned zeroed frame (6 KB of IEEE-754 +0.0f) used ONLY when user explicitly mutes HDMI/TV audio */
+/* Zeroed 6 KB frame (contiguous physical RAM when available) used ONLY when user explicitly mutes HDMI/TV audio */
 static uint32_t g_silent_audio_frame[C360_AUDIO_FRAME_WORDS] __attribute__((aligned(32)));
+static uint32_t *g_silent_audio_phys = NULL;
+
+/* One-shot hook diagnostic fields (written atomically, logged safely from plugin_main thread) */
+static uint32_t g_diag_target = 0u;
+static uint32_t g_diag_ops[4];
+static uint32_t g_diag_jump_reg = 11u;
+static volatile uint32_t g_diag_have_submit = 0u;
+static volatile uint32_t g_diag_driver = 0u;
+static volatile uint32_t g_diag_samples = 0u;
+static volatile uint32_t g_diag_ret = 0u;
+static uint32_t g_diag_hook_logged = 0u;
+static uint32_t g_diag_submit_logged = 0u;
+static uint32_t g_cfg_path_idx = 0xFFFFFFFFu;
 
 /* Static buffers for config read, audio UDP packet, and pipelined 16B hdr + tile-delta payload */
 static char     g_cfg_buf[2048];
@@ -291,11 +304,11 @@ static void c360_flush_icache(void *addr, uint32_t bytes) {
     __asm__ volatile("isync" ::: "memory");
 }
 
-static void c360_emit_abs_jump(uint32_t *out, uint32_t dest, uint32_t link) {
-    out[0] = 0x3D600000u | ((dest >> 16) & 0xFFFFu); /* lis r11, hi16(dest) */
-    out[1] = 0x616B0000u | (dest & 0xFFFFu);         /* ori r11, r11, lo16(dest) */
-    out[2] = 0x7D6903A6u;                            /* mtctr r11 */
-    out[3] = link ? 0x4E800421u : 0x4E800420u;       /* bctrl / bctr */
+static void c360_emit_abs_jump_reg(uint32_t *out, uint32_t dest, uint32_t link, uint32_t reg) {
+    out[0] = 0x3C000000u | (reg << 21) | ((dest >> 16) & 0xFFFFu);       /* lis   rReg, hi16(dest) */
+    out[1] = 0x60000000u | (reg << 21) | (reg << 16) | (dest & 0xFFFFu); /* ori   rReg, rReg, lo16(dest) */
+    out[2] = 0x7C0903A6u | (reg << 21);                                  /* mtctr rReg */
+    out[3] = link ? 0x4E800421u : 0x4E800420u;                           /* bctrl / bctr */
 }
 
 static void ResolveXamHelpers(void) {
@@ -392,13 +405,21 @@ static uint32_t HookedXAudioSubmitRenderDriverFrame(uint32_t driver, const uint3
     }
     const uint32_t *hw_samples = samples_bits;
     if (!g_cfg.hdmi_audio_enabled && g_cfg.audio_enabled && g_cfg.target_ip_be != 0u && samples_bits != NULL) {
-        if ((g_silent_audio_frame[0] | g_silent_audio_frame[256]) != 0u) {
-            c360_zero(g_silent_audio_frame, sizeof(g_silent_audio_frame));
+        uint32_t *sil = (g_silent_audio_phys != NULL) ? g_silent_audio_phys : g_silent_audio_frame;
+        if ((sil[0] | sil[256]) != 0u) {
+            c360_zero(sil, sizeof(g_silent_audio_frame));
         }
-        hw_samples = g_silent_audio_frame;
+        hw_samples = sil;
     }
     PFN_XAudioSubmit orig = (PFN_XAudioSubmit)(uintptr_t)g_xaudio_trampoline;
-    return orig(driver, hw_samples);
+    uint32_t ret = orig(driver, hw_samples);
+    if (!g_diag_have_submit) {
+        g_diag_driver  = driver;
+        g_diag_samples = (uint32_t)(uintptr_t)hw_samples;
+        g_diag_ret     = ret;
+        __atomic_store_n(&g_diag_have_submit, 1u, __ATOMIC_RELEASE);
+    }
+    return ret;
 }
 
 static uint32_t InstallXAudioSubmitHook(void) {
@@ -420,13 +441,59 @@ static uint32_t InstallXAudioSubmitHook(void) {
         return 1u;
     }
 
-    uint32_t t_idx = 0u;
+    /*
+     * Inspect all 4 stolen prologue instructions and pick a guaranteed-untouched dead volatile GPR
+     * for the trampoline jump back to &target[4]. Hardcoding r11 clobbers r11 whenever the kernel
+     * prologue loads a global or validates the driver handle in r11 (causing silent HDMI output!).
+     */
+    uint32_t touched = 0u;
     for (uint32_t i = 0u; i < 4u; ++i) {
         uint32_t inst = target[i];
         uint32_t op = inst >> 26;
         if (op == 16u || op == 19u) {
             return 0u;
         }
+        if (op != 18u) {
+            touched |= (1u << ((inst >> 21) & 31u));
+            touched |= (1u << ((inst >> 16) & 31u));
+            if (op == 31u) {
+                touched |= (1u << ((inst >> 11) & 31u));
+                /* Bail cleanly if stolen prologue writes CTR (mtspr 9) */
+                if (((inst >> 1) & 0x3FFu) == 467u && ((inst >> 11) & 0x3FFu) == 0x120u) {
+                    return 0u;
+                }
+            }
+        }
+    }
+
+    /* r5..r11 are all dead volatile caller-saved regs on entry to 2-arg XAudioSubmitRenderDriverFrame */
+    static const uint32_t kScratchRegs[8] = { 11u, 10u, 9u, 8u, 7u, 6u, 5u, 0u };
+    uint32_t jump_reg = 11u;
+    uint32_t found_reg = 0u;
+    for (uint32_t ri = 0u; ri < 8u; ++ri) {
+        if ((touched & (1u << kScratchRegs[ri])) == 0u) {
+            jump_reg = kScratchRegs[ri];
+            found_reg = 1u;
+            break;
+        }
+    }
+    if (!found_reg) {
+        return 0u;
+    }
+
+    if (g_silent_audio_phys == NULL) {
+        void *phys = MmAllocatePhysicalMemoryEx(0u, sizeof(g_silent_audio_frame), PAGE_READWRITE, 0u, 0xFFFFFFFFu, 0u);
+        if (phys != NULL) {
+            c360_zero(phys, sizeof(g_silent_audio_frame));
+            g_silent_audio_phys = (uint32_t *)phys;
+        }
+    }
+
+    uint32_t t_idx = 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint32_t inst = target[i];
+        uint32_t op = inst >> 26;
+        g_diag_ops[i] = inst;
         if (op == 18u) {
             uint32_t aa = (inst >> 1) & 1u;
             uint32_t lk = inst & 1u;
@@ -435,7 +502,7 @@ static uint32_t InstallXAudioSubmitHook(void) {
             uint32_t orig_pc = (uint32_t)(uintptr_t)&target[i];
             uint32_t dest = aa ? (uint32_t)li : (orig_pc + (uint32_t)li);
             if (t_idx + 4u > 20u) return 0u;
-            c360_emit_abs_jump(&g_xaudio_trampoline[t_idx], dest, lk);
+            c360_emit_abs_jump_reg(&g_xaudio_trampoline[t_idx], dest, lk, jump_reg);
             t_idx += 4u;
         } else {
             if (t_idx + 1u > 20u) return 0u;
@@ -444,17 +511,19 @@ static uint32_t InstallXAudioSubmitHook(void) {
     }
 
     uint32_t resume_addr = (uint32_t)(uintptr_t)&target[4];
-    c360_emit_abs_jump(&g_xaudio_trampoline[t_idx], resume_addr, 0u);
+    c360_emit_abs_jump_reg(&g_xaudio_trampoline[t_idx], resume_addr, 0u, jump_reg);
     c360_flush_icache(g_xaudio_trampoline, sizeof(g_xaudio_trampoline));
 
     uint32_t detour[4];
-    c360_emit_abs_jump(detour, hook_addr, 0u);
+    c360_emit_abs_jump_reg(detour, hook_addr, 0u, 11u);
     target[0] = detour[0];
     target[1] = detour[1];
     target[2] = detour[2];
     target[3] = detour[3];
     c360_flush_icache(target, 16u);
 
+    g_diag_target = (uint32_t)(uintptr_t)target;
+    g_diag_jump_reg = jump_reg;
     g_audio_hooked = 1u;
     return 1u;
 }
@@ -582,7 +651,20 @@ static void ReloadStreamConfigFromDisk(void) {
     uint32_t n = 0u;
     for (uint32_t i = 0u; i < 5u; ++i) {
         n = ReadKernelFileBytes(kPaths[i], g_cfg_buf, sizeof(g_cfg_buf));
-        if (n > 10u) break;
+        if (n > 10u) {
+            if (g_cfg_path_idx == 0xFFFFFFFFu) {
+                static const char *const kLogPaths[5] = {
+                    "\\Device\\Mass0\\Apps\\360Central\\plugin_audio.log",
+                    "\\Device\\Harddisk0\\Partition1\\Apps\\360Central\\plugin_audio.log",
+                    "\\Device\\Mass1\\Apps\\360Central\\plugin_audio.log",
+                    "\\Device\\Mass2\\Apps\\360Central\\plugin_audio.log",
+                    "\\Device\\BuiltInMuSfc\\Apps\\360Central\\plugin_audio.log"
+                };
+                g_cfg_path_idx = i;
+                xsdk_plugin_log_open(kLogPaths[i]);
+            }
+            break;
+        }
     }
     if (n <= 10u) return;
 
@@ -1795,7 +1877,10 @@ void plugin_main(HANDLE module) {
     c360_sleep_ms(1000u);
     ResolveXamHelpers();
     ReloadStreamConfigFromDisk();
-    (void)InstallXAudioSubmitHook();
+    /* Leave xboxkrnl XAudioSubmitRenderDriverFrame 100% untouched unless audio streaming is actually enabled! */
+    if (g_cfg.audio_enabled) {
+        (void)InstallXAudioSubmitHook();
+    }
 
     uint32_t aud_flags = CREATE_SYS_THREAD | ((1u << HW_THREAD_AUDIO) << HW_THREAD_SHIFT);
     HANDLE h_aud = 0;
@@ -1816,8 +1901,27 @@ void plugin_main(HANDLE module) {
         PollTitleTransition();
         if ((cfg_tick % 10u) == 0u) {
             ReloadStreamConfigFromDisk();
-            if (!g_audio_hooked) {
+            if (g_cfg.audio_enabled && !g_audio_hooked) {
                 (void)InstallXAudioSubmitHook();
+            }
+            if (g_audio_hooked && !g_diag_hook_logged && g_cfg_path_idx < 5u) {
+                g_diag_hook_logged = 1u;
+                xsdk_plugin_log(
+                    "hook target=0x%08X ops=%08X,%08X,%08X,%08X reg=r%u hdmi=%u",
+                    (unsigned)g_diag_target,
+                    (unsigned)g_diag_ops[0], (unsigned)g_diag_ops[1],
+                    (unsigned)g_diag_ops[2], (unsigned)g_diag_ops[3],
+                    (unsigned)g_diag_jump_reg, (unsigned)g_cfg.hdmi_audio_enabled
+                );
+            }
+            if (!g_diag_submit_logged && g_cfg_path_idx < 5u &&
+                __atomic_load_n(&g_diag_have_submit, __ATOMIC_ACQUIRE) != 0u) {
+                g_diag_submit_logged = 1u;
+                xsdk_plugin_log(
+                    "first_submit driver=0x%08X samples=0x%08X hdmi=%u ret=0x%08X",
+                    (unsigned)g_diag_driver, (unsigned)g_diag_samples,
+                    (unsigned)g_cfg.hdmi_audio_enabled, (unsigned)g_diag_ret
+                );
             }
             if (g_cfg.guide_home_branding) {
                 TryPatchGuideHud();

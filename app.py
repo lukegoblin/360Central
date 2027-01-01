@@ -5158,7 +5158,7 @@ def _companion_status_summary():
 
 COMPANION_MGR = comp_mod.CompanionManager(
     state_file=os.path.join(DATA_DIR, 'companion.json'),
-    app_version='0.0.20',
+    app_version='0.0.21',
     status_provider=_companion_status_summary,
 )
 

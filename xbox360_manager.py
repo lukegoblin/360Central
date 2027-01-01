@@ -6352,13 +6352,14 @@ def build_playable_drive(
             'audio_enabled': False,
             'video_enabled': False,
             'audio_surround': True,
+            'hdmi_audio_enabled': True,
             'guide_home_branding': True,
             'target_ip': pc_ip,
             'audio_port': 36002,
             'video_port': 36003,
-            'video_fps': 20,
-            'video_width': 480,
-            'video_height': 272,
+            'video_fps': 30,
+            'video_width': 640,
+            'video_height': 360,
         }
         if os.path.isfile(stream_cfg_path):
             try:
@@ -6785,18 +6786,18 @@ def download_latest_dashboard_package(cache_dir, cancel_event=None, progress_cb=
     os.makedirs(cache_dir, exist_ok=True)
     direct_fallback = [
         (
-            'https://github.com/lukegoblin/360Central/releases/download/0.0.20/360Central-Xbox360.zip',
-            '360Central-Xbox360.zip',
-            '0.0.20',
-        ),
-        (
             'https://github.com/lukegoblin/360Central/releases/latest/download/360Central-Xbox360.zip',
             '360Central-Xbox360.zip',
             'latest',
         ),
+        (
+            'https://github.com/lukegoblin/360Central/releases/download/0.0.21/360Central-Xbox360.zip',
+            '360Central-Xbox360.zip',
+            '0.0.21',
+        ),
     ]
     d_url, d_name, d_tag = _fetch_latest_github_asset(
-        ['lukegoblin/360Central@0.0.20', 'lukegoblin/360Central'],
+        ['lukegoblin/360Central', 'lukegoblin/360Central@0.0.21'],
         asset_hint='360central-xbox360',
         direct_urls=direct_fallback,
         require_hint=True,
@@ -6886,7 +6887,7 @@ def _package_compiled_dashboard_zip(
     dash_cfg = {
         'schema_version': 1,
         'dashboard_name': '360Central',
-        'dashboard_version': '0.0.20',
+        'dashboard_version': '0.0.21',
         'title_id': xex_meta.get('title_id') or '360C0001',
         'built_at_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         'theme': '360central-dark',
@@ -6904,13 +6905,15 @@ def _package_compiled_dashboard_zip(
         'schema_version': 1,
         'audio_enabled': False,
         'video_enabled': False,
+        'audio_surround': True,
+        'hdmi_audio_enabled': True,
         'guide_home_branding': True,
         'target_ip': '',
         'audio_port': 36002,
         'video_port': 36003,
-        'video_fps': 20,
-        'video_width': 480,
-        'video_height': 272,
+        'video_fps': 30,
+        'video_width': 640,
+        'video_height': 360,
     }
 
     out_abs = os.path.abspath(out_zip)
